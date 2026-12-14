@@ -1,0 +1,461 @@
+import React, { useState } from "react";
+import {
+  Alert,
+  Button,
+  Card,
+  Checkbox,
+  Col,
+  Divider,
+  Input,
+  InputNumber,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from "antd";
+import {
+  ApartmentOutlined,
+  ApiOutlined,
+  DeleteOutlined,
+  DesktopOutlined,
+  FolderOpenOutlined,
+  KeyOutlined,
+  LockOutlined,
+  SearchOutlined,
+  UserOutlined,
+} from "@ant-design/icons";
+import { api } from "../api/tauri";
+import type {
+  LocalKeyFileCandidate,
+  SavedHostProfile,
+  SshConnectionConfig,
+} from "../types";
+
+interface Props {
+  tabId: string;
+  conn: SshConnectionConfig;
+  connecting: boolean;
+  connectError: string | null;
+  savedHosts: SavedHostProfile[];
+  localKeys: LocalKeyFileCandidate[];
+  localSshDir: string;
+  onChangeConn: (next: SshConnectionConfig) => void;
+  onConnect: (
+    saveProfile: boolean,
+    rememberSecret: boolean,
+    overrideConn?: SshConnectionConfig
+  ) => void;
+  onRefreshLocalKeys: () => void;
+  onRefreshSavedHosts: () => void;
+  onOpenBatchAddModal: () => void;
+}
+
+export const NewTabConnectView: React.FC<Props> = ({
+  conn,
+  connecting,
+  connectError,
+  savedHosts,
+  localKeys,
+  localSshDir,
+  onChangeConn,
+  onConnect,
+  onRefreshLocalKeys,
+  onRefreshSavedHosts,
+  onOpenBatchAddModal,
+}) => {
+  const [saveProfile, setSaveProfile] = useState(true);
+  const [rememberSecret, setRememberSecret] = useState(true);
+
+  const handleAddressInput = (raw: string) => {
+    const val = raw.trim();
+    // 支持智能粘贴解析 user@host:port
+    const m = val.match(/^([a-zA-Z0-9_.-]+)@([^\s:]+)(?::(\d+))?$/);
+    if (m) {
+      onChangeConn({
+        ...conn,
+        username: m[1],
+        host: m[2],
+        port: m[3] ? Number(m[3]) : conn.port,
+      });
+      return;
+    }
+    const hp = val.match(/^([^\s:]+):(\d+)$/);
+    if (hp) {
+      onChangeConn({
+        ...conn,
+        host: hp[1],
+        port: Number(hp[2]),
+      });
+      return;
+    }
+    onChangeConn({ ...conn, host: raw });
+  };
+
+  const handleSpeedDialClick = async (profile: SavedHostProfile) => {
+    let password = "";
+    let sudoPassword = "";
+    if (profile.remember_secret) {
+      try {
+        const [p, sp] = await api.getSavedHostSecrets(profile.id);
+        password = p || "";
+        sudoPassword = sp || "";
+      } catch {
+        // ignore
+      }
+    }
+    const nextCfg: SshConnectionConfig = {
+      host: profile.host,
+      port: profile.port,
+      username: profile.username,
+      auth_method: profile.auth_method,
+      password,
+      private_key_path: profile.private_key_path,
+      passphrase: "",
+      sudo_password: sudoPassword,
+    };
+    onChangeConn(nextCfg);
+    if (
+      profile.auth_method === "private_key" ||
+      (profile.auth_method === "password" && password)
+    ) {
+      onConnect(true, profile.remember_secret, nextCfg);
+    } else {
+      message.info("已填入主机地址与账号，请输入 SSH 登录密码后点击连接");
+    }
+  };
+
+  const handleDeleteProfile = async (
+    e: React.MouseEvent,
+    profileId: string
+  ) => {
+    e.stopPropagation();
+    try {
+      await api.removeSavedHost(profileId);
+      onRefreshSavedHosts();
+      message.success("已移除该常用主机");
+    } catch (err) {
+      message.error(String(err));
+    }
+  };
+
+  const handleBrowseKey = async () => {
+    const picked = await api.pickPrivateKeyFile(localSshDir || undefined);
+    if (picked) {
+      onChangeConn({ ...conn, private_key_path: picked });
+      onRefreshLocalKeys();
+    }
+  };
+
+  return (
+    <div className="new-tab-canvas">
+      <div className="new-tab-center-box">
+        <div style={{ textAlign: "center", marginBottom: 22 }}>
+          <Typography.Title level={3} style={{ margin: "0 0 6px 0", color: "#0f172a" }}>
+            linux初始化助手
+          </Typography.Title>
+          <Typography.Text type="secondary">
+            输入目标 Linux / ARM SoC 主机地址连接并探测环境，或通过顶部 <Typography.Text code>+</Typography.Text> 号与「批量添加」管理多台主机标签页
+          </Typography.Text>
+        </div>
+
+        {/* 浏览器地址栏 / 搜索框样式主输入区 */}
+        <div className="browser-search-shell">
+          <Input
+            size="large"
+            bordered={false}
+            prefix={<SearchOutlined style={{ color: "#64748b", fontSize: 18, marginRight: 6 }} />}
+            placeholder="输入主机 IP / .local 域名，或直接粘贴 root@192.168.1.100:22，按回车连接..."
+            value={conn.host}
+            onChange={(e) => handleAddressInput(e.target.value)}
+            onPressEnter={() => onConnect(saveProfile, rememberSecret)}
+            style={{ fontSize: 15.5, padding: "6px 8px" }}
+            suffix={
+              <Button
+                type="primary"
+                shape="round"
+                icon={<ApiOutlined />}
+                loading={connecting}
+                onClick={() => onConnect(saveProfile, rememberSecret)}
+              >
+                连接主机
+              </Button>
+            }
+          />
+        </div>
+
+        {/* 搜索框下方的连接认证参数面板 */}
+        <Card size="small" className="new-tab-conn-card">
+          <Row gutter={[12, 12]} align="middle">
+            <Col span={4}>
+              <div className="field-mini-label">SSH 端口</div>
+              <InputNumber
+                style={{ width: "100%" }}
+                min={1}
+                max={65535}
+                value={conn.port}
+                onChange={(v) => onChangeConn({ ...conn, port: Number(v || 22) })}
+              />
+            </Col>
+
+            <Col span={6}>
+              <div className="field-mini-label">登录账号</div>
+              <Input
+                prefix={<UserOutlined style={{ color: "#94a3b8" }} />}
+                placeholder="root / ubuntu / pi"
+                value={conn.username}
+                onChange={(e) =>
+                  onChangeConn({ ...conn, username: e.target.value })
+                }
+              />
+            </Col>
+
+            <Col span={5}>
+              <div className="field-mini-label">认证方式</div>
+              <Select
+                style={{ width: "100%" }}
+                value={conn.auth_method}
+                onChange={(val) => onChangeConn({ ...conn, auth_method: val })}
+                options={[
+                  { value: "password", label: "密码登录" },
+                  { value: "private_key", label: "本地私钥" },
+                ]}
+              />
+            </Col>
+
+            <Col span={9}>
+              {conn.auth_method === "password" ? (
+                <>
+                  <div className="field-mini-label">SSH 登录密码</div>
+                  <Input.Password
+                    prefix={<LockOutlined style={{ color: "#94a3b8" }} />}
+                    placeholder="输入登录密码 (回车直接连接)"
+                    value={conn.password || ""}
+                    onChange={(e) =>
+                      onChangeConn({ ...conn, password: e.target.value })
+                    }
+                    onPressEnter={() => onConnect(saveProfile, rememberSecret)}
+                  />
+                </>
+              ) : (
+                <>
+                  <div className="field-mini-label">选择本地 SSH 私钥</div>
+                  <Space.Compact style={{ width: "100%" }}>
+                    <Select
+                      style={{ width: "100%" }}
+                      placeholder="从 ~/.ssh 选择私钥..."
+                      value={conn.private_key_path || undefined}
+                      onChange={(val) =>
+                        onChangeConn({ ...conn, private_key_path: val })
+                      }
+                      options={[
+                        ...localKeys.map((k) => ({
+                          value: k.path,
+                          label: `${k.name} (${k.key_type})`,
+                        })),
+                        ...(conn.private_key_path &&
+                        !localKeys.some((k) => k.path === conn.private_key_path)
+                          ? [
+                              {
+                                value: conn.private_key_path,
+                                label: conn.private_key_path,
+                              },
+                            ]
+                          : []),
+                      ]}
+                    />
+                    <Tooltip title="浏览选择本地私钥文件">
+                      <Button icon={<FolderOpenOutlined />} onClick={handleBrowseKey} />
+                    </Tooltip>
+                  </Space.Compact>
+                </>
+              )}
+            </Col>
+
+            {conn.auth_method === "private_key" && (
+              <Col span={12}>
+                <div className="field-mini-label">私钥口令 (Passphrase，无加密口令留空)</div>
+                <Input.Password
+                  placeholder="若私钥受口令保护请填写"
+                  value={conn.passphrase || ""}
+                  onChange={(e) =>
+                    onChangeConn({ ...conn, passphrase: e.target.value })
+                  }
+                />
+              </Col>
+            )}
+
+            {conn.username.trim() !== "root" && (
+              <Col span={12}>
+                <div className="field-mini-label">
+                  sudo 提权密码 (非 root 账号使用；若与登录密码相同可留空自动复用)
+                </div>
+                <Input.Password
+                  placeholder="留空则自动尝试复用登录密码"
+                  value={conn.sudo_password || ""}
+                  onChange={(e) =>
+                    onChangeConn({ ...conn, sudo_password: e.target.value })
+                  }
+                />
+              </Col>
+            )}
+          </Row>
+
+          <Divider style={{ margin: "12px 0 10px" }} />
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <Space size={16}>
+              <Checkbox
+                checked={saveProfile}
+                onChange={(e) => setSaveProfile(e.target.checked)}
+              >
+                保存到常用主机快捷拨号
+              </Checkbox>
+              {saveProfile && (
+                <Tooltip title="密码将加密写入 Windows 系统凭据管理器，绝不明文落盘">
+                  <Checkbox
+                    checked={rememberSecret}
+                    onChange={(e) => setRememberSecret(e.target.checked)}
+                  >
+                    记住密码
+                  </Checkbox>
+                </Tooltip>
+              )}
+            </Space>
+
+            <Space>
+              <Button
+                icon={<ApartmentOutlined />}
+                onClick={onOpenBatchAddModal}
+              >
+                批量添加多台主机标签...
+              </Button>
+              <Button
+                type="primary"
+                icon={<ApiOutlined />}
+                loading={connecting}
+                onClick={() => onConnect(saveProfile, rememberSecret)}
+              >
+                连接主机进入配置
+              </Button>
+            </Space>
+          </div>
+        </Card>
+
+        {connectError && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginTop: 12 }}
+            message="连接主机失败"
+            description={connectError}
+          />
+        )}
+
+        {/* 下方常用主机快捷拨号卡片区 (Speed Dial) */}
+        {savedHosts.length > 0 && (
+          <div style={{ marginTop: 22 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: 10,
+              }}
+            >
+              <Typography.Text strong style={{ color: "#475569" }}>
+                常用主机快捷拨号（点击直接在当前标签页连接）
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                支持 Ubuntu / Debian / 树莓派 / Armbian / Jetson / Alpine / OpenWrt / openEuler / Rocky
+              </Typography.Text>
+            </div>
+            <Row gutter={[10, 10]}>
+              {savedHosts.slice(0, 8).map((h) => (
+                <Col span={6} key={h.id}>
+                  <div
+                    className="speed-dial-card"
+                    onClick={() => handleSpeedDialClick(h)}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
+                    >
+                      <Space size={6} style={{ overflow: "hidden" }}>
+                        <DesktopOutlined style={{ color: "#1677ff" }} />
+                        <Typography.Text
+                          strong
+                          ellipsis
+                          style={{ maxWidth: 135, fontSize: 13 }}
+                        >
+                          {h.name}
+                        </Typography.Text>
+                      </Space>
+                      <Popconfirm
+                        title="移除该常用主机记录？"
+                        onConfirm={(e) => {
+                          if (e) e.stopPropagation();
+                          handleDeleteProfile(
+                            e as unknown as React.MouseEvent,
+                            h.id
+                          );
+                        }}
+                        onCancel={(e) => e?.stopPropagation()}
+                      >
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          onClick={(e) => e.stopPropagation()}
+                        />
+                      </Popconfirm>
+                    </div>
+                    <Typography.Text
+                      type="secondary"
+                      ellipsis
+                      style={{ fontSize: 12, display: "block" }}
+                    >
+                      {h.username}@{h.host}:{h.port}
+                    </Typography.Text>
+                    <div style={{ marginTop: 6 }}>
+                      <Tag
+                        color={h.auth_method === "private_key" ? "green" : "blue"}
+                        style={{ fontSize: 11, margin: 0 }}
+                      >
+                        {h.auth_method === "private_key" ? (
+                          <>
+                            <KeyOutlined /> 私钥
+                          </>
+                        ) : h.remember_secret ? (
+                          "已记密码"
+                        ) : (
+                          "需输密码"
+                        )}
+                      </Tag>
+                    </div>
+                  </div>
+                </Col>
+              ))}
+            </Row>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,28 @@
+# Dependencies & Frontend build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Environment & Secrets & Private Keys
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_ed25519*
+saved_hosts.json
+init_templates.json
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
