@@ -2,10 +2,12 @@ import React, { useEffect, useRef } from "react";
 import { Badge, Button, Progress, Space, Tag, Typography, message } from "antd";
 import {
   ClearOutlined,
+  CodeOutlined,
   CopyOutlined,
   DownOutlined,
+  FullscreenExitOutlined,
+  FullscreenOutlined,
   UpOutlined,
-  CodeOutlined,
 } from "@ant-design/icons";
 import type { LogEventPayload, StepProgressPayload } from "../types";
 
@@ -13,7 +15,9 @@ interface Props {
   logs: LogEventPayload[];
   progress: StepProgressPayload | null;
   expanded: boolean;
+  tall?: boolean;
   onToggleExpand: () => void;
+  onToggleTall?: () => void;
   onClear: () => void;
 }
 
@@ -21,7 +25,9 @@ export const LiveConsole: React.FC<Props> = ({
   logs,
   progress,
   expanded,
+  tall = false,
   onToggleExpand,
+  onToggleTall,
   onClear,
 }) => {
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -65,7 +71,7 @@ export const LiveConsole: React.FC<Props> = ({
   return (
     <div
       className="console-panel"
-      style={{ height: expanded ? 215 : 36 }}
+      style={{ height: expanded ? (tall ? 385 : 215) : 36 }}
     >
       <div className="console-header" onClick={onToggleExpand}>
         <Space size={10}>
@@ -110,6 +116,20 @@ export const LiveConsole: React.FC<Props> = ({
           )}
         </Space>
         <Space size={6}>
+          {expanded && onToggleTall && (
+            <Button
+              size="small"
+              type="text"
+              icon={tall ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
+              style={{ color: "#cbd5e1" }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleTall();
+              }}
+            >
+              {tall ? "还原高度" : "放大日志区"}
+            </Button>
+          )}
           <Button
             size="small"
             type="text"

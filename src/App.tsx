@@ -66,6 +66,7 @@ export const App: React.FC = () => {
   const [mirrors, setMirrors] = useState<MirrorCandidate[]>([]);
 
   const [consoleExpanded, setConsoleExpanded] = useState<boolean>(true);
+  const [consoleTall, setConsoleTall] = useState<boolean>(false);
   const [batchAddOpen, setBatchAddOpen] = useState<boolean>(false);
   const [multiExecOpen, setMultiExecOpen] = useState<boolean>(false);
   const [batchStatuses, setBatchStatuses] = useState<
@@ -537,7 +538,9 @@ export const App: React.FC = () => {
         logs={activeTab?.logs || []}
         progress={activeTab?.progress || null}
         expanded={consoleExpanded}
+        tall={consoleTall}
         onToggleExpand={() => setConsoleExpanded((v) => !v)}
+        onToggleTall={() => setConsoleTall((v) => !v)}
         onClear={() => {
           if (activeTab) {
             updateTab(activeTab.id, (t) => ({

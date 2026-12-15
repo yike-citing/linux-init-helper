@@ -155,7 +155,10 @@ export const HostConfigPage: React.FC<Props> = ({
   }, [localKeys]);
 
   useEffect(() => {
-    if (f.sshAutoGenerateKey || !f.sshPrivateKeyPath) {
+    const isTauri =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    if (!isTauri || f.sshAutoGenerateKey || !f.sshPrivateKeyPath) {
       setInspectedKey(null);
       setInspectKeyErr(null);
       return;
