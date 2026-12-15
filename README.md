@@ -2,88 +2,93 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
-面向**新安装**或**克隆/镜像烧录部署**（VMware / PVE 虚拟机克隆、树莓派 / 香橙派 / 瑞芯微 / Jetson / Armbian / OpenWrt 开发板等）的远端 Linux 与 ARM SoC 主机可视化批量初始化配置桌面应用（第一阶段：Windows 桌面端）。
-
-基于 **Tauri v2 + Rust (`russh`) + React 19 + TypeScript + Ant Design 5** 构建。
+面向**新装 Linux 服务器、克隆虚拟机及开发板烧录设备**的 Windows 桌面端批量初始化工具。通过 SSH 连接已知初始账号，无需手写适配脚本即可完成跨发行版系统环境初始化、网络改造、软件装卸与开机任务编排。
 
 ---
 
-## 核心界面架构：浏览器式多标签 + 单页 8 大聚类配置
+## 项目特色
 
-- **浏览器式多标签页连接管理**：
-  - 顶部 Chrome/Edge 风格标签栏，支持通过 `+` 新增空白连接页，或一键 **「批量添加主机」**（IP 网段展开、CSV/文本批量导入、历史主机勾选），多线程并发探测与隔离日志流。
-  - 空白新标签页顶部提供类浏览器搜索/地址栏（智能识别 `user@host:port`），下方直接展示连接认证参数及常用主机快捷卡片（支持 Windows Credential Manager 安全凭据存取）。
-- **单页全量聚类配置**：
-  - 连接成功即在同一页面双列平铺 8 大功能聚类容器，通过复选框、下拉选项和输入框灵活组合勾选，支持「预设模板保存/导入/导出」「Dry-Run 命令预览」「当前主机执行」及「多标签页多线程并发执行（独立保护每台主机的静态 IP 与主机名，防止批处理覆盖冲突）」。
-
----
-
-## 8 大配置模块详解
-
-1. **账号、密码与权限管理**
-   - 创建用户、强密码随机生成与修改密码、用户重命名/迁移主目录/改 Shell、安全删除用户（内置防删 `root` 与当前活跃 SSH 账号保护）、授予/撤销 `sudo`/`wheel`/`doas` 权限（自动写入 `Defaults:<user> !targetpw` 兼容 openSUSE/SLES）。
-2. **SSH 私钥免密与登录加固（防锁死）**
-   - **本地私钥优先**：自动扫描 `~/.ssh/` 私钥并离线推导公钥部署，修复 `700/600` 权限及 SELinux `restorecon` 上下文；支持勾选**「一键生成全新 Ed25519 / RSA 密钥对并配置免密登录」**与自动写入本机 `~/.ssh/config`。
-   - **强制防锁死机制**：开启关闭密码登录前强制使用私钥建立一条**独立新 SSH 连接**自检通过后，才修改 `sshd_config` / `sshd_config.d`（自动通过 `sshd -T` 探测区分新旧版 `KbdInteractiveAuthentication` 与 `ChallengeResponseAuthentication`，兼容 Ubuntu 22.10+/24.04 `ssh.socket` 与嵌入式 Dropbear）。
-3. **软件源一键切换（多备选源 + 远端测速 + 备份还原）**
-   - 内置 **清华 (TUNA)、阿里云、中科大 (USTC)、华为云、腾讯云、中科院软件所 (ISCAS)、官方上游源及自定义私有源 URL**。
-   - 支持从远端主机实测各镜像站 HTTP/ICMP 延迟并自动选中最快节点；支持一键备份还原。
-4. **网络 IP、主机名与 mDNS (`.local`)**
-   - 支持 13 种网络/IP 管理栈；切换静态 IP 前强制校验掩码前缀与网段网关合法性，并固定排在编排收尾阶段异步切换，客户端自动尝试跳转新 IP 重连。
-   - 修改主机名同步更新 `/etc/hosts` 与 CentOS 6 `/etc/sysconfig/network`；安装启用 `avahi-daemon` / OpenWrt `umdns`（检测到 `systemd-resolved` 自动关闭其 `MulticastDNS` 冲突），放行 `5353/udp` 并支持 Windows 本机一键测试 `<hostname>.local` 解析。
-5. **克隆部署去重与 ARM SoC 专项优化**
-   - 重置 `/etc/machine-id` & `dbus machine-id`（解决克隆机 DHCP 撞 IP）、重新生成 OpenSSH / Dropbear Host Keys、清理克隆残留规则与历史、**SD/eMMC/磁盘根分区自动扩容**（`raspi-config` / `growpart` / `parted` + `resize2fs`/`xfs_growfs`）、限制 `systemd-journald` 上限 64MB 保护闪存寿命、设置 ARM CPU 调频策略（`performance` / `schedutil` / `ondemand` + udev 持久化）。
-6. **系统基础环境与安全策略**
-   - 时区设置与多后端 NTP 校时（滞后时钟先用 HTTP Date 头校准年份再走 HTTPS 源）、防火墙（`ufw` / `firewalld` / `nftables` / `iptables` / `SuSEfirewall2` / OpenWrt `uci`）放行或关闭、SELinux 模式设置、Swap 文件创建/关闭、`ulimit nofile=65535`、TCP BBR、IPv4 转发、禁用休眠/合盖挂起、自定义后置 Shell 脚本。
-7. **软件包管理（安装 + 最后一列红框勾选卸载）**
-   - 支持跨 **16 种包管理器**自动包名映射（如 `dnsutils` 自动适配为 `bind-utils` / `bind` / `bind-tools` / `bind-dig`），列表最后一列提供独立的**红色卸载选中框**（与安装互斥）及 `purge / autoremove` 选项；内置核心依赖包防误删安全护栏（拦截误卸载 SSH、Init、Bash、包管理器与底层网络组件）。
-8. **开机自启脚本部署与启动编排（预读系统开机编排）**
-   - 连接探针自动预读目标系统当前的开机阶段（Targets/运行级）、已启用系统服务、`rc.local` / `local.d` 状态；支持挑选本地脚本（自动去 BOM 与 `CRLF -> LF` 转换并补全 Shebang）。
-   - 支持配置**开机时机**（随编排立即执行、依赖就绪后延迟 `N` 秒、或生成 `systemd .timer OnBootSec` / 后台异步延迟）、**Oneshot / Daemon** 运行模式、**目标阶段 / S 序号（10~99）**与 **`After=` / `Before=`** 依赖关系，并支持一键卸载已部署启动项。
+- **跨发行版与新老版本自动适配**：连接后自动识别目标系统版本与当前实际接管的底层组件（如网络栈、包管理器、Init 系统、SSH 服务与防火墙），屏蔽不同发行版及新老版本之间的命令差异。
+- **ARM SoC 与嵌入式板卡友好**：除通用 `x86_64` 服务器外，完整覆盖树莓派、香橙派、瑞芯微、NVIDIA Jetson、Armbian、OpenWrt 等设备，提供根分区扩容、闪存日志上限保护与 CPU 调频策略。
+- **单机开箱与多机多线程并发并存**：既适合单台主机即连即配，也支持通过 IP 网段或 CSV 批量导入几十台设备并发初始化，并为每台设备独立指定不同的主机名与静态 IP。
+- **防锁死与可回滚保障**：支持执行前命令预览（Dry-Run）；关闭 SSH 密码登录前会强制使用私钥建立独立新连接验证通过；软件源、SSH 及网络配置均自动保留初始备份以支持一键还原。
 
 ---
 
-## 全发行版谱系适配（参考 `FabioLolix/LinuxTimeline` 2008 至今）
+## 使用方案
 
-| 维度 | 覆盖范围 |
+### 方案一：单台新装主机 / 开发板快速初始化
+
+1. **连接主机**：输入 `IP`（或 `user@host:port`），使用密码或本地私钥登录目标主机，工具会自动探测当前发行版、网卡、用户与系统状态。
+2. **勾选初始化项**：在同一配置页按需勾选需要执行的条目（或直接选择右上角预设模板一键套用）。
+3. **预览与执行**：点击「预览命令」确认变更内容（敏感密码自动脱敏），点击「执行当前主机」按安全拓扑顺序下发；如修改了静态 IP，切换将在收尾阶段生效，客户端随后自动尝试重连新 IP。
+
+### 方案二：多台克隆虚拟机 / 批量烧录设备并发配置
+
+1. **批量导入并并发建连**：点击顶部「批量添加主机」，通过 IP 段展开（如 `192.168.1.101-192.168.1.120`）、CSV/文本导入或历史主机多选，一键并发连接所有目标设备。
+2. **统一配置通用初始化项**：在任意主机页配置好通用规则（例如：重置 `machine-id` 防撞 IP、重生成 SSH Host Keys、切换国内加速源、安装/清理软件包、配置 mDNS 与时区校时）。
+3. **按机差异化并发执行**：点击「多线程并发执行」，选择要同步下发的主机与并发线程数，在列表中可为每台主机分别指定独立的主机名、静态 IP 与网关，点击开始后实时追踪各主机进度并在结束后导出 CSV 结果报告。
+
+### 方案三：本地业务脚本开机自启与编排部署
+
+1. **查看系统现有开机编排**：连接后可在「开机自启脚本部署与启动编排」右侧直接查看预读到的目标系统启动阶段（Target / 运行级）、已启用服务及 `rc.local` 状态。
+2. **导入本地脚本**：点击「选择本地脚本文件」，选中 Windows 本机脚本后自动转换 `LF` 换行并写入编辑区。
+3. **设置启动时机与顺序**：
+   - **开机时机**：选择随系统启动立即执行、依赖就绪后延迟 N 秒执行，或使用开机延迟定时器（如 `systemd .timer`）触发；支持 `Oneshot`（一次性）或 `Daemon`（常驻守护）模式。
+   - **启动编排**：从右侧现有服务列表点击「+前置」或「+后置」即可将其加入 `After=` / `Before=` 依赖，或直接设定目标运行级与启动优先级序号（`10~99`）。
+4. **部署或卸载**：执行后自动部署到目标端并激活自启（可选部署后立即试跑）；后续也可在右侧对本工具部署的启动项一键卸载。
+
+### 方案四：标准化预设模板团队复用
+
+- 将配置好的一整套初始化勾选方案点击「存为模板」保存，或「导出」为 JSON 文件分发给团队在其他环境「导入」复用（导出与保存时会自动清除密码和私钥口令，避免凭据泄露）。
+
+---
+
+## 支持的配置能力速览
+
+- **账号与权限管理**：创建新用户、修改已有用户密码（含强密码生成）、修改/重命名用户与迁移主目录、安全删除用户（内置当前登录账号与 `root` 保护）、授予/撤销 `sudo`/`wheel`/`doas` 权限。
+- **SSH 免密与登录加固**：优先选用本机已有私钥，或勾选一键生成 Ed25519 / RSA 密钥对并部署公钥、写本机 `~/.ssh/config`；独立验证私钥登录成功后可选关闭密码登录及调整 `PermitRootLogin`。
+- **多备选软件源切换**：内置清华 (TUNA)、阿里云、中科大 (USTC)、华为云、腾讯云、中科院软件所 (ISCAS)、官方源及私有源 URL，支持远端测速优选与一键还原备份。
+- **网络、主机名与 mDNS**：配置网卡静态 IP / DHCP，修改主机名并同步 `/etc/hosts`，启用 `avahi-daemon` / `umdns` 广播 `<hostname>.local`（支持本机一键测试解析）。
+- **克隆去重与 ARM 优化**：重置 `machine-id`、重生成 SSH Host Keys、清理克隆历史与规则、SD/eMMC 根分区扩容、`journald` 体积限制及 CPU 调频策略设置。
+- **软件包安装与卸载**：同时支持按清单勾选或自定义添加安装包，在列表最后一列通过红色卸载框批量移除冗余/冲突预装包（内置核心系统包防误删拦截），可选是否同步清理配置与孤儿依赖。
+- **系统基线设置**：时区与 NTP 校时、防火墙（放行端口或关闭）、SELinux 模式、Swap 创建或关闭、文件句柄优化、TCP BBR、IPv4 转发、禁用休眠挂起、自定义后置脚本。
+- **开机脚本与启动编排**：预读目标系统编排、上传本地启动脚本、设置启动延迟时机与前后依赖顺序。
+
+---
+
+## 支持的操作系统与管理组件范围
+
+全面兼容 **2008 年以来**主流与独立 Linux 发行版及其不同历史版本的管理组件：
+
+| 类别 | 覆盖范围 |
 | :--- | :--- |
-| **14 大发行版家族** | Debian / Ubuntu（含 8.04~24.04、Mint、Pop!_OS、Zorin、Kali、Deepin、RPi OS、Armbian、Devuan）、RHEL / Fedora（CentOS 6/7/8/Stream9+、Rocky、AlmaLinux、Oracle Linux、openEuler、Anolis、Alinux、OpenCloudOS、Mageia、Photon OS）、SUSE / openSUSE（Leap / Tumbleweed / MicroOS / SLES）、Arch（Arch / ArchARM / Manjaro / Artix / EndeavourOS）、Alpine / postmarketOS、Gentoo / Funtoo、Void Linux、Slackware / Salix、Solus、NixOS、Clear Linux、OpenWrt / ImmortalWrt、Embedded（Buildroot / Yocto / TinyCore） |
-| **16 种包管理器** | `apt` (legacy + DEB822 `.sources`), `dnf`, `yum`, `tdnf`, `zypper`, `pacman`, `apk`, `xbps`, `emerge`, `opkg`, `urpmi`, `eopkg`, `swupd`, `slackpkg`, `slapt-get`, `nix-env` |
-| **13 种网络管理栈** | `Netplan` (兼容 18.04 `gateway4` 与 20.04+ `routes`), `NetworkManager (nmcli)`, `wicked`, `systemd-networkd`, `ifupdown (interfaces / BusyBox inline)`, `dhcpcd`, `ifcfg`, `netifrc`, `netctl`, `rc.inet1.conf`, `ConnMan`, `OpenWrt UCI` |
-| **9 种 Init 启动编排** | `systemd` (`.service`/`.timer`), `OpenRC`, `OpenWrt Procd`, `Runit`, `Dinit`, `Upstart`, `Slackware BSD rc`, `s6`, `SysVinit / BusyBox S<NN>` |
+| **发行版家族** | Ubuntu (8.04–24.04) / Debian (5–13) / Raspberry Pi OS / Armbian / Mint / Pop!_OS / Kali / Deepin / Devuan；RHEL / CentOS (6–Stream 9+) / Rocky / AlmaLinux / Fedora / Oracle Linux / openEuler / Anolis / Alibaba Cloud Linux / OpenCloudOS / Mageia / Photon OS；SUSE / openSUSE (Leap / Tumbleweed / MicroOS / SLES 11–15)；Arch / ArchARM / Manjaro / Artix / EndeavourOS；Alpine / postmarketOS；Gentoo / Funtoo；Void Linux；Slackware / Salix；Solus；NixOS；Clear Linux；OpenWrt / ImmortalWrt；Buildroot / Yocto |
+| **软件包管理器 (16 种)** | `apt` (`sources.list` & DEB822 `.sources`), `dnf`, `yum`, `tdnf`, `zypper`, `pacman`, `apk`, `xbps`, `emerge`, `opkg`, `urpmi`, `eopkg`, `swupd`, `slackpkg`, `slapt-get`, `nix-env` |
+| **网络/IP 管理组件 (13 种)** | `Netplan` (兼容 `gateway4` 与 `routes`), `NetworkManager (nmcli)`, `wicked`, `systemd-networkd`, `ifupdown` (`interfaces` & BusyBox 内联), `dhcpcd`, `ifcfg`, `netifrc`, `netctl`, `rc.inet1.conf`, `ConnMan`, `OpenWrt UCI` |
+| **Init 与开机编排 (9 种)** | `systemd` (`.service` & `.timer`), `OpenRC`, `OpenWrt Procd`, `Runit`, `Dinit`, `Upstart`, `Slackware BSD rc`, `s6`, `SysVinit / BusyBox` |
+| **其他核心组件** | SSH：`OpenSSH` (`sshd_config.d` / `ssh.socket` / 传统配置)、`Dropbear`；时间同步：`chrony`、`systemd-timesyncd`、`sysntpd`、`ntpd`/`openntpd`；防火墙：`ufw`、`firewalld`、`nftables`、`iptables`、`SuSEfirewall2`、`fw4/uci` |
 
 ---
 
-## 安全设计说明
-
-- 本工具所有远端提权凭证通过 SSH stdin 隔离通道传入，不落盘远端临时明文文件，也不在命令回显/日志中暴露；Dry-Run 命令预览对密码自动脱敏为 `********`。
-- 已保存主机密码与 `sudo` 密码仅在用户主动勾选「记住密码」时通过 Windows 系统凭据管理器（`keyring`）加密保存，不写入工程目录或配置文件。
-- 关键配置修改（软件源、`sshd_config`、`Netplan`、`interfaces`、`/etc/hosts` 等）均自动生成 `.initbackup.orig` 初始备份与语法预检自动回滚。
-
----
-
-## 开发与构建指南
+## 快速开始
 
 ### 环境要求
 
 - Windows 10 / 11 (x64)
 - Node.js >= 20 & pnpm >= 9
-- Rust stable toolchain (MSVC `x86_64-pc-windows-msvc`) & Visual Studio Build Tools (C++ Desktop workload)
+- Rust stable toolchain (MSVC `x86_64-pc-windows-msvc`) & Visual Studio Build Tools（勾选 C++ 桌面开发）
 
-### 本地开发与打包
+### 本地运行与打包
 
 ```powershell
-# 1. 安装前端依赖
+# 安装前端依赖
 pnpm install
 
-# 2. 启动桌面端开发模式（根目录 bat 会自动通过 vswhere 探测并加载 MSVC 环境）
+# 启动桌面端开发模式（自动探测本机 MSVC 编译环境）
 .\run-dev.bat
 
-# 3. 运行前端构建与 Rust 单元测试
-pnpm run build
-cargo test --manifest-path src-tauri\Cargo.toml
-
-# 4. 打包 Windows 独立可执行文件 (输出至 src-tauri\target\release\linux-init-tool.exe)
+# 编译 Windows 独立 Release 可执行文件（输出至 src-tauri\target\release\linux-init-tool.exe）
 .\build-release.bat
 ```
 
