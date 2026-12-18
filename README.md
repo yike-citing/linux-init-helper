@@ -78,7 +78,7 @@
 - **账号与权限管理**：创建新用户、修改已有用户密码（含强密码生成）、修改/重命名用户与迁移主目录、安全删除用户（内置当前登录账号与 `root` 保护）、授予/撤销 `sudo`/`wheel`/`doas` 权限。
 - **SSH 免密与登录加固**：优先选用本机已有私钥，或勾选一键生成 Ed25519 / RSA 密钥对并部署公钥、写本机 `~/.ssh/config`；独立验证私钥登录成功后可选关闭密码登录及调整 `PermitRootLogin`。
 - **多备选软件源切换**：内置清华 (TUNA)、阿里云、中科大 (USTC)、华为云、腾讯云、中科院软件所 (ISCAS)、官方源及私有源 URL，支持远端测速优选与一键还原备份。
-- **网络、主机名与 mDNS**：配置网卡静态 IP / DHCP，修改主机名并同步 `/etc/hosts`，启用 `avahi-daemon` / `umdns` 广播 `<hostname>.local`（支持本机一键测试解析）。
+- **网络、主机名与 mDNS**：配置网卡静态 IP / DHCP，修改主机名并同步 `/etc/hosts` 与路由器 DHCP Option 12 平滑续租刷新，启用 `avahi-daemon` / `umdns` 广播 `<hostname>.local`（支持本机一键测试解析）。
 - **克隆去重与 ARM 优化**：重置 `machine-id`、重生成 SSH Host Keys、清理克隆历史与规则、SD/eMMC 根分区扩容、`journald` 体积限制及 CPU 调频策略设置。
 - **软件包安装与卸载**：同时支持按清单勾选或自定义添加安装包，在列表最后一列通过红色卸载框批量移除冗余/冲突预装包（内置核心系统包防误删拦截），可选是否同步清理配置与孤儿依赖。
 - **系统基线设置**：时区与 NTP 校时、防火墙（放行端口或关闭）、SELinux 模式、Swap 创建或关闭、文件句柄优化、TCP BBR、IPv4 转发、禁用休眠挂起、自定义后置脚本。
@@ -102,13 +102,18 @@
 
 ## 快速开始
 
-### 环境要求
+### 直接下载单文件版（推荐）
+
+- Windows 10 / 11 (x64) 用户可直接前往 [GitHub Releases](https://github.com/yike-citing/linux-init-helper/releases) 下载独立单文件绿色版 `.exe`（或 U 盘便携压缩包），双击即可运行，无需安装 Node.js 或 Rust 环境，也不依赖外部 DLL。
+- **U 盘便携模式**：在 `.exe` 同级目录下新建一个名为 `data` 的文件夹（或直接解压 Release 中的 `*-udisk-portable.zip`），保存的历史主机与自定义模板将自动存放在 `data/` 中随身携带，不在他人电脑 C 盘或系统凭据管理器留下任何记录。
+
+### 源码环境要求
 
 - Windows 10 / 11 (x64)
 - Node.js >= 20 & pnpm >= 9
 - Rust stable toolchain (MSVC `x86_64-pc-windows-msvc`) & Visual Studio Build Tools（勾选 C++ 桌面开发）
 
-### 本地运行与打包
+### 本地运行与单 EXE 打包
 
 ```powershell
 # 安装前端依赖
@@ -117,8 +122,10 @@ pnpm install
 # 启动桌面端开发模式（自动探测本机 MSVC 编译环境）
 .\run-dev.bat
 
-# 编译 Windows 独立 Release 可执行文件（输出至 src-tauri\target\release\linux-init-tool.exe）
+# 一键打包纯净单文件绿色版 EXE（输出至 release\linux初始化助手.exe）
 .\build-release.bat
+# 或使用 pnpm 脚本：
+pnpm run build:exe
 ```
 
 ---

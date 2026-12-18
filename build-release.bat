@@ -21,6 +21,8 @@ pnpm build
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 cargo build --release --features custom-protocol --manifest-path "%~dp0src-tauri\Cargo.toml"
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+if not exist "%~dp0release" mkdir "%~dp0release"
+copy /Y "%~dp0src-tauri\target\release\linux-init-tool.exe" "%~dp0release\linux初始化助手.exe" >nul
 echo.
-echo [完成] 可执行文件已输出至: %~dp0src-tauri\target\release\linux-init-tool.exe
-pause
+echo [完成] 单文件绿色可执行程序已输出至: %~dp0release\linux初始化助手.exe
+if /I not "%~1"=="--no-pause" pause

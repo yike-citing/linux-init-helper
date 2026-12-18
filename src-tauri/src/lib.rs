@@ -1365,4 +1365,32 @@ WICKED_ACTIVE=active
         let sl_txt = String::from_utf8(B64.decode(sl_b64).unwrap()).unwrap();
         assert!(sl_txt.contains("DHCP_HOSTNAME[0]=\"slack-gw\""));
     }
+
+    #[test]
+    fn test_udisk_portable_mode_resolution() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("linux_init_portable_test_{}", uuid::Uuid::new_v4()));
+        let exe_dir = tmp_root.join("usb");
+        let sys_base = tmp_root.join("appdata");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&sys_base).unwrap();
+        let dummy_exe = exe_dir.join("linux初始化助手.exe");
+
+        // 无 data 目录时使用系统 AppData\LinuxInitTool
+        let (dir_default, is_port_default) =
+            storage::resolve_storage_dir(Some(&dummy_exe), Some(sys_base.clone())).unwrap();
+        assert!(!is_port_default);
+        assert_eq!(dir_default, sys_base.join("LinuxInitTool"));
+        assert!(dir_default.is_dir());
+
+        // 同级存在 data 目录时自动切换为 U 盘便携模式
+        let portable_data = exe_dir.join("data");
+        std::fs::create_dir_all(&portable_data).unwrap();
+        let (dir_port, is_port_enabled) =
+            storage::resolve_storage_dir(Some(&dummy_exe), Some(sys_base)).unwrap();
+        assert!(is_port_enabled);
+        assert_eq!(dir_port, portable_data);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 }

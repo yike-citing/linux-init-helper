@@ -1,0 +1,98 @@
+name: Release Portable Single EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "9"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend TypeScript & Vite build
+        run: pnpm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build slim standalone Windows EXE
+        run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Package single-file EXE & U-disk portable bundle
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) { $tag = "dev" }
+          New-Item -ItemType Directory -Force -Path "release_dist" | Out-Null
+
+          $singleExe = "release_dist/linux-init-helper-$tag-windows-x64-portable.exe"
+          Copy-Item "src-tauri/target/release/linux-init-tool.exe" $singleExe -Force
+
+          $stageDir = "release_dist/udisk_stage"
+          New-Item -ItemType Directory -Force -Path "$stageDir/data" | Out-Null
+          Copy-Item "src-tauri/target/release/linux-init-tool.exe" "$stageDir/linux初始化助手.exe" -Force
+          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value "保留此 data 目录即启用 U 盘便携模式，保存的主机列表与自定义模板将存储于此目录，不会写入宿主电脑 C 盘或系统凭据管理器。"
+
+          $zipPath = "release_dist/linux-init-helper-$tag-windows-x64-udisk-portable.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
+          Remove-Item $stageDir -Recurse -Force
+
+          $hashes = Get-FileHash "release_dist/*" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
+          Set-Content -Path "release_dist/SHA256SUMS.txt" -Encoding UTF8 -Value $hashes
+          Get-ChildItem "release_dist"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "linux初始化助手 ${{ github.ref_name }}"
+          body: |
+            ### 更新亮点
+            - **纯净单文件绿色版**：仅需单个 `.exe` 即可在 Windows 10 / 11 (x64) 上双击运行，内嵌前端界面与全部资源，无任何第三方 DLL 依赖，并开启 Release LTO 体积瘦身。
+            - **U 盘便携模式**：支持在 `.exe` 同级目录放置 `data/` 文件夹（也可直接下载下方 `-udisk-portable.zip` 解压至 U 盘），主机列表与预设模板随盘携带，宿主电脑零残留、凭据零落盘。
+            - **路由器 DHCP 主机名同步**：设置主机名后自动写入各发行版/网管组件的 DHCP Option 12 配置并零断连平滑续租，刷新路由器 DHCP 客户端列表。
+
+            ### 产物说明
+            - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）
+            - `*-windows-x64-udisk-portable.zip`：U 盘便携完整包（内置 `linux初始化助手.exe` 与 `data/` 目录）
+            - `SHA256SUMS.txt`：产物校验和
+          files: |
+            release_dist/linux-init-helper-*-windows-x64-portable.exe
+            release_dist/linux-init-helper-*-windows-x64-udisk-portable.zip
+            release_dist/SHA256SUMS.txt

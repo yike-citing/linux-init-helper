@@ -9,14 +9,38 @@ use std::path::PathBuf;
 
 const KEYRING_SERVICE: &str = "com.linuxinit.desktop";
 
-fn app_data_dir() -> Result<PathBuf> {
-    let base = dirs::data_dir()
-        .or_else(dirs::config_dir)
-        .context("无法获取系统 AppData 目录")?;
+/// 根据可执行文件路径与系统数据目录解析最终配置存储目录，返回 `(存储目录, 是否处于U盘便携模式)`
+pub fn resolve_storage_dir(
+    exe_path: Option<&std::path::Path>,
+    system_data_base: Option<PathBuf>,
+) -> Result<(PathBuf, bool)> {
+    if let Some(exe) = exe_path {
+        if let Some(exe_dir) = exe.parent() {
+            let portable_dir = exe_dir.join("data");
+            if portable_dir.is_dir() {
+                return Ok((portable_dir, true));
+            }
+        }
+    }
+    let base = system_data_base.context("无法获取系统 AppData 目录")?;
     let dir = base.join("LinuxInitTool");
     if !dir.exists() {
         fs::create_dir_all(&dir)?;
     }
+    Ok((dir, false))
+}
+
+pub fn is_portable_mode() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data").is_dir()))
+        .unwrap_or(false)
+}
+
+fn app_data_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let sys_base = dirs::data_dir().or_else(dirs::config_dir);
+    let (dir, _) = resolve_storage_dir(exe.as_deref(), sys_base)?;
     Ok(dir)
 }
 
@@ -41,10 +65,15 @@ pub fn load_saved_hosts() -> Result<Vec<SavedHostProfile>> {
 }
 
 pub fn save_host_profile(
-    profile: SavedHostProfile,
+    mut profile: SavedHostProfile,
     password: Option<&str>,
     sudo_password: Option<&str>,
 ) -> Result<Vec<SavedHostProfile>> {
+    let portable = is_portable_mode();
+    if portable {
+        profile.remember_secret = false;
+    }
+
     let mut list = load_saved_hosts().unwrap_or_default();
     if let Some(pos) = list.iter().position(|h| {
         h.id == profile.id
@@ -55,27 +84,29 @@ pub fn save_host_profile(
         list.insert(0, profile.clone());
     }
 
-    if profile.remember_secret {
-        if let Some(pwd) = password {
-            if !pwd.is_empty() {
-                if let Ok(entry) =
-                    keyring::Entry::new(KEYRING_SERVICE, &format!("pwd:{}", profile.id))
-                {
-                    let _ = entry.set_password(pwd);
+    if !portable {
+        if profile.remember_secret {
+            if let Some(pwd) = password {
+                if !pwd.is_empty() {
+                    if let Ok(entry) =
+                        keyring::Entry::new(KEYRING_SERVICE, &format!("pwd:{}", profile.id))
+                    {
+                        let _ = entry.set_password(pwd);
+                    }
                 }
             }
-        }
-        if let Some(spwd) = sudo_password {
-            if !spwd.is_empty() {
-                if let Ok(entry) =
-                    keyring::Entry::new(KEYRING_SERVICE, &format!("sudo:{}", profile.id))
-                {
-                    let _ = entry.set_password(spwd);
+            if let Some(spwd) = sudo_password {
+                if !spwd.is_empty() {
+                    if let Ok(entry) =
+                        keyring::Entry::new(KEYRING_SERVICE, &format!("sudo:{}", profile.id))
+                    {
+                        let _ = entry.set_password(spwd);
+                    }
                 }
             }
+        } else {
+            delete_host_secrets(&profile.id);
         }
-    } else {
-        delete_host_secrets(&profile.id);
     }
 
     let json = serde_json::to_string_pretty(&list)?;
@@ -84,6 +115,9 @@ pub fn save_host_profile(
 }
 
 pub fn load_host_secrets(profile_id: &str) -> (Option<String>, Option<String>) {
+    if is_portable_mode() {
+        return (None, None);
+    }
     let pwd = keyring::Entry::new(KEYRING_SERVICE, &format!("pwd:{}", profile_id))
         .ok()
         .and_then(|e| e.get_password().ok());
@@ -94,6 +128,9 @@ pub fn load_host_secrets(profile_id: &str) -> (Option<String>, Option<String>) {
 }
 
 pub fn delete_host_secrets(profile_id: &str) {
+    if is_portable_mode() {
+        return;
+    }
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &format!("pwd:{}", profile_id)) {
         let _ = entry.delete_credential();
     }
