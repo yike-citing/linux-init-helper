@@ -448,6 +448,8 @@ pub struct HostnameConfigReq {
     pub new_hostname: String,
     #[serde(default = "default_true")]
     pub update_hosts_file: bool,
+    #[serde(default = "default_true")]
+    pub sync_dhcp_hostname: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

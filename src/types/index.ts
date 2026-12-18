@@ -290,6 +290,7 @@ export interface IpConfigReq {
 export interface HostnameConfigReq {
   new_hostname: string;
   update_hosts_file: boolean;
+  sync_dhcp_hostname?: boolean;
 }
 
 export interface MdnsConfigReq {

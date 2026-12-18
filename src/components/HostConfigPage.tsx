@@ -411,6 +411,15 @@ export const HostConfigPage: React.FC<Props> = ({
     probe.os_id === "ubuntu" &&
     !["x86_64", "amd64", "i686", "i386"].includes(probe.arch);
 
+  const primaryNic = useMemo(
+    () => probe.nics.find((n) => n.is_primary) || probe.nics[0],
+    [probe.nics]
+  );
+
+  const isEffectiveStaticIp =
+    (f.checkIpConfig && f.ipMode === "static") ||
+    (!f.checkIpConfig && !!primaryNic && !primaryNic.is_dhcp);
+
   const probeInstalledSet = useMemo(() => {
     const set = new Set<string>();
     for (const p of probe.installed_packages || []) {
@@ -1523,15 +1532,34 @@ export const HostConfigPage: React.FC<Props> = ({
                       })
                     }
                   />
-                  <Checkbox
-                    style={{ marginTop: 6 }}
-                    checked={f.updateHostsFile}
-                    onChange={(e) =>
-                      onUpdateForm({ updateHostsFile: e.target.checked })
-                    }
-                  >
-                    同步更新 /etc/hosts
-                  </Checkbox>
+                  <Space direction="vertical" size={4} style={{ marginTop: 6, width: "100%" }}>
+                    <Checkbox
+                      checked={f.updateHostsFile}
+                      onChange={(e) =>
+                        onUpdateForm({ updateHostsFile: e.target.checked })
+                      }
+                    >
+                      同步更新 /etc/hosts
+                    </Checkbox>
+                    <Tooltip title="写入网管组件的 DHCP Option 12 主机名配置，并在不断开当前 SSH 连接的前提下触发 DHCP 平滑续租，使路由器后台立即刷新设备名称">
+                      <Checkbox
+                        checked={f.syncDhcpHostname}
+                        onChange={(e) =>
+                          onUpdateForm({ syncDhcpHostname: e.target.checked })
+                        }
+                      >
+                        同步刷新路由器 DHCP 主机名 (Option 12)
+                      </Checkbox>
+                    </Tooltip>
+                    {f.checkHostname && f.syncDhcpHostname && isEffectiveStaticIp && (
+                      <Typography.Text
+                        type="warning"
+                        style={{ fontSize: 11, lineHeight: 1.35 }}
+                      >
+                        提示：主网卡当前为静态 IP，不会向路由器发送 DHCP 续租请求；路由器 DHCP 列表仅展示动态 IP 主机。
+                      </Typography.Text>
+                    )}
+                  </Space>
                 </div>
               </Col>
 

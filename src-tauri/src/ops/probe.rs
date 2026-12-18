@@ -247,6 +247,19 @@ for devpath in /sys/class/net/*; do
       [ "$method" = "manual" ] && is_dyn=0
     fi
   fi
+  if [ "$is_dyn" = "0" ]; then
+    if ps w 2>/dev/null | grep -Eq "[u]dhcpc.*${dev}|[d]hclient.*${dev}|[d]hcpcd.*${dev}"; then
+      is_dyn=1
+    elif grep -Eq "^[[:space:]]*iface[[:space:]]+${dev}[[:space:]]+inet[[:space:]]+dhcp" /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null; then
+      is_dyn=1
+    elif [ -f "/etc/sysconfig/network-scripts/ifcfg-${dev}" ] && grep -Eqi '^BOOTPROTO=.*dhcp' "/etc/sysconfig/network-scripts/ifcfg-${dev}" 2>/dev/null; then
+      is_dyn=1
+    elif [ -f "/etc/sysconfig/network/ifcfg-${dev}" ] && grep -Eqi '^BOOTPROTO=.*dhcp' "/etc/sysconfig/network/ifcfg-${dev}" 2>/dev/null; then
+      is_dyn=1
+    elif command -v uci >/dev/null 2>&1 && [ "$(uci -q get network.lan.proto 2>/dev/null)" = "dhcp" ]; then
+      is_dyn=1
+    fi
+  fi
   [ -z "$dev_dns" ] && dev_dns="$GLOBAL_DNS"
   is_prim=0
   [ "$dev" = "$DEF_DEV" ] && is_prim=1

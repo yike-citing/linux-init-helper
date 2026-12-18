@@ -434,6 +434,7 @@ async fn run_single_batch_worker(
             host_plan.hostname = Some(HostnameConfigReq {
                 new_hostname: th_clean.to_string(),
                 update_hosts_file: true,
+                sync_dhcp_hostname: true,
             });
         }
     }

@@ -11,6 +11,15 @@ pub fn build_ip_config_script(
     probe: &HostProbeInfo,
     req: &IpConfigReq,
 ) -> Result<String, String> {
+    build_ip_config_script_with_hostname(probe, req, None)
+}
+
+/// 生成修改网卡静态 IP / DHCP 的脚本，并在 DHCP 模式下同时写入 Option 12 主机名上报配置
+pub fn build_ip_config_script_with_hostname(
+    probe: &HostProbeInfo,
+    req: &IpConfigReq,
+    target_hostname: Option<&str>,
+) -> Result<String, String> {
     let raw_nic = req.nic_name.trim();
     let nic = if raw_nic.is_empty() || raw_nic == "auto" {
         probe
@@ -56,6 +65,15 @@ pub fn build_ip_config_script(
         d.parse::<std::net::Ipv4Addr>()
             .map_err(|_| format!("无效的 DNS IPv4 地址: {}", d))?;
     }
+
+    let eff_dhcp_host: Option<&str> = target_hostname
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let cur = probe.hostname.trim();
+            if cur.is_empty() { None } else { Some(cur) }
+        })
+        .filter(|s| *s != "localhost" && validate_hostname(s).is_ok());
 
     let mut lines = vec!["set -e".to_string()];
 
@@ -107,10 +125,11 @@ fi",
                     ));
                 }
             } else {
-                lines.push(
-                    "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no connection.autoconnect yes"
-                        .to_string(),
-                );
+                let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
+                if let Some(eh) = eff_dhcp_host {
+                    nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
+                }
+                lines.push(nm_cmd);
             }
 
             lines.push(
@@ -232,6 +251,14 @@ sed -i '/# >>> LinuxInitTool >>>/,/# <<< LinuxInitTool <<</d' /etc/dhcpcd.conf"
                     "printf '\\n%s\\n' \"$(printf '%s' '{}' | base64 -d)\" >> /etc/dhcpcd.conf",
                     b64
                 ));
+            } else {
+                lines.push(
+                    "if [ -f /etc/dhcpcd.conf ]; then\n\
+  sed -i -E 's|^\\s*nohostname\\b|# nohostname|g' /etc/dhcpcd.conf\n\
+  grep -Eq '^\\s*hostname\\b' /etc/dhcpcd.conf || printf '\\nhostname\\n' >> /etc/dhcpcd.conf\n\
+fi"
+                        .to_string(),
+                );
             }
             lines.push(
                 "echo 'dhcpcd 配置已更新，1 秒后异步重启网络服务...'\nnohup sh -c 'sleep 1 && (systemctl restart dhcpcd || rc-service dhcpcd restart || service dhcpcd restart || /etc/init.d/dhcpcd restart)' >/dev/null 2>&1 &"
@@ -259,6 +286,9 @@ sed -i '/# >>> LinuxInitTool >>>/,/# <<< LinuxInitTool <<</d' /etc/dhcpcd.conf"
                 }
             } else {
                 body.push_str("BOOTPROTO=dhcp\n");
+                if let Some(eh) = eff_dhcp_host {
+                    body.push_str(&format!("DHCP_HOSTNAME={}\n", eh));
+                }
             }
             let b64 = B64.encode(body.as_bytes());
             lines.push(format!(
@@ -354,6 +384,9 @@ uci delete network.lan.netmask 2>/dev/null || true\n\
 uci delete network.lan.gateway 2>/dev/null || true"
                         .to_string(),
                 );
+                if let Some(eh) = eff_dhcp_host {
+                    lines.push(format!("uci set network.lan.hostname={}", sh_quote(eh)));
+                }
             }
             lines.push(
                 "uci commit network\n\
@@ -371,7 +404,7 @@ nohup sh -c 'sleep 1 && /etc/init.d/network reload' >/dev/null 2>&1 &"
             if is_static {
                 ifcfg.push_str(&format!("BOOTPROTO='static'\nIPADDR='{}'\n", cidr_str));
             } else {
-                ifcfg.push_str("BOOTPROTO='dhcp'\n");
+                ifcfg.push_str("BOOTPROTO='dhcp'\nDHCLIENT_SET_HOSTNAME='no'\nDHCLIENT_HOSTNAME_OPTION='AUTO'\n");
             }
             let ifcfg_b64 = B64.encode(ifcfg.as_bytes());
             let ifcfg_path = format!("/etc/sysconfig/network/ifcfg-{}", nic);
@@ -428,11 +461,18 @@ nohup sh -c 'sleep 1 && wicked ifreload all' >/dev/null 2>&1 &",
                 }
             } else {
                 body.push_str(&format!("config_{nic}=\"dhcp\"\n", nic = nic));
+                if let Some(eh) = eff_dhcp_host {
+                    body.push_str(&format!(
+                        "dhcpcd_{nic}=\"-h {eh}\"\nudhcpc_opts_{nic}=\"-x hostname:{eh}\"\n",
+                        nic = nic,
+                        eh = eh
+                    ));
+                }
             }
             let b64 = B64.encode(body.as_bytes());
             lines.push(format!(
                 "[ -f /etc/conf.d/net ] && [ ! -f /etc/conf.d/net.initbackup.orig ] && cp -a /etc/conf.d/net /etc/conf.d/net.initbackup.orig || true\n\
-sed -i -E '/^(config|routes|dns_servers)_{nic}=/d' /etc/conf.d/net 2>/dev/null || true\n\
+sed -i -E '/^(config|routes|dns_servers|dhcpcd|udhcpc_opts)_{nic}=/d' /etc/conf.d/net 2>/dev/null || true\n\
 printf '\\n%s\\n' \"$(printf '%s' '{b64}' | base64 -d)\" >> /etc/conf.d/net\n\
 ln -sf /etc/init.d/net.lo /etc/init.d/net.{nic} 2>/dev/null || true\n\
 rc-update add net.{nic} default >/dev/null 2>&1 || true\n\
@@ -489,9 +529,13 @@ nohup sh -c 'sleep 1 && netctl restart {pn}' >/dev/null 2>&1 &",
                     gw = gw_opt.as_deref().unwrap_or("")
                 )
             } else {
+                let hn_line = eff_dhcp_host
+                    .map(|eh| format!("DHCP_HOSTNAME[0]=\"{}\"\n", eh))
+                    .unwrap_or_default();
                 format!(
-                    "# >>> LinuxInitTool >>>\nIFNAME[0]=\"{nic}\"\nIPADDR[0]=\"\"\nNETMASK[0]=\"\"\nUSE_DHCP[0]=\"yes\"\nGATEWAY=\"\"\n# <<< LinuxInitTool <<<\n",
-                    nic = nic
+                    "# >>> LinuxInitTool >>>\nIFNAME[0]=\"{nic}\"\nIPADDR[0]=\"\"\nNETMASK[0]=\"\"\nUSE_DHCP[0]=\"yes\"\n{hn}GATEWAY=\"\"\n# <<< LinuxInitTool <<<\n",
+                    nic = nic,
+                    hn = hn_line
                 )
             };
             let b64 = B64.encode(snippet.as_bytes());
@@ -559,6 +603,9 @@ nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 manual {ip} {nm} {gw} 
                 }
             } else {
                 snippet.push_str(&format!("iface {nic} inet dhcp\n", nic = nic));
+                if let Some(eh) = eff_dhcp_host {
+                    snippet.push_str(&format!("    hostname {}\n", eh));
+                }
             }
             let snippet_marked = format!(
                 "# >>> LinuxInitTool {nic} >>>\n{snip}# <<< LinuxInitTool {nic} <<<\n",
@@ -602,17 +649,29 @@ nohup sh -c 'sleep 1 && (systemctl restart networking || rc-service networking r
     Ok(lines.join("\n"))
 }
 
-/// 生成修改主机名并同步更新 `/etc/hosts` 与重载 mDNS 的脚本
-pub fn build_hostname_script(req: &HostnameConfigReq, old_hostname: &str) -> Result<String, String> {
+/// 生成修改主机名、同步更新 `/etc/hosts`、更新 DHCP Option 12 并平滑续租以刷新路由器列表的脚本
+pub fn build_hostname_script(
+    probe: &HostProbeInfo,
+    req: &HostnameConfigReq,
+    upcoming_ip_mode: Option<&str>,
+) -> Result<String, String> {
     validate_hostname(&req.new_hostname)?;
     let new_h = req.new_hostname.trim();
     let new_q = sh_quote(new_h);
-    let old_h = old_hostname.trim();
+    let old_h = probe.hostname.trim();
+    let hint_nic = probe
+        .nics
+        .iter()
+        .find(|n| n.is_primary)
+        .or_else(|| probe.nics.first())
+        .map(|n| n.name.as_str())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .unwrap_or("");
 
     let mut lines = vec![
         "set -e".to_string(),
         format!(
-            "if command -v hostnamectl >/dev/null 2>&1; then\n  hostnamectl set-hostname {nh}\nelif command -v uci >/dev/null 2>&1 && [ -f /etc/config/system ]; then\n  uci set system.@system[0].hostname={nh}\n  uci commit system\n  echo {nh} > /proc/sys/kernel/hostname\n  /etc/init.d/system reload 2>/dev/null || true\nelif command -v rc-service >/dev/null 2>&1; then\n  echo {nh} > /etc/hostname\n  hostname -F /etc/hostname 2>/dev/null || hostname {nh}\n  rc-service hostname restart 2>/dev/null || true\nelse\n  echo {nh} > /etc/hostname\n  if [ -f /etc/sysconfig/network ]; then\n    if grep -q '^HOSTNAME=' /etc/sysconfig/network; then sed -i -E 's|^HOSTNAME=.*|HOSTNAME={nh_raw}|' /etc/sysconfig/network; else echo 'HOSTNAME={nh_raw}' >> /etc/sysconfig/network; fi\n  fi\n  hostname {nh} 2>/dev/null || echo {nh} > /proc/sys/kernel/hostname\nfi",
+            "if command -v hostnamectl >/dev/null 2>&1; then\n  hostnamectl set-hostname {nh}\nelif command -v uci >/dev/null 2>&1 && [ -f /etc/config/system ]; then\n  uci set system.@system[0].hostname={nh}\n  uci commit system\n  echo {nh} > /proc/sys/kernel/hostname\n  /etc/init.d/system reload 2>/dev/null || true\nelif command -v rc-service >/dev/null 2>&1; then\n  echo {nh} > /etc/hostname\n  hostname -F /etc/hostname 2>/dev/null || hostname {nh}\n  rc-service hostname restart 2>/dev/null || true\nelse\n  echo {nh} > /etc/hostname\n  [ -f /etc/HOSTNAME ] && echo {nh} > /etc/HOSTNAME || true\n  if [ -f /etc/sysconfig/network ]; then\n    if grep -q '^HOSTNAME=' /etc/sysconfig/network; then sed -i -E 's|^HOSTNAME=.*|HOSTNAME={nh_raw}|' /etc/sysconfig/network; else echo 'HOSTNAME={nh_raw}' >> /etc/sysconfig/network; fi\n  fi\n  hostname {nh} 2>/dev/null || echo {nh} > /proc/sys/kernel/hostname\nfi",
             nh = new_q,
             nh_raw = new_h
         ),
@@ -645,7 +704,174 @@ fi",
         "if systemctl is-active avahi-daemon >/dev/null 2>&1; then systemctl restart avahi-daemon || true\nelif command -v rc-service >/dev/null 2>&1 && rc-service avahi-daemon status >/dev/null 2>&1; then rc-service avahi-daemon restart || true\nelif [ -x /etc/init.d/umdns ]; then /etc/init.d/umdns restart || true; fi"
             .to_string(),
     );
-    lines.push(format!("echo '主机名已更新为:' $(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"));
+
+    if req.sync_dhcp_hostname {
+        lines.push(format!(
+            "PRIM_NIC={hint}\n\
+if [ -z \"$PRIM_NIC\" ]; then\n\
+  PRIM_NIC=$(ip -4 route show default 2>/dev/null | awk '{{for(i=1;i<=NF;i++) if($i==\"dev\") {{print $(i+1); exit}}}}' || true)\n\
+fi\n\
+TRUE_BIN=$(command -v true 2>/dev/null || echo /bin/true)\n\
+[ -x \"$TRUE_BIN\" ] || TRUE_BIN=true\n\
+# 1. 更新常见 DHCP 客户端配置中的 Option 12 (Host Name) 上报设置\n\
+for DHC in /etc/dhcp/dhclient.conf /etc/dhcp3/dhclient.conf; do\n\
+  if [ -f \"$DHC\" ] && ! grep -Eq '^[[:space:]]*send[[:space:]]+host-name[[:space:]]*=[[:space:]]*gethostname\\(\\)' \"$DHC\"; then\n\
+    if grep -Eq '^[[:space:]]*send[[:space:]]+host-name\\b' \"$DHC\"; then\n\
+      sed -i -E 's|^[[:space:]]*send[[:space:]]+host-name.*|send host-name \"{nh_raw}\";|' \"$DHC\" 2>/dev/null || true\n\
+    else\n\
+      printf '\\nsend host-name \"{nh_raw}\";\\n' >> \"$DHC\" 2>/dev/null || true\n\
+    fi\n\
+  fi\n\
+done\n\
+if [ -f /etc/dhcpcd.conf ]; then\n\
+  sed -i -E 's|^[[:space:]]*nohostname\\b|# nohostname|' /etc/dhcpcd.conf 2>/dev/null || true\n\
+  grep -Eq '^[[:space:]]*hostname\\b' /etc/dhcpcd.conf 2>/dev/null || printf '\\nhostname\\n' >> /etc/dhcpcd.conf 2>/dev/null || true\n\
+fi\n\
+if [ -n \"$PRIM_NIC\" ] && [ -f \"/etc/sysconfig/network-scripts/ifcfg-$PRIM_NIC\" ] && grep -Eqi '^BOOTPROTO=.*dhcp' \"/etc/sysconfig/network-scripts/ifcfg-$PRIM_NIC\" 2>/dev/null; then\n\
+  IFCFG_F=\"/etc/sysconfig/network-scripts/ifcfg-$PRIM_NIC\"\n\
+  if grep -Eq '^[[:space:]]*DHCP_HOSTNAME=' \"$IFCFG_F\"; then\n\
+    sed -i -E 's|^[[:space:]]*DHCP_HOSTNAME=.*|DHCP_HOSTNAME=\"{nh_raw}\"|' \"$IFCFG_F\" 2>/dev/null || true\n\
+  else\n\
+    printf 'DHCP_HOSTNAME=\"{nh_raw}\"\\n' >> \"$IFCFG_F\" 2>/dev/null || true\n\
+  fi\n\
+fi\n\
+if [ -f /etc/sysconfig/network/dhcp ]; then\n\
+  if grep -Eq '^[[:space:]]*DHCLIENT_HOSTNAME_OPTION=' /etc/sysconfig/network/dhcp; then\n\
+    sed -i -E 's|^[[:space:]]*DHCLIENT_HOSTNAME_OPTION=.*|DHCLIENT_HOSTNAME_OPTION=\"AUTO\"|' /etc/sysconfig/network/dhcp 2>/dev/null || true\n\
+  else\n\
+    printf 'DHCLIENT_HOSTNAME_OPTION=\"AUTO\"\\n' >> /etc/sysconfig/network/dhcp 2>/dev/null || true\n\
+  fi\n\
+  if grep -Eq '^[[:space:]]*DHCLIENT_SET_HOSTNAME=' /etc/sysconfig/network/dhcp; then\n\
+    sed -i -E 's|^[[:space:]]*DHCLIENT_SET_HOSTNAME=.*|DHCLIENT_SET_HOSTNAME=\"no\"|' /etc/sysconfig/network/dhcp 2>/dev/null || true\n\
+  fi\n\
+fi\n\
+if [ -n \"$PRIM_NIC\" ]; then\n\
+  for IFACE_F in /etc/network/interfaces /etc/network/interfaces.d/*; do\n\
+    [ -f \"$IFACE_F\" ] || continue\n\
+    if grep -Eq \"^[[:space:]]*iface[[:space:]]+$PRIM_NIC[[:space:]]+inet[[:space:]]+dhcp\" \"$IFACE_F\" 2>/dev/null; then\n\
+      TMP_IFACE=\"${{IFACE_F}}.inittmp.$$\"\n\
+      if awk -v nic=\"$PRIM_NIC\" -v hn=\"{nh_raw}\" '\n\
+        BEGIN {{ in_stanza=0; has_hn=0 }}\n\
+        /^[[:space:]]*(iface|auto|allow-|mapping|source)/ {{\n\
+          if (in_stanza && !has_hn) {{ print \"    hostname \" hn }}\n\
+          in_stanza=0; has_hn=0\n\
+        }}\n\
+        $1 == \"iface\" && $2 == nic && $3 == \"inet\" && $4 == \"dhcp\" {{ in_stanza=1 }}\n\
+        in_stanza && /^[[:space:]]*hostname[[:space:]]+/ {{\n\
+          sub(/hostname[[:space:]]+.*/, \"hostname \" hn); has_hn=1\n\
+        }}\n\
+        {{ print }}\n\
+        END {{ if (in_stanza && !has_hn) {{ print \"    hostname \" hn }} }}\n\
+      ' \"$IFACE_F\" > \"$TMP_IFACE\" 2>/dev/null; then\n\
+        cat \"$TMP_IFACE\" > \"$IFACE_F\" 2>/dev/null || true\n\
+      fi\n\
+      rm -f \"$TMP_IFACE\" 2>/dev/null || true\n\
+    fi\n\
+  done\n\
+fi\n\
+if [ -f /etc/rc.d/rc.inet1.conf ]; then\n\
+  if grep -Eq '^[[:space:]]*DHCP_HOSTNAME\\[0\\]=' /etc/rc.d/rc.inet1.conf; then\n\
+    sed -i -E 's|^[[:space:]]*DHCP_HOSTNAME\\[0\\]=.*|DHCP_HOSTNAME[0]=\"{nh_raw}\"|' /etc/rc.d/rc.inet1.conf 2>/dev/null || true\n\
+  else\n\
+    printf '\\nDHCP_HOSTNAME[0]=\"{nh_raw}\"\\n' >> /etc/rc.d/rc.inet1.conf 2>/dev/null || true\n\
+  fi\n\
+fi\n\
+if [ -n \"$PRIM_NIC\" ] && [ -f /etc/conf.d/net ] && grep -Eq \"^[[:space:]]*config_$PRIM_NIC=\\\"dhcp\\\"\" /etc/conf.d/net 2>/dev/null; then\n\
+  sed -i -E \"/^(dhcpcd|udhcpc_opts)_$PRIM_NIC=/d\" /etc/conf.d/net 2>/dev/null || true\n\
+  printf 'dhcpcd_%s=\"-h {nh_raw}\"\\nudhcpc_opts_%s=\"-x hostname:{nh_raw}\"\\n' \"$PRIM_NIC\" \"$PRIM_NIC\" >> /etc/conf.d/net 2>/dev/null || true\n\
+fi\n\
+if command -v uci >/dev/null 2>&1 && [ -f /etc/config/network ]; then\n\
+  UCI_CHANGED=0\n\
+  for UIF in lan wan wan6; do\n\
+    if [ \"$(uci -q get network.$UIF.proto 2>/dev/null || true)\" = \"dhcp\" ]; then\n\
+      uci set \"network.$UIF.hostname\"={nh} 2>/dev/null && UCI_CHANGED=1 || true\n\
+    fi\n\
+  done\n\
+  [ \"$UCI_CHANGED\" = \"1\" ] && uci commit network 2>/dev/null || true\n\
+fi\n\
+NM_DHCP_CONN=\"\"\n\
+if [ -n \"$PRIM_NIC\" ] && command -v nmcli >/dev/null 2>&1 && ( (command -v systemctl >/dev/null 2>&1 && systemctl is-active NetworkManager >/dev/null 2>&1) || pgrep -x NetworkManager >/dev/null 2>&1 ); then\n\
+  NM_CAND=$(nmcli -g GENERAL.CONNECTION device show \"$PRIM_NIC\" 2>/dev/null | head -n1 || true)\n\
+  if [ -n \"$NM_CAND\" ] && [ \"$(nmcli -g ipv4.method connection show \"$NM_CAND\" 2>/dev/null | head -n1 || true)\" = \"auto\" ]; then\n\
+    NM_DHCP_CONN=\"$NM_CAND\"\n\
+    nmcli connection modify \"$NM_DHCP_CONN\" ipv4.dhcp-send-hostname yes ipv4.dhcp-hostname {nh} >/dev/null 2>&1 || true\n\
+  fi\n\
+fi",
+            hint = sh_quote(hint_nic),
+            nh_raw = new_h,
+            nh = new_q,
+        ));
+
+        match upcoming_ip_mode {
+            Some("static") => {
+                lines.push("echo '提示: 收尾阶段即将切换为静态 IP，跳过 DHCP 主机名续租（路由器 DHCP 租约表仅展示动态分配主机）'".to_string());
+            }
+            Some("dhcp") => {
+                lines.push("echo '已写入 DHCP Option 12 主机名配置，将在收尾阶段切换 DHCP 时向路由器上报新主机名'".to_string());
+            }
+            _ => {
+                lines.push(format!(
+                    "# 2. 无中断触发主网卡 DHCP 平滑续租（绝不释放/清空当前 IP，保证 SSH 不断连）\n\
+DHCP_RENEWED=\"\"\n\
+sleep 0.3 2>/dev/null || sleep 1\n\
+if [ -n \"$PRIM_NIC\" ]; then\n\
+  if [ -n \"$NM_DHCP_CONN\" ]; then\n\
+    if nmcli device reapply \"$PRIM_NIC\" >/dev/null 2>&1; then\n\
+      DHCP_RENEWED=\"NetworkManager (nmcli device reapply $PRIM_NIC)\"\n\
+    fi\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v networkctl >/dev/null 2>&1 && ( (command -v systemctl >/dev/null 2>&1 && systemctl is-active systemd-networkd >/dev/null 2>&1) || pgrep -x systemd-networkd >/dev/null 2>&1 ); then\n\
+    if ip -4 -o addr show dev \"$PRIM_NIC\" 2>/dev/null | grep -q \"dynamic\" || networkctl status \"$PRIM_NIC\" 2>/dev/null | grep -Eqi \"DHCP4|DHCPv4\"; then\n\
+      if networkctl renew \"$PRIM_NIC\" >/dev/null 2>&1 || networkctl reconfigure \"$PRIM_NIC\" >/dev/null 2>&1; then\n\
+        DHCP_RENEWED=\"systemd-networkd (networkctl renew $PRIM_NIC)\"\n\
+      fi\n\
+    fi\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v uci >/dev/null 2>&1 && [ -f /etc/config/network ]; then\n\
+    for UIF in lan wan; do\n\
+      if [ \"$(uci -q get network.$UIF.proto 2>/dev/null || true)\" = \"dhcp\" ]; then\n\
+        if command -v ubus >/dev/null 2>&1 && ubus call \"network.interface.$UIF\" renew >/dev/null 2>&1; then\n\
+          DHCP_RENEWED=\"OpenWrt netifd (ubus renew $UIF)\"\n\
+        elif [ -x /etc/init.d/network ] && /etc/init.d/network reload >/dev/null 2>&1; then\n\
+          DHCP_RENEWED=\"OpenWrt network reload\"\n\
+        fi\n\
+      fi\n\
+    done\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v wicked >/dev/null 2>&1 && [ -f \"/etc/sysconfig/network/ifcfg-$PRIM_NIC\" ] && grep -Eqi '^BOOTPROTO=.*dhcp' \"/etc/sysconfig/network/ifcfg-$PRIM_NIC\" 2>/dev/null; then\n\
+    if wicked ifreload \"$PRIM_NIC\" >/dev/null 2>&1; then\n\
+      DHCP_RENEWED=\"wicked (ifreload $PRIM_NIC)\"\n\
+    fi\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v dhcpcd >/dev/null 2>&1 && pgrep -x dhcpcd >/dev/null 2>&1; then\n\
+    if dhcpcd -n \"$PRIM_NIC\" >/dev/null 2>&1; then\n\
+      DHCP_RENEWED=\"dhcpcd (dhcpcd -n $PRIM_NIC)\"\n\
+    fi\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v udhcpc >/dev/null 2>&1 && (ps w 2>/dev/null | grep -q \"[u]dhcpc\" || pgrep -x udhcpc >/dev/null 2>&1 || grep -Eq \"^[[:space:]]*iface[[:space:]]+$PRIM_NIC[[:space:]]+inet[[:space:]]+dhcp\" /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null); then\n\
+    CURR_IP=$(ip -4 -o addr show dev \"$PRIM_NIC\" 2>/dev/null | awk '{{split($4,a,\"/\"); print a[1]; exit}}' || true)\n\
+    if udhcpc -i \"$PRIM_NIC\" ${{CURR_IP:+-r \"$CURR_IP\"}} -x \"hostname:{nh_raw}\" -n -q -t 2 -T 2 -s \"$TRUE_BIN\" >/dev/null 2>&1 || udhcpc -i \"$PRIM_NIC\" ${{CURR_IP:+-r \"$CURR_IP\"}} -H {nh} -n -q -t 2 -T 2 -s \"$TRUE_BIN\" >/dev/null 2>&1; then\n\
+      DHCP_RENEWED=\"BusyBox udhcpc ($PRIM_NIC)\"\n\
+    fi\n\
+  fi\n\
+  if [ -z \"$DHCP_RENEWED\" ] && command -v dhclient >/dev/null 2>&1 && (ps w 2>/dev/null | grep -q \"[d]hclient\" || pgrep -x dhclient >/dev/null 2>&1); then\n\
+    (timeout 4 dhclient -4 -d -1 -sf \"$TRUE_BIN\" -lf /tmp/dhclient_init_hn.leases -pf /tmp/dhclient_init_hn.pid \"$PRIM_NIC\" </dev/null >/dev/null 2>&1 || dhclient -4 -1 -sf \"$TRUE_BIN\" -lf /tmp/dhclient_init_hn.leases -pf /tmp/dhclient_init_hn.pid \"$PRIM_NIC\" </dev/null >/dev/null 2>&1) && DHCP_RENEWED=\"ISC dhclient ($PRIM_NIC)\" || true\n\
+    rm -f /tmp/dhclient_init_hn.leases /tmp/dhclient_init_hn.pid 2>/dev/null || true\n\
+  fi\n\
+fi\n\
+if [ -n \"$DHCP_RENEWED\" ]; then\n\
+  echo \"已通过 $DHCP_RENEWED 向路由器平滑续租并上报 DHCP 主机名 (Option 12): {nh_raw}\"\n\
+else\n\
+  echo \"提示: 主网卡 ${{PRIM_NIC:-unknown}} 当前未运行活跃的 DHCP 客户端（可能为静态 IP 模式），路由器仅对 DHCP 租约展示主机名，请改用 mDNS (.local) 或路由器静态名称识别\"\n\
+fi",
+                    nh_raw = new_h,
+                    nh = new_q,
+                ));
+            }
+        }
+    }
+
+    lines.push("echo '主机名已更新为:' $(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)".to_string());
     Ok(lines.join("\n"))
 }
 
@@ -866,9 +1092,11 @@ pub async fn exec_ip_config(
     session: &ActiveSshSession,
     probe: &HostProbeInfo,
     req: &IpConfigReq,
+    target_hostname: Option<&str>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<Option<String>> {
-    let script = build_ip_config_script(probe, req).map_err(anyhow::Error::msg)?;
+    let script = build_ip_config_script_with_hostname(probe, req, target_hostname)
+        .map_err(anyhow::Error::msg)?;
     let out = session
         .exec_privileged(&script, app, "修改IP网络配置")
         .await?;
@@ -903,9 +1131,10 @@ pub async fn exec_hostname_config(
     session: &ActiveSshSession,
     probe: &HostProbeInfo,
     req: &HostnameConfigReq,
+    upcoming_ip_mode: Option<&str>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String> {
-    let script = build_hostname_script(req, &probe.hostname).map_err(anyhow::Error::msg)?;
+    let script = build_hostname_script(probe, req, upcoming_ip_mode).map_err(anyhow::Error::msg)?;
     let out = session
         .exec_privileged(&script, app, "配置主机名")
         .await?;

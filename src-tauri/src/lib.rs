@@ -1254,4 +1254,115 @@ WICKED_ACTIVE=active
         assert!(tpl.plan.change_user_pwd.unwrap().new_password.is_empty());
         assert!(tpl.plan.ssh_key.unwrap().passphrase.is_none());
     }
+
+    #[test]
+    fn test_hostname_dhcp_option12_sync_and_seamless_renew() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let probe = mock_ubuntu_arm_probe();
+        let req_sync = HostnameConfigReq {
+            new_hostname: "edge-node-08".into(),
+            update_hosts_file: true,
+            sync_dhcp_hostname: true,
+        };
+
+        let s_live = ops::network::build_hostname_script(&probe, &req_sync, None).unwrap();
+        assert!(s_live.contains("hostnamectl set-hostname 'edge-node-08'"));
+        assert!(s_live.contains("networkctl renew \"$PRIM_NIC\""));
+        assert!(s_live.contains("nmcli device reapply \"$PRIM_NIC\""));
+        assert!(s_live.contains("udhcpc -i \"$PRIM_NIC\"") && s_live.contains("-s \"$TRUE_BIN\""));
+        assert!(s_live.contains("DHCP_HOSTNAME="));
+        assert!(!s_live.contains("dhclient -r"));
+        assert!(!s_live.contains("ifdown"));
+
+        let s_static =
+            ops::network::build_hostname_script(&probe, &req_sync, Some("static")).unwrap();
+        assert!(s_static.contains("收尾阶段即将切换为静态 IP，跳过 DHCP 主机名续租"));
+        assert!(!s_static.contains("networkctl renew"));
+
+        let req_no_sync = HostnameConfigReq {
+            new_hostname: "edge-node-08".into(),
+            update_hosts_file: true,
+            sync_dhcp_hostname: false,
+        };
+        let s_nosync = ops::network::build_hostname_script(&probe, &req_no_sync, None).unwrap();
+        assert!(!s_nosync.contains("Option 12"));
+        assert!(!s_nosync.contains("networkctl renew"));
+
+        let dhcp_req = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: None,
+            mode: "dhcp".into(),
+            ipv4_cidr: None,
+            gateway: None,
+            dns_servers: vec![],
+        };
+
+        let mut p_nm = probe.clone();
+        p_nm.network_manager = NetworkManagerKind::Nmcli;
+        let nm_script =
+            ops::network::build_ip_config_script_with_hostname(&p_nm, &dhcp_req, Some("arm-box-1"))
+                .unwrap();
+        assert!(
+            nm_script.contains("ipv4.dhcp-send-hostname yes")
+                && nm_script.contains("ipv4.dhcp-hostname 'arm-box-1'")
+        );
+
+        let mut p_ifcfg = probe.clone();
+        p_ifcfg.network_manager = NetworkManagerKind::Ifcfg;
+        let ifcfg_script =
+            ops::network::build_ip_config_script_with_hostname(&p_ifcfg, &dhcp_req, Some("rhel-node"))
+                .unwrap();
+        let ifcfg_b64 = ifcfg_script
+            .split("printf '%s' '")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let ifcfg_txt = String::from_utf8(B64.decode(ifcfg_b64).unwrap()).unwrap();
+        assert!(ifcfg_txt.contains("BOOTPROTO=dhcp"));
+        assert!(ifcfg_txt.contains("DHCP_HOSTNAME=rhel-node"));
+
+        let mut p_uci = probe.clone();
+        p_uci.network_manager = NetworkManagerKind::Uci;
+        let uci_script =
+            ops::network::build_ip_config_script_with_hostname(&p_uci, &dhcp_req, Some("openwrt-ap"))
+                .unwrap();
+        assert!(uci_script.contains("uci set network.lan.hostname='openwrt-ap'"));
+
+        let mut p_alp = probe.clone();
+        p_alp.distro_family = DistroFamily::Alpine;
+        p_alp.is_busybox = true;
+        p_alp.network_manager = NetworkManagerKind::Interfaces;
+        let alp_script =
+            ops::network::build_ip_config_script_with_hostname(&p_alp, &dhcp_req, Some("alp-edge"))
+                .unwrap();
+        let alp_b64 = alp_script
+            .split("printf '%s' '")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let alp_txt = String::from_utf8(B64.decode(alp_b64).unwrap()).unwrap();
+        assert!(alp_txt.contains("iface eth0 inet dhcp"));
+        assert!(alp_txt.contains("hostname alp-edge"));
+
+        let mut p_slack = probe;
+        p_slack.distro_family = DistroFamily::Slackware;
+        p_slack.network_manager = NetworkManagerKind::RcInet1;
+        let sl_script =
+            ops::network::build_ip_config_script_with_hostname(&p_slack, &dhcp_req, Some("slack-gw"))
+                .unwrap();
+        let sl_b64 = sl_script
+            .split("printf '%s' '")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let sl_txt = String::from_utf8(B64.decode(sl_b64).unwrap()).unwrap();
+        assert!(sl_txt.contains("DHCP_HOSTNAME[0]=\"slack-gw\""));
+    }
 }

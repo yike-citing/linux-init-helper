@@ -152,6 +152,7 @@ export interface HostFormState {
   checkHostname: boolean;
   newHostname: string;
   updateHostsFile: boolean;
+  syncDhcpHostname: boolean;
 
   checkMdns: boolean;
   mdnsEnable: boolean;
@@ -309,6 +310,7 @@ export function createDefaultFormState(
     checkHostname: false,
     newHostname: probe?.hostname || "",
     updateHostsFile: true,
+    syncDhcpHostname: true,
 
     checkMdns: false,
     mdnsEnable: true,
@@ -558,6 +560,7 @@ export function applyTemplateToFormState(
   if (plan.hostname?.new_hostname) {
     next.newHostname = plan.hostname.new_hostname;
     next.updateHostsFile = plan.hostname.update_hosts_file;
+    next.syncDhcpHostname = plan.hostname.sync_dhcp_hostname ?? true;
   }
   next.checkMdns = !!plan.enable_mdns;
   if (plan.mdns) {
@@ -833,6 +836,7 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
     hostname: {
       new_hostname: form.newHostname,
       update_hosts_file: form.updateHostsFile,
+      sync_dhcp_hostname: form.syncDhcpHostname,
     },
 
     enable_mdns: form.checkMdns,

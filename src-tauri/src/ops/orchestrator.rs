@@ -261,14 +261,36 @@ pub fn preview_batch_plan(
         order += 1;
     }
 
+    let upcoming_ip_mode = if plan.enable_ip_change {
+        plan.ip_config.as_ref().map(|ip| ip.mode.trim())
+    } else {
+        None
+    };
+    let effective_hostname = if plan.enable_hostname {
+        plan.hostname
+            .as_ref()
+            .map(|h| h.new_hostname.trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     // 7. 主机名与 mDNS
     if plan.enable_hostname {
         if let Some(hn) = &plan.hostname {
-            let script = network::build_hostname_script(hn, &probe.hostname)?;
+            let script = network::build_hostname_script(probe, hn, upcoming_ip_mode)?;
+            let title = if hn.sync_dhcp_hostname {
+                format!(
+                    "修改主机名为 '{}'、更新 /etc/hosts 并同步刷新路由器 DHCP Option 12",
+                    hn.new_hostname.trim()
+                )
+            } else {
+                format!("修改主机名为 '{}' 并同步更新 /etc/hosts", hn.new_hostname.trim())
+            };
             steps.push(DryRunStepPreview {
                 order,
                 stage: "主机名".to_string(),
-                title: format!("修改主机名为 '{}' 并同步更新 /etc/hosts", hn.new_hostname.trim()),
+                title,
                 risk_note: None,
                 commands: vec![script],
             });
@@ -326,7 +348,8 @@ pub fn preview_batch_plan(
     // 9. 最后一步：切换网卡静态 IP
     if plan.enable_ip_change {
         if let Some(ip_req) = &plan.ip_config {
-            let script = network::build_ip_config_script(probe, ip_req)?;
+            let script =
+                network::build_ip_config_script_with_hostname(probe, ip_req, effective_hostname)?;
             steps.push(DryRunStepPreview {
                 order,
                 stage: "切换网络IP (收尾阶段)".to_string(),
@@ -619,6 +642,12 @@ where
         }
     }
 
+    let upcoming_ip_mode = if plan.enable_ip_change {
+        plan.ip_config.as_ref().map(|ip| ip.mode.trim())
+    } else {
+        None
+    };
+
     // 阶段 7: 主机名与 mDNS
     if plan.enable_hostname {
         if let Some(hn) = &plan.hostname {
@@ -630,7 +659,7 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            network::exec_hostname_config(session, probe, hn, app).await?;
+            network::exec_hostname_config(session, probe, hn, upcoming_ip_mode, app).await?;
             new_hostname = Some(hn.new_hostname.trim().to_string());
         }
     }
@@ -675,7 +704,9 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            new_target_ip = network::exec_ip_config(session, probe, ip_req, app).await?;
+            new_target_ip =
+                network::exec_ip_config(session, probe, ip_req, new_hostname.as_deref(), app)
+                    .await?;
         }
     }
 
