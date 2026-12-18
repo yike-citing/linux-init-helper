@@ -19,15 +19,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: "9"
+        run: npm install -g pnpm@12.5.1
 
       - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Frontend TypeScript & Vite build
         run: pnpm run build
@@ -73,7 +71,7 @@ jobs:
           Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
           Remove-Item $stageDir -Recurse -Force
 
-          $hashes = Get-FileHash "release_dist/*" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
+          $hashes = Get-ChildItem -Path "release_dist" -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
           Set-Content -Path "release_dist/SHA256SUMS.txt" -Encoding UTF8 -Value $hashes
           Get-ChildItem "release_dist"
 
