@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 pub struct AppState {
     pub tabs: Arc<Mutex<HashMap<String, TabSessionEntry>>>,
+    pub tunnels: Arc<Mutex<HashMap<String, ssh::tunnel_iso::ActiveTunnelMount>>>,
     pub batch_cancel: Arc<AtomicBool>,
 }
 
@@ -22,6 +23,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             tabs: Arc::new(Mutex::new(HashMap::new())),
+            tunnels: Arc::new(Mutex::new(HashMap::new())),
             batch_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -131,11 +133,18 @@ async fn disconnect_tab(
     tab_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    let tunnel_opt = {
+        let mut tguard = state.tunnels.lock().await;
+        tguard.remove(&tab_id)
+    };
     let removed = {
         let mut guard = state.tabs.lock().await;
         guard.remove(&tab_id)
     };
     if let Some(entry) = removed {
+        if let Some(tm) = tunnel_opt {
+            let _ = ssh::tunnel_iso::unmount_iso_tunnel(&entry.session, &tm, None).await;
+        }
         let guard = entry.session.handle.lock().await;
         let _ = guard
             .disconnect(russh::Disconnect::ByApplication, "tab closed", "en")
@@ -356,6 +365,82 @@ async fn list_tab_installed_packages(
         .map_err(|e| format!("{:#}", e))
 }
 
+#[tauri::command]
+async fn refresh_tab_firewall(
+    tab_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let updated = ops::firewall::refresh_firewall_probe(&entry.session, &entry.probe)
+        .await
+        .map_err(|e| format!("{:#}", e))?;
+    let mut guard = state.tabs.lock().await;
+    if let Some(slot) = guard.get_mut(&tab_id) {
+        slot.probe = updated.clone();
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn apply_tab_firewall_now(
+    tab_id: String,
+    req: FirewallConfigReq,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::firewall::exec_firewall_mgmt(&entry.session, &entry.probe, &req, Some(&app))
+                .await
+                .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    refresh_tab_firewall(tab_id, state).await
+}
+
+#[tauri::command]
+async fn refresh_tab_storage(
+    tab_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let updated = ops::disks::refresh_storage_probe(&entry.session, &entry.probe)
+        .await
+        .map_err(|e| format!("{:#}", e))?;
+    let mut guard = state.tabs.lock().await;
+    if let Some(slot) = guard.get_mut(&tab_id) {
+        slot.probe = updated.clone();
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn apply_tab_storage_now(
+    tab_id: String,
+    req: StorageConfigReq,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::disks::exec_storage_mgmt(&entry.session, &entry.probe, &req, Some(&app))
+                .await
+                .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    refresh_tab_storage(tab_id, state).await
+}
+
 // ==================== Single-Tab Preview & Execution ====================
 
 #[tauri::command]
@@ -473,6 +558,250 @@ fn export_batch_report_csv(file_path: String, csv_content: String) -> Result<Str
     Ok(format!("批量执行报告已导出至 {}", file_path))
 }
 
+// ==================== Live ISO Builder, mDNS Batch Discovery, VLAN Scanner & Tunnel Mount ====================
+
+#[tauri::command]
+async fn discover_lan_mdns_hosts(
+    timeout_ms: Option<u64>,
+) -> Result<Vec<DiscoveredMdnsHost>, String> {
+    ops::mdns_discover::discover_lan_hosts(timeout_ms.unwrap_or(1800)).await
+}
+
+#[tauri::command]
+async fn scan_tab_vlans(
+    tab_id: String,
+    nic_name: String,
+    start_vlan: u16,
+    end_vlan: u16,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    let found = TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::vlan_scan::exec_on_demand_vlan_scan(
+                &entry.session,
+                &nic_name,
+                start_vlan,
+                end_vlan,
+                Some(&app),
+            )
+            .await
+            .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    let mut guard = state.tabs.lock().await;
+    if let Some(slot) = guard.get_mut(&tab_id) {
+        slot.probe.discovered_vlans = found;
+        return Ok(slot.probe.clone());
+    }
+    Err("标签页会话已关闭".to_string())
+}
+
+#[tauri::command]
+fn inspect_local_iso_file(file_path: String) -> Result<IsoInspectResult, String> {
+    ops::live_iso_builder::inspect_local_iso(std::path::Path::new(file_path.trim()))
+}
+
+#[tauri::command]
+async fn build_minimal_live_iso(
+    req: LiveIsoBuildReq,
+    app: tauri::AppHandle,
+) -> Result<LiveIsoBuildResult, String> {
+    ops::live_iso_builder::build_minimal_live_iso(req, Some(app)).await
+}
+
+#[tauri::command]
+async fn mount_tab_iso_via_tunnel(
+    tab_id: String,
+    local_iso_path: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<TunnelIsoStatus, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    // Unmount existing tunnel on same tab first if present
+    if let Some(old) = state.tunnels.lock().await.remove(&tab_id) {
+        let _ = ssh::tunnel_iso::unmount_iso_tunnel(&entry.session, &old, Some(&app)).await;
+    }
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    let active_mount = TAB_LOG_CTX
+        .scope(ctx, async {
+            ssh::tunnel_iso::mount_iso_over_tunnel(&entry.session, &local_iso_path, Some(&app))
+                .await
+                .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    let status = active_mount.status.clone();
+    {
+        let mut tguard = state.tunnels.lock().await;
+        tguard.insert(tab_id.clone(), active_mount);
+    }
+    {
+        let mut guard = state.tabs.lock().await;
+        if let Some(slot) = guard.get_mut(&tab_id) {
+            slot.probe.mounted_iso = status.inspected.clone();
+        }
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn unmount_tab_tunnel_iso(
+    tab_id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let mount_opt = state.tunnels.lock().await.remove(&tab_id);
+    if let Some(tm) = mount_opt {
+        let ctx = TabLogContext {
+            app: app.clone(),
+            tab_id: tab_id.clone(),
+        };
+        let _ = TAB_LOG_CTX
+            .scope(ctx, async {
+                ssh::tunnel_iso::unmount_iso_tunnel(&entry.session, &tm, Some(&app)).await
+            })
+            .await;
+    }
+    let mut guard = state.tabs.lock().await;
+    if let Some(slot) = guard.get_mut(&tab_id) {
+        slot.probe.mounted_iso = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_tab_tunnel_iso_status(
+    tab_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<TunnelIsoStatus, String> {
+    let tguard = state.tunnels.lock().await;
+    Ok(tguard
+        .get(&tab_id)
+        .map(|m| m.status.clone())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+async fn execute_tab_bare_metal_install(
+    tab_id: String,
+    req: BareMetalInstallReq,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<BareMetalInstallResult, String> {
+    let entry = state.require_tab(&tab_id).await?;
+
+    let (inspected, iso_mountpoint): (IsoInspectResult, String) = if req.iso_source == "embedded" {
+        let emb_path = req
+            .embedded_iso_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "请选择引导盘内嵌的系统 ISO 路径".to_string())?
+            .to_string();
+        // Loop-mount embedded ISO onto /mnt/linux-init-iso
+        let mount_cmd = format!(
+            "set -e\nmkdir -p /mnt/linux-init-iso\numount /mnt/linux-init-iso 2>/dev/null || true\nmount -o ro,loop {} /mnt/linux-init-iso",
+            ops::shell_util::sh_quote(&emb_path)
+        );
+        let out = entry
+            .session
+            .exec_privileged(&mount_cmd, Some(&app), "裸机装机")
+            .await
+            .map_err(|e| format!("{:#}", e))?;
+        if out.exit_code != 0 {
+            return Err(format!("挂载内嵌 ISO 失败: {}", out.combined_error()));
+        }
+        // Probe mounted directory layout
+        let detect_cmd = "ls /mnt/linux-init-iso/casper/*.squashfs /mnt/linux-init-iso/live/filesystem.squashfs /mnt/linux-init-iso/LiveOS/squashfs.img /mnt/linux-init-iso/images/pxeboot/vmlinuz /mnt/linux-init-iso/.alpine-release 2>/dev/null || true";
+        let det = entry
+            .session
+            .exec_privileged(detect_cmd, None, "系统探针")
+            .await
+            .map_err(|e| format!("{:#}", e))?;
+        let mut sfs_list = Vec::new();
+        let mut engine = "squashfs_direct".to_string();
+        let mut kernel_p = String::new();
+        let mut initrd_p = String::new();
+        for l in det.stdout.lines() {
+            let t = l.trim();
+            if t.ends_with(".squashfs") || t.ends_with("squashfs.img") {
+                sfs_list.push(t.trim_start_matches("/mnt/linux-init-iso").to_string());
+            } else if t.ends_with(".alpine-release") {
+                engine = "alpine_sys".to_string();
+            } else if t.ends_with("/pxeboot/vmlinuz") {
+                engine = "kickstart_kexec".to_string();
+                kernel_p = "/images/pxeboot/vmlinuz".to_string();
+                initrd_p = "/images/pxeboot/initrd.img".to_string();
+            }
+        }
+        let info = IsoInspectResult {
+            file_path: emb_path.clone(),
+            file_name: emb_path.rsplit('/').next().unwrap_or("embedded.iso").to_string(),
+            size_bytes: 0,
+            volume_id: "EMBEDDED".into(),
+            distro_id: if emb_path.to_lowercase().contains("ubuntu") {
+                "ubuntu".into()
+            } else if emb_path.to_lowercase().contains("debian") {
+                "debian".into()
+            } else if emb_path.to_lowercase().contains("rocky") {
+                "rocky".into()
+            } else if emb_path.to_lowercase().contains("alpine") {
+                "alpine".into()
+            } else {
+                "linux".into()
+            },
+            distro_pretty_name: emb_path.rsplit('/').next().unwrap_or("Embedded ISO").to_string(),
+            arch: entry.probe.arch.clone(),
+            installer_engine: engine,
+            squashfs_paths: sfs_list,
+            kernel_path: kernel_p,
+            initrd_path: initrd_p,
+            boot_bios: true,
+            boot_uefi: true,
+            detail: "内嵌 ISO".into(),
+        };
+        (info, "/mnt/linux-init-iso".to_string())
+    } else {
+        let tguard = state.tunnels.lock().await;
+        let tm = tguard
+            .get(&tab_id)
+            .ok_or_else(|| "请先通过 SSH 加密隧道挂载本机 ISO，再开始安装！".to_string())?;
+        let ins = tm
+            .status
+            .inspected
+            .clone()
+            .ok_or_else(|| "当前隧道 ISO 缺少镜像识别信息，请重新挂载".to_string())?;
+        (ins, tm.status.remote_mountpoint.clone())
+    };
+
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::os_install::execute_bare_metal_install(
+                &entry.session,
+                &entry.probe,
+                &req,
+                &inspected,
+                &iso_mountpoint,
+                Some(&app),
+            )
+            .await
+            .map_err(|e| format!("{:#}", e))
+        })
+        .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -502,12 +831,24 @@ pub fn run() {
             read_local_script_file,
             remove_tab_boot_script,
             list_tab_installed_packages,
+            refresh_tab_firewall,
+            apply_tab_firewall_now,
+            refresh_tab_storage,
+            apply_tab_storage_now,
             preview_tab_plan,
             execute_tab_plan,
             ping_batch_hosts,
             execute_tabs_concurrent,
             cancel_multi_host_batch,
             export_batch_report_csv,
+            discover_lan_mdns_hosts,
+            scan_tab_vlans,
+            inspect_local_iso_file,
+            build_minimal_live_iso,
+            mount_tab_iso_via_tunnel,
+            unmount_tab_tunnel_iso,
+            get_tab_tunnel_iso_status,
+            execute_tab_bare_metal_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -621,6 +962,7 @@ ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
             ipv4_cidr: Some("192.168.1.100/24".into()),
             gateway: Some("192.168.1.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
+            vlan_id: None,
         });
 
         let steps = orchestrator::preview_batch_plan(&p, &plan).unwrap();
@@ -949,6 +1291,7 @@ root:x:0:0:root:/root:/bin/bash
             ipv4_cidr: Some("192.168.1.88/24".into()),
             gateway: Some("192.168.1.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
+            vlan_id: None,
         };
 
         let s18 = ops::network::build_ip_config_script(&p18, &ip_req).unwrap();
@@ -1120,6 +1463,7 @@ WICKED_ACTIVE=active
             ipv4_cidr: Some("10.0.0.50/24".into()),
             gateway: Some("10.0.0.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
+            vlan_id: None,
         };
         let net_suse = ops::network::build_ip_config_script(&p_suse, &ip_req).unwrap();
         assert!(net_suse.contains("wicked ifreload all"));
@@ -1296,6 +1640,7 @@ WICKED_ACTIVE=active
             ipv4_cidr: None,
             gateway: None,
             dns_servers: vec![],
+            vlan_id: None,
         };
 
         let mut p_nm = probe.clone();
@@ -1392,5 +1737,755 @@ WICKED_ACTIVE=active
         assert_eq!(dir_port, portable_data);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_firewall_probe_parsing_script_gen_and_ssh_lockout_guard() {
+        // 1. 解析 UFW 规则 + 监听端口，并验证自定义 SSH 端口 2222 防锁死标记
+        let ufw_lines = vec![
+            "FW_BACKEND=ufw",
+            "FW_ACTIVE=1",
+            "FW_BOOT=1",
+            "UFW_VERB|Default: deny (incoming), allow (outgoing), disabled (routed)",
+            "UFW_NUM|[ 1] 2222/tcp                   ALLOW IN    Anywhere                   # SSH",
+            "UFW_NUM|[ 2] 80/tcp                     ALLOW IN    Anywhere",
+            "UFW_NUM|[ 3] 3306/tcp                   ALLOW IN    192.168.1.0/24             # MySQL",
+        ];
+        let listen_lines = vec![
+            "tcp LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=512,fd=3))",
+            "tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=810,fd=6))",
+            "tcp LISTEN 0 80 127.0.0.1:3306 0.0.0.0:* users:((\"mysqld\",pid=920,fd=12))",
+        ];
+        let fw_ufw =
+            ops::firewall::parse_firewall_and_listen_sections(&ufw_lines, &listen_lines, 2222);
+        assert_eq!(fw_ufw.backend, "ufw");
+        assert!(fw_ufw.active);
+        assert_eq!(fw_ufw.default_incoming, "deny");
+        assert_eq!(fw_ufw.rules.len(), 3);
+        assert!(fw_ufw.rules[0].is_ssh_protected);
+        assert!(!fw_ufw.rules[1].is_ssh_protected);
+        assert_eq!(fw_ufw.listening_ports.len(), 3);
+        assert!(fw_ufw.listening_ports.iter().any(|p| p.port == 3306 && p.is_loopback_only));
+
+        // 2. 防锁死护栏：禁止删除受保护的 SSH 规则，禁止添加任意来源封禁 SSH 端口规则
+        let mut p_ufw = mock_ubuntu_arm_probe();
+        p_ufw.ssh_port = 2222;
+        p_ufw.firewall_type = "ufw".into();
+        p_ufw.firewall_active = true;
+        p_ufw.firewall_info = fw_ufw.clone();
+
+        let del_ssh_req = FirewallConfigReq {
+            service_action: "keep".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "keep".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![],
+            remove_rule_ids: vec!["ufw:num:1".into()],
+        };
+        assert!(ops::firewall::build_firewall_mgmt_script(&p_ufw, &del_ssh_req).is_err());
+
+        let block_ssh_req = FirewallConfigReq {
+            service_action: "keep".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "keep".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![FirewallRuleSpec {
+                action: "deny".into(),
+                protocol: "tcp".into(),
+                port: "2222".into(),
+                source: String::new(),
+                direction: "in".into(),
+                zone: String::new(),
+                comment: String::new(),
+            }],
+            remove_rule_ids: vec![],
+        };
+        assert!(ops::firewall::build_firewall_mgmt_script(&p_ufw, &block_ssh_req).is_err());
+
+        // 3. UFW 脚本生成：冒号端口段 + 按规则号降序删除 + SSH 优先放行
+        let ufw_ops_req = FirewallConfigReq {
+            service_action: "enable".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "deny".into(),
+            default_outgoing_policy: "allow".into(),
+            target_zone: String::new(),
+            add_rules: vec![FirewallRuleSpec {
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "8000-8010".into(),
+                source: "10.0.0.0/8".into(),
+                direction: "in".into(),
+                zone: String::new(),
+                comment: "AppPool".into(),
+            }],
+            remove_rule_ids: vec!["ufw:num:2".into(), "ufw:num:3".into()],
+        };
+        let ufw_script = ops::firewall::build_firewall_mgmt_script(&p_ufw, &ufw_ops_req).unwrap();
+        assert!(ufw_script.contains("ufw allow 2222/tcp"));
+        assert!(ufw_script.contains("from 10.0.0.0/8 to any port 8000:8010 proto tcp"));
+        let pos3 = ufw_script.find("delete 3").unwrap();
+        let pos2 = ufw_script.find("delete 2").unwrap();
+        assert!(pos3 < pos2, "UFW deletions must run in descending rule number order");
+
+        // 4. firewalld 解析与脚本生成（连字符端口段 + rich rule）
+        let fwd_lines = vec![
+            "FW_BACKEND=firewalld",
+            "FW_ACTIVE=1",
+            "FW_BOOT=1",
+            "FWD_DEF_ZONE=public",
+            "FWD_ZONES=public trusted work",
+            "FWD_TARGET=default",
+            "FWD_PORTS=8080/tcp 9000-9010/udp",
+            "FWD_SVCS=ssh dhcpv6-client",
+            "FWD_RICH|rule family=\"ipv4\" source address=\"192.168.1.0/24\" port port=\"3306\" protocol=\"tcp\" accept",
+        ];
+        let fw_fwd = ops::firewall::parse_firewall_and_listen_sections(&fwd_lines, &[], 22);
+        assert_eq!(fw_fwd.backend, "firewalld");
+        assert_eq!(fw_fwd.rules.len(), 5);
+        assert!(fw_fwd.rules.iter().any(|r| r.port_or_service == "ssh" && r.is_ssh_protected));
+
+        let mut p_fwd = p_ufw.clone();
+        p_fwd.ssh_port = 22;
+        p_fwd.firewall_info = fw_fwd;
+        let fwd_req = FirewallConfigReq {
+            service_action: "keep".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "keep".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: "public".into(),
+            add_rules: vec![FirewallRuleSpec {
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "8000:8010".into(),
+                source: String::new(),
+                direction: "in".into(),
+                zone: "public".into(),
+                comment: String::new(),
+            }],
+            remove_rule_ids: vec!["fwd:port:public:8080/tcp".into()],
+        };
+        let fwd_script = ops::firewall::build_firewall_mgmt_script(&p_fwd, &fwd_req).unwrap();
+        assert!(fwd_script.contains("--add-port=8000-8010/tcp"));
+        assert!(fwd_script.contains("--remove-port='8080/tcp'"));
+
+        // 5. OpenWrt UCI 解析 & nftables handle 删除 & iptables 解析
+        let uci_lines = vec![
+            "FW_BACKEND=fw4/uci",
+            "FW_ACTIVE=1",
+            "UCI_FW|firewall.@zone[1]=zone",
+            "UCI_FW|firewall.@zone[1].name='wan'",
+            "UCI_FW|firewall.@zone[1].input='REJECT'",
+            "UCI_FW|firewall.@rule[0]=rule",
+            "UCI_FW|firewall.@rule[0].name='Allow-SSH'",
+            "UCI_FW|firewall.@rule[0].src='wan'",
+            "UCI_FW|firewall.@rule[0].proto='tcp'",
+            "UCI_FW|firewall.@rule[0].dest_port='22'",
+            "UCI_FW|firewall.@rule[0].target='ACCEPT'",
+        ];
+        let fw_uci = ops::firewall::parse_firewall_and_listen_sections(&uci_lines, &[], 22);
+        assert_eq!(fw_uci.rules.len(), 1);
+        assert!(fw_uci.rules[0].is_ssh_protected);
+
+        let nft_lines = vec![
+            "FW_BACKEND=nftables",
+            "FW_ACTIVE=1",
+            "NFT_LINE|table inet filter {",
+            "NFT_LINE|  chain input {",
+            "NFT_LINE|    type filter hook input priority filter; policy drop;",
+            "NFT_LINE|    tcp dport 8080 accept # handle 14",
+            "NFT_LINE|  }",
+            "NFT_LINE|}",
+        ];
+        let fw_nft = ops::firewall::parse_firewall_and_listen_sections(&nft_lines, &[], 22);
+        assert_eq!(fw_nft.default_incoming, "drop");
+        assert_eq!(fw_nft.rules.len(), 1);
+        let mut p_nft = p_ufw.clone();
+        p_nft.firewall_info = fw_nft;
+        let nft_req = FirewallConfigReq {
+            service_action: "keep".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "keep".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![],
+            remove_rule_ids: vec![p_nft.firewall_info.rules[0].id.clone()],
+        };
+        let nft_script = ops::firewall::build_firewall_mgmt_script(&p_nft, &nft_req).unwrap();
+        assert!(nft_script.contains("nft delete rule inet filter input handle 14"));
+
+        let ipt_lines = vec![
+            "FW_BACKEND=iptables",
+            "FW_ACTIVE=1",
+            "IPT_IN|-P INPUT DROP",
+            "IPT_IN|-A INPUT -i lo -j ACCEPT",
+            "IPT_IN|-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT",
+            "IPT_IN|-A INPUT -p tcp --dport 6379 -s 10.0.0.0/24 -j ACCEPT",
+        ];
+        let fw_ipt = ops::firewall::parse_firewall_and_listen_sections(&ipt_lines, &[], 22);
+        assert_eq!(fw_ipt.default_incoming, "drop");
+        assert_eq!(fw_ipt.rules.len(), 2);
+        assert!(fw_ipt.rules[0].is_ssh_protected);
+    }
+
+    #[test]
+    fn test_storage_probe_parsing_nvme_naming_and_system_disk_guard() {
+        // 1. 分区路径推导：nvme/mmcblk 加 'p'，sd/vd 直接拼数字
+        assert_eq!(ops::disks::derive_partition_path("/dev/nvme1n1", 1), "/dev/nvme1n1p1");
+        assert_eq!(ops::disks::derive_partition_path("/dev/mmcblk1", 2), "/dev/mmcblk1p2");
+        assert_eq!(ops::disks::derive_partition_path("/dev/vdb", 1), "/dev/vdb1");
+        assert_eq!(ops::disks::derive_partition_path("/dev/sdb", 3), "/dev/sdb3");
+
+        // 2. 解析 LSBLK_P + PROC_MNT + DF_K + FSTAB，验证系统盘向上溯源硬锁定
+        let st_lines = vec![
+            "ST_TOOLS|parted=1|sfdisk=1|mkfs=ext4,xfs,vfat,swap",
+            "LSBLK_P|NAME=\"nvme0n1\" KNAME=\"nvme0n1\" PKNAME=\"\" PATH=\"/dev/nvme0n1\" TYPE=\"disk\" SIZE=\"512110190592\" FSTYPE=\"\" UUID=\"\" LABEL=\"\" MOUNTPOINT=\"\" RO=\"0\" RM=\"0\" MODEL=\"Samsung SSD 980\" TRAN=\"nvme\" PTTYPE=\"gpt\"",
+            "LSBLK_P|NAME=\"nvme0n1p1\" KNAME=\"nvme0n1p1\" PKNAME=\"nvme0n1\" PATH=\"/dev/nvme0n1p1\" TYPE=\"part\" SIZE=\"536870912\" FSTYPE=\"vfat\" UUID=\"ABCD-1234\" LABEL=\"EFI\" MOUNTPOINT=\"/boot/efi\" RO=\"0\" RM=\"0\" MODEL=\"\" TRAN=\"nvme\" PTTYPE=\"gpt\"",
+            "LSBLK_P|NAME=\"nvme0n1p2\" KNAME=\"nvme0n1p2\" PKNAME=\"nvme0n1\" PATH=\"/dev/nvme0n1p2\" TYPE=\"part\" SIZE=\"511573319680\" FSTYPE=\"ext4\" UUID=\"1111-2222\" LABEL=\"root\" MOUNTPOINT=\"/\" RO=\"0\" RM=\"0\" MODEL=\"\" TRAN=\"nvme\" PTTYPE=\"gpt\"",
+            "LSBLK_P|NAME=\"nvme1n1\" KNAME=\"nvme1n1\" PKNAME=\"\" PATH=\"/dev/nvme1n1\" TYPE=\"disk\" SIZE=\"1000204886016\" FSTYPE=\"\" UUID=\"\" LABEL=\"\" MOUNTPOINT=\"\" RO=\"0\" RM=\"0\" MODEL=\"WD Black SN770\" TRAN=\"nvme\" PTTYPE=\"\"",
+            "LSBLK_P|NAME=\"vdb\" KNAME=\"vdb\" PKNAME=\"\" PATH=\"/dev/vdb\" TYPE=\"disk\" SIZE=\"107374182400\" FSTYPE=\"\" UUID=\"\" LABEL=\"\" MOUNTPOINT=\"\" RO=\"0\" RM=\"0\" MODEL=\"VirtIO Disk\" TRAN=\"virtio\" PTTYPE=\"gpt\"",
+            "LSBLK_P|NAME=\"vdb1\" KNAME=\"vdb1\" PKNAME=\"vdb\" PATH=\"/dev/vdb1\" TYPE=\"part\" SIZE=\"107373133824\" FSTYPE=\"ext4\" UUID=\"9999-8888\" LABEL=\"olddata\" MOUNTPOINT=\"\" RO=\"0\" RM=\"0\" MODEL=\"\" TRAN=\"virtio\" PTTYPE=\"gpt\"",
+            "PROC_MNT|/dev/nvme0n1p2|/|ext4|rw,relatime",
+            "DF_K|/dev/nvme0n1p2|490000000|122500000|25%|/",
+            "FSTAB|UUID=1111-2222|/|ext4|errors=remount-ro",
+        ];
+        let st_info = ops::disks::parse_storage_section(&st_lines);
+        assert!(st_info.has_parted);
+        assert_eq!(st_info.devices.len(), 6);
+        let nvme0 = st_info.devices.iter().find(|d| d.path == "/dev/nvme0n1").unwrap();
+        assert_eq!(nvme0.model, "Samsung SSD 980");
+        assert!(nvme0.is_system_protected, "system disk parent must be locked");
+        let nvme0p2 = st_info.devices.iter().find(|d| d.path == "/dev/nvme0n1p2").unwrap();
+        assert!(nvme0p2.is_system_protected);
+        assert_eq!(nvme0p2.use_percent, Some(25));
+        assert_eq!(nvme0p2.fstab_mountpoint, "/");
+        let nvme1 = st_info.devices.iter().find(|d| d.path == "/dev/nvme1n1").unwrap();
+        assert!(!nvme1.is_system_protected);
+        let vdb = st_info.devices.iter().find(|d| d.path == "/dev/vdb").unwrap();
+        assert!(!vdb.is_system_protected);
+
+        let mut probe = mock_ubuntu_arm_probe();
+        probe.storage_info = st_info;
+
+        // 3. 安全护栏 1：禁止整盘初始化系统盘或格式化根分区
+        let bad_sys_disk = StorageConfigReq {
+            auto_install_tools: false,
+            tasks: vec![StorageTaskSpec {
+                op_type: "init_disk".into(),
+                device_path: "/dev/nvme0n1".into(),
+                label_type: "gpt".into(),
+                partitions: vec![DiskPartitionSpec {
+                    size_percent: 100,
+                    fstype: "ext4".into(),
+                    label: "oops".into(),
+                    mountpoint: "/data".into(),
+                    mount_options: "defaults,nofail".into(),
+                    persist_fstab: true,
+                }],
+                format_before_mount: true,
+                fstype: String::new(),
+                label: String::new(),
+                mountpoint: String::new(),
+                mount_options: "defaults,nofail".into(),
+                persist_fstab: true,
+                remove_from_fstab: false,
+            }],
+        };
+        assert!(ops::disks::build_storage_mgmt_script(&probe, &bad_sys_disk).is_err());
+
+        let bad_root_part = StorageConfigReq {
+            auto_install_tools: false,
+            tasks: vec![StorageTaskSpec {
+                op_type: "mount_or_format_part".into(),
+                device_path: "/dev/nvme0n1p2".into(),
+                label_type: "gpt".into(),
+                partitions: vec![],
+                format_before_mount: true,
+                fstype: "ext4".into(),
+                label: String::new(),
+                mountpoint: "/data".into(),
+                mount_options: "defaults,nofail".into(),
+                persist_fstab: true,
+                remove_from_fstab: false,
+            }],
+        };
+        assert!(ops::disks::build_storage_mgmt_script(&probe, &bad_root_part).is_err());
+
+        // 4. 安全护栏 2：严禁将数据分区挂到 /、/etc、/usr 等系统目录
+        for bad_mp in ["/", "/etc", "/usr"] {
+            assert!(ops::disks::validate_safe_mountpoint(bad_mp).is_err());
+        }
+
+        // 5. 合法双分区整盘初始化：60% ext4 -> /data + 40% xfs -> /backup
+        let valid_req = StorageConfigReq {
+            auto_install_tools: true,
+            tasks: vec![StorageTaskSpec {
+                op_type: "init_disk".into(),
+                device_path: "/dev/nvme1n1".into(),
+                label_type: "gpt".into(),
+                partitions: vec![
+                    DiskPartitionSpec {
+                        size_percent: 60,
+                        fstype: "ext4".into(),
+                        label: "data".into(),
+                        mountpoint: "/data".into(),
+                        mount_options: "defaults,nofail".into(),
+                        persist_fstab: true,
+                    },
+                    DiskPartitionSpec {
+                        size_percent: 40,
+                        fstype: "xfs".into(),
+                        label: "backup".into(),
+                        mountpoint: "/backup".into(),
+                        mount_options: "defaults,nofail,noatime".into(),
+                        persist_fstab: true,
+                    },
+                ],
+                format_before_mount: true,
+                fstype: String::new(),
+                label: String::new(),
+                mountpoint: String::new(),
+                mount_options: "defaults,nofail".into(),
+                persist_fstab: true,
+                remove_from_fstab: false,
+            }],
+        };
+        let script = ops::disks::build_storage_mgmt_script(&probe, &valid_req).unwrap();
+        assert!(script.contains("parted -s '/dev/nvme1n1' mklabel gpt"));
+        assert!(script.contains("mkfs.ext4 -F -L 'data' '/dev/nvme1n1p1'"));
+        assert!(script.contains("mkfs.xfs -f -L 'backup' '/dev/nvme1n1p2'"));
+        assert!(script.contains("nofail"));
+        assert!(script.contains("UUID="));
+        assert!(script.contains("if ! mount -a; then"));
+        assert!(script.contains("cp -a /etc/fstab.initbackup.tx /etc/fstab"));
+    }
+
+    #[test]
+    fn test_vlan_8021q_network_scripts_across_managers() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let mut p = mock_ubuntu_arm_probe();
+        // Invalid VLAN ID must be rejected
+        let bad_req = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: None,
+            mode: "dhcp".into(),
+            ipv4_cidr: None,
+            gateway: None,
+            dns_servers: vec![],
+            vlan_id: Some(4095),
+        };
+        assert!(ops::network::build_ip_config_script_full(&p, &bad_req, None, false).is_err());
+
+        // Deduplicate eth0.105 + vlan_id=105 -> must NOT produce eth0.105.105!
+        let vlan_req = IpConfigReq {
+            nic_name: "eth0.105".into(),
+            connection_name: None,
+            mode: "static".into(),
+            ipv4_cidr: Some("10.0.105.20/24".into()),
+            gateway: Some("10.0.105.1".into()),
+            dns_servers: vec!["223.5.5.5".into()],
+            vlan_id: Some(105),
+        };
+        p.network_manager = NetworkManagerKind::Netplan;
+        let s_np = ops::network::build_ip_config_script_full(&p, &vlan_req, None, true).unwrap();
+        assert!(!s_np.contains("netplan apply"));
+        let b64_np = s_np.split("printf '%s' '").nth(1).unwrap().split('\'').next().unwrap();
+        let yaml = String::from_utf8(B64.decode(b64_np).unwrap()).unwrap();
+        assert!(yaml.contains("vlans:"));
+        assert!(yaml.contains("eth0.105:"));
+        assert!(!yaml.contains("eth0.105.105"));
+        assert!(yaml.contains("id: 105"));
+        assert!(yaml.contains("link: eth0"));
+
+        // Nmcli chroot offline writes .nmconnection
+        p.network_manager = NetworkManagerKind::Nmcli;
+        let s_nm = ops::network::build_ip_config_script_full(&p, &vlan_req, None, true).unwrap();
+        assert!(s_nm.contains("vlan-eth0-105.nmconnection"));
+        assert!(!s_nm.contains("nmcli connection up"));
+
+        // SystemdNetworkd writes .netdev + .network
+        p.network_manager = NetworkManagerKind::SystemdNetworkd;
+        let s_sd = ops::network::build_ip_config_script_full(&p, &vlan_req, None, true).unwrap();
+        assert!(s_sd.contains("10-linux-init-eth0.105.netdev"));
+        assert!(!s_sd.contains("systemctl restart"));
+
+        // Ifcfg writes VLAN=yes
+        p.network_manager = NetworkManagerKind::Ifcfg;
+        let s_if = ops::network::build_ip_config_script_full(&p, &vlan_req, None, false).unwrap();
+        assert!(s_if.contains("ifcfg-eth0.105"));
+
+        // Alpine interfaces writes inline vlan-raw-device
+        p.network_manager = NetworkManagerKind::Interfaces;
+        p.distro_family = DistroFamily::Alpine;
+        p.is_busybox = true;
+        let s_alp = ops::network::build_ip_config_script_full(&p, &vlan_req, None, true).unwrap();
+        assert!(s_alp.contains("LinuxInitTool eth0.105"));
+        assert!(!s_alp.contains("rc-service networking restart"));
+    }
+
+    #[test]
+    fn test_mdns_query_builder_and_compressed_packet_parser() {
+        let q = ops::mdns_discover::build_mdns_ptr_query(
+            &["_linux-init._tcp.local", "_ssh._tcp.local"],
+            true,
+        );
+        assert!(q.len() > 20);
+        assert_eq!(u16::from_be_bytes([q[4], q[5]]), 2);
+
+        // Build synthetic DNS-SD response with PTR + SRV + TXT + A (using RFC 1035 0xC0 compression!)
+        let mut pkt = vec![
+            0x00, 0x00, 0x84, 0x00, // QR=1, AA=1
+            0x00, 0x00, // QD=0
+            0x00, 0x01, // AN=1 (PTR)
+            0x00, 0x00, // NS=0
+            0x00, 0x03, // AR=3 (SRV, TXT, A)
+        ];
+        let push_name = |b: &mut Vec<u8>, s: &str| {
+            for lbl in s.split('.') {
+                b.push(lbl.len() as u8);
+                b.extend_from_slice(lbl.as_bytes());
+            }
+            b.push(0);
+        };
+        let svc_off = pkt.len() as u16;
+        push_name(&mut pkt, "_linux-init._tcp.local");
+        pkt.extend_from_slice(&12u16.to_be_bytes()); // PTR
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt.extend_from_slice(&120u32.to_be_bytes()); // TTL
+        let inst_name = "live-aabbcc._linux-init._tcp.local";
+        let mut inst_buf = Vec::new();
+        push_name(&mut inst_buf, inst_name);
+        pkt.extend_from_slice(&(inst_buf.len() as u16).to_be_bytes());
+        let inst_off = pkt.len() as u16;
+        pkt.extend_from_slice(&inst_buf);
+
+        // SRV using compression pointer to inst_off
+        pkt.extend_from_slice(&(0xC000 | inst_off).to_be_bytes());
+        pkt.extend_from_slice(&33u16.to_be_bytes()); // SRV
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        let mut target_buf = Vec::new();
+        push_name(&mut target_buf, "live-aabbcc.local");
+        pkt.extend_from_slice(&((6 + target_buf.len()) as u16).to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&22u16.to_be_bytes());
+        let host_off = (pkt.len()) as u16;
+        pkt.extend_from_slice(&target_buf);
+
+        // TXT using compression pointer to inst_off
+        let txt_items = [b"mode=live_installer".as_slice(), b"vlans=105:10.0.105.8".as_slice()];
+        let txt_len: usize = txt_items.iter().map(|i| 1 + i.len()).sum();
+        pkt.extend_from_slice(&(0xC000 | inst_off).to_be_bytes());
+        pkt.extend_from_slice(&16u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&(txt_len as u16).to_be_bytes());
+        for it in txt_items {
+            pkt.push(it.len() as u8);
+            pkt.extend_from_slice(it);
+        }
+
+        // A using compression pointer to host_off
+        pkt.extend_from_slice(&(0xC000 | host_off).to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[10, 0, 105, 8]);
+
+        let parsed = ops::mdns_discover::parse_mdns_packet(
+            &pkt,
+            std::net::Ipv4Addr::new(10, 0, 105, 8),
+        )
+        .unwrap();
+        assert_eq!(parsed.ptr_targets.len(), 1);
+        assert_eq!(parsed.srv_records[0].2, 22);
+        assert_eq!(
+            parsed.txt_records[0].1.get("mode").map(|s| s.as_str()),
+            Some("live_installer")
+        );
+        assert_eq!(parsed.a_records[0].1, std::net::Ipv4Addr::new(10, 0, 105, 8));
+        let _ = svc_off;
+
+        // Malicious self-referencing compression pointer must not loop or panic
+        let bad_loop = vec![
+            0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0xC0, 0x0C,
+        ];
+        assert!(ops::mdns_discover::parse_mdns_packet(
+            &bad_loop,
+            std::net::Ipv4Addr::new(127, 0, 0, 1),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_pure_rust_iso9660_eltorito_repack_and_inspect_roundtrip() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let tmp_dir = std::env::temp_dir().join(format!("linit_iso_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let base_iso = tmp_dir.join("base.iso");
+        let out_iso = tmp_dir.join("out_live.iso");
+
+        // Construct a minimal synthetic ISO9660 + El Torito base image (with /.alpine-release & /boot/syslinux/isolinux.bin)
+        let mut img = vec![0u8; 32 * 2048];
+        // PVD at sector 16
+        img[16 * 2048] = 1;
+        img[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        img[16 * 2048 + 6] = 1;
+        img[16 * 2048 + 40..16 * 2048 + 51].copy_from_slice(b"ALPINE_TEST");
+        // Root dir at sector 20, size 2048
+        img[16 * 2048 + 156 + 2..16 * 2048 + 156 + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        // Boot Record at sector 17
+        img[17 * 2048] = 0;
+        img[17 * 2048 + 1..17 * 2048 + 6].copy_from_slice(b"CD001");
+        img[17 * 2048 + 6] = 1;
+        img[17 * 2048 + 7..17 * 2048 + 30].copy_from_slice(b"EL TORITO SPECIFICATION");
+        img[17 * 2048 + 71..17 * 2048 + 75].copy_from_slice(&19u32.to_le_bytes());
+        // VDST at sector 18
+        img[18 * 2048] = 255;
+        img[18 * 2048 + 1..18 * 2048 + 6].copy_from_slice(b"CD001");
+        // Boot Catalog at sector 19
+        img[19 * 2048] = 1;
+        img[19 * 2048 + 30] = 0x55;
+        img[19 * 2048 + 31] = 0xAA;
+        img[19 * 2048 + 32] = 0x88;
+        img[19 * 2048 + 38..19 * 2048 + 40].copy_from_slice(&4u16.to_le_bytes());
+        img[19 * 2048 + 40..19 * 2048 + 44].copy_from_slice(&21u32.to_le_bytes());
+        // Root dir record for .alpine-release (file at sector 22)
+        let write_rec = |buf: &mut [u8], lba: u32, sz: u32, id: &[u8], rr: &str| {
+            let mut su = vec![b'N', b'M', (5 + rr.len()) as u8, 1, 0];
+            su.extend_from_slice(rr.as_bytes());
+            let pad = if id.len() % 2 == 0 { 1 } else { 0 };
+            let mut rlen = 33 + id.len() + pad + su.len();
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            buf[0] = rlen as u8;
+            buf[2..6].copy_from_slice(&lba.to_le_bytes());
+            buf[10..14].copy_from_slice(&sz.to_le_bytes());
+            buf[32] = id.len() as u8;
+            buf[33..33 + id.len()].copy_from_slice(id);
+            let so = 33 + id.len() + pad;
+            buf[so..so + su.len()].copy_from_slice(&su);
+            rlen
+        };
+        let mut rpos = 20 * 2048;
+        rpos += write_rec(&mut img[rpos..], 22, 6, b"ALPINE.;1", ".alpine-release");
+        write_rec(&mut img[rpos..], 21, 128, b"ISOLINUX.BIN;1", "isolinux.bin");
+        img[22 * 2048..22 * 2048 + 6].copy_from_slice(b"3.21.0");
+        img[21 * 2048 + 64..21 * 2048 + 68].copy_from_slice(&0x12345678u32.to_le_bytes());
+        std::fs::write(&base_iso, &img).unwrap();
+
+        let build_req = LiveIsoBuildReq {
+            base_source: "local_file".into(),
+            mirror_id: "tuna".into(),
+            local_base_iso_path: Some(base_iso.to_string_lossy().to_string()),
+            output_iso_path: out_iso.to_string_lossy().to_string(),
+            root_password: "test".into(),
+            inject_ssh_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@win".into()),
+            private_key_path_for_pub: None,
+            passphrase: None,
+            hostname_prefix: "live-node".into(),
+            enable_vlan_scan: true,
+            vlan_scan_max: 4094,
+            enable_mdns: true,
+            bundle_offline_apks: false,
+            embedded_payload_isos: vec![],
+        };
+        let apkovl =
+            ops::live_iso_builder::build_apkovl_tar_gz(&build_req, build_req.inject_ssh_public_key.as_deref()).unwrap();
+
+        // Verify apkovl contains required components
+        let mut gz = GzDecoder::new(&apkovl[..]);
+        let mut tar_raw = Vec::new();
+        gz.read_to_end(&mut tar_raw).unwrap();
+        let tar_str = String::from_utf8_lossy(&tar_raw);
+        assert!(tar_str.contains("usr/local/bin/linux-init-vlan-scan"));
+        assert!(tar_str.contains("_linux-init._tcp"));
+        assert!(tar_str.contains("AllowTcpForwarding yes"));
+        assert!(tar_str.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"));
+
+        let (sz, sha) = ops::live_iso_builder::repack_minimal_live_iso(
+            &base_iso,
+            &out_iso,
+            apkovl,
+            &[],
+            &[],
+            "LINUX_INIT_LIVE",
+        )
+        .unwrap();
+        assert!(sz > 22 * 2048);
+        assert_eq!(sha.len(), 64);
+
+        let inspected = ops::live_iso_builder::inspect_local_iso(&out_iso).unwrap();
+        assert_eq!(inspected.distro_id, "alpine");
+        assert_eq!(inspected.installer_engine, "alpine_sys");
+        assert!(inspected.boot_bios);
+
+        let parsed = ops::live_iso_builder::parse_iso_structure(&out_iso).unwrap();
+        assert!(parsed.entries.iter().any(|e| e.path == "/headless.apkovl.tar.gz"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_nbd_fixed_newstyle_protocol_read_and_readonly_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp_path = std::env::temp_dir().join(format!("linit_nbd_test_{}.iso", uuid::Uuid::new_v4()));
+        let sample_data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&tmp_path, &sample_data).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(16384);
+        let p_clone = tmp_path.clone();
+        let srv_task = tokio::spawn(async move {
+            crate::ssh::tunnel_iso::serve_nbd_stream(server, &p_clone, 4096).await
+        });
+
+        // Handshake
+        let magic = client.read_u64().await.unwrap();
+        assert_eq!(magic, 0x4e42_444d_4147_4943);
+        let opt_magic = client.read_u64().await.unwrap();
+        assert_eq!(opt_magic, 0x4948_4156_454f_5054);
+        let flags = client.read_u16().await.unwrap();
+        assert_eq!(flags, 0x0003);
+
+        // Send client flags (FIXED_NEWSTYLE | NO_ZEROES)
+        client.write_u32(0x0003).await.unwrap();
+        // Send NBD_OPT_GO (7)
+        client.write_u64(0x4948_4156_454f_5054).await.unwrap();
+        client.write_u32(7).await.unwrap();
+        client.write_u32(0).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Expect NBD_REP_INFO + NBD_REP_ACK
+        assert_eq!(client.read_u64().await.unwrap(), 0x0003_e889_0455_65a9);
+        assert_eq!(client.read_u32().await.unwrap(), 7);
+        assert_eq!(client.read_u32().await.unwrap(), 3); // REP_INFO
+        assert_eq!(client.read_u32().await.unwrap(), 12);
+        assert_eq!(client.read_u16().await.unwrap(), 0); // INFO_EXPORT
+        assert_eq!(client.read_u64().await.unwrap(), 4096);
+        assert_eq!(client.read_u16().await.unwrap(), 0x0003); // HAS_FLAGS | READ_ONLY
+
+        assert_eq!(client.read_u64().await.unwrap(), 0x0003_e889_0455_65a9);
+        assert_eq!(client.read_u32().await.unwrap(), 7);
+        assert_eq!(client.read_u32().await.unwrap(), 1); // REP_ACK
+        assert_eq!(client.read_u32().await.unwrap(), 0);
+
+        // NBD_CMD_READ offset=100, len=512
+        client.write_u32(0x2560_9513).await.unwrap();
+        client.write_u16(0).await.unwrap();
+        client.write_u16(0).await.unwrap(); // READ
+        client.write_all(&1u64.to_be_bytes()).await.unwrap();
+        client.write_u64(100).await.unwrap();
+        client.write_u32(512).await.unwrap();
+        client.flush().await.unwrap();
+
+        assert_eq!(client.read_u32().await.unwrap(), 0x6744_6698);
+        assert_eq!(client.read_u32().await.unwrap(), 0);
+        let mut h = [0u8; 8];
+        client.read_exact(&mut h).await.unwrap();
+        let mut got = vec![0u8; 512];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..], &sample_data[100..612]);
+
+        // NBD_CMD_WRITE must return EPERM (1)
+        client.write_u32(0x2560_9513).await.unwrap();
+        client.write_u16(0).await.unwrap();
+        client.write_u16(1).await.unwrap(); // WRITE
+        client.write_all(&2u64.to_be_bytes()).await.unwrap();
+        client.write_u64(0).await.unwrap();
+        client.write_u32(4).await.unwrap();
+        client.write_all(b"NOPE").await.unwrap();
+        client.flush().await.unwrap();
+
+        assert_eq!(client.read_u32().await.unwrap(), 0x6744_6698);
+        assert_eq!(client.read_u32().await.unwrap(), 1); // EPERM
+        client.read_exact(&mut h).await.unwrap();
+
+        // NBD_CMD_DISC
+        client.write_u32(0x2560_9513).await.unwrap();
+        client.write_u16(0).await.unwrap();
+        client.write_u16(2).await.unwrap();
+        client.write_all(&3u64.to_be_bytes()).await.unwrap();
+        client.write_u64(0).await.unwrap();
+        client.write_u32(0).await.unwrap();
+        client.flush().await.unwrap();
+
+        let _ = srv_task.await.unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_bare_metal_os_install_script_and_boot_media_lock() {
+        let storage_raw = r#"
+ST_TOOLS|parted=1|sfdisk=1|mkfs=ext4,xfs,vfat,swap
+LSBLK_P|NAME="sda" KNAME="sda" PKNAME="" PATH="/dev/sda" TYPE="disk" SIZE="16000000000" FSTYPE="" UUID="" LABEL="" MOUNTPOINT="" RO="0" RM="1" MODEL="Ventoy_USB" TRAN="usb" PTTYPE="dos"
+LSBLK_P|NAME="sda1" KNAME="sda1" PKNAME="sda" PATH="/dev/sda1" TYPE="part" SIZE="15900000000" FSTYPE="iso9660" UUID="USB-1" LABEL="LIVE" MOUNTPOINT="/media/usb" RO="1" RM="1" MODEL="" TRAN="" PTTYPE=""
+LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk" SIZE="512000000000" FSTYPE="" UUID="" LABEL="" MOUNTPOINT="" RO="0" RM="0" MODEL="NVMe_SSD" TRAN="nvme" PTTYPE="gpt"
+"#;
+        let mut probe = mock_ubuntu_arm_probe();
+        probe.is_live_installer = true;
+        probe.storage_info = ops::disks::parse_storage_section(&storage_raw.lines().collect::<Vec<_>>());
+
+        let usb = probe.storage_info.devices.iter().find(|d| d.path == "/dev/sda").unwrap();
+        assert!(usb.is_system_protected);
+        assert!(usb.protection_reason.contains("引导介质"));
+
+        // Must refuse wiping Live boot medium
+        assert!(ops::os_install::validate_install_target_disk(&probe, "/dev/sda").is_err());
+        // Must allow unlocked NVMe target
+        assert!(ops::os_install::validate_install_target_disk(&probe, "/dev/nvme0n1").is_ok());
+
+        let inspected = IsoInspectResult {
+            file_path: "ubuntu.iso".into(),
+            file_name: "ubuntu.iso".into(),
+            size_bytes: 2_000_000_000,
+            volume_id: "Ubuntu-Server".into(),
+            distro_id: "ubuntu".into(),
+            distro_pretty_name: "Ubuntu 24.04 LTS".into(),
+            arch: "x86_64".into(),
+            installer_engine: "squashfs_direct".into(),
+            squashfs_paths: vec!["/casper/ubuntu-server-minimal.squashfs".into()],
+            kernel_path: "/casper/vmlinuz".into(),
+            initrd_path: "/casper/initrd".into(),
+            boot_bios: true,
+            boot_uefi: true,
+            detail: String::new(),
+        };
+        let req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: Some("ubuntu.iso".into()),
+            embedded_iso_path: None,
+            target_disk: "/dev/nvme0n1".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 2048,
+            root_size_percent: 80,
+            data_mountpoint: "/data".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: Some(105),
+            apply_init_plan: false,
+            init_plan: None,
+            auto_reboot: true,
+        };
+        let bundle = ops::os_install::build_chroot_init_bundle(&inspected, &probe, None, Some(105), None).unwrap();
+        assert!(bundle.contains("8021q"));
+        let script = ops::os_install::build_squashfs_install_script(&probe, &inspected, &req, "/mnt/linux-init-iso", &bundle).unwrap();
+        assert!(script.contains("parted -s '/dev/nvme0n1' mklabel gpt"));
+        assert!(script.contains("mkfs.vfat -F 32 -n EFI '/dev/nvme0n1p2'"));
+        assert!(script.contains("mkswap -L SWAP '/dev/nvme0n1p3'"));
+        assert!(script.contains("mkfs.ext4 -F -L ROOT '/dev/nvme0n1p4'"));
+        assert!(script.contains("mkfs.ext4 -F -L DATA '/dev/nvme0n1p5'"));
+        assert!(script.contains("grub-install --target=i386-pc"));
+        assert!(script.contains("grub-install --target=x86_64-efi"));
+        assert!(script.contains("unsquashfs"));
+        assert!(script.contains("chroot /mnt/os_target"));
     }
 }

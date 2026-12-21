@@ -1,4 +1,5 @@
 pub mod keys;
+pub mod tunnel_iso;
 
 use crate::models::{
     BatchHostLogEvent, LogEventPayload, SshAuthMethod, SshConnectionConfig, StepProgressPayload,
@@ -16,7 +17,9 @@ use std::time::Duration;
 use tauri::Emitter;
 use tokio::sync::Mutex;
 
-pub struct SshClientHandler;
+pub struct SshClientHandler {
+    pub forwards: tunnel_iso::TunnelForwardRegistry,
+}
 
 #[async_trait]
 impl client::Handler for SshClientHandler {
@@ -28,6 +31,29 @@ impl client::Handler for SshClientHandler {
     ) -> std::result::Result<bool, Self::Error> {
         // 新装或克隆部署主机的 Host Key 往往首次连接或刚重置，此处允许接受连接
         Ok(true)
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let handler_opt = self
+            .forwards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&connected_port).cloned());
+        if let Some(handler) = handler_opt {
+            let stream = channel.into_stream();
+            tokio::spawn(async move {
+                handler.handle_stream(stream).await;
+            });
+        }
+        Ok(())
     }
 }
 
@@ -126,6 +152,7 @@ pub fn emit_progress(app: Option<&tauri::AppHandle>, payload: StepProgressPayloa
 pub struct ActiveSshSession {
     pub config: SshConnectionConfig,
     pub handle: Arc<Mutex<client::Handle<SshClientHandler>>>,
+    pub forwards: tunnel_iso::TunnelForwardRegistry,
     pub is_root: bool,
     pub can_sudo: bool,
     pub sudo_needs_password: bool,
@@ -149,12 +176,15 @@ impl ActiveSshSession {
             ),
         );
 
-        let handle = establish_raw_handle(&config).await?;
+        let forwards: tunnel_iso::TunnelForwardRegistry =
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        let handle = establish_raw_handle(&config, forwards.clone()).await?;
         let handle_arc = Arc::new(Mutex::new(handle));
 
         let mut session = ActiveSshSession {
             config,
             handle: handle_arc,
+            forwards,
             is_root: false,
             can_sudo: false,
             sudo_needs_password: false,
@@ -246,7 +276,7 @@ impl ActiveSshSession {
     async fn ensure_alive(&self) -> Result<()> {
         let mut guard = self.handle.lock().await;
         if guard.is_closed() {
-            let new_handle = establish_raw_handle(&self.config).await?;
+            let new_handle = establish_raw_handle(&self.config, self.forwards.clone()).await?;
             *guard = new_handle;
         }
         Ok(())
@@ -265,7 +295,7 @@ impl ActiveSshSession {
                 Ok(ch) => ch,
                 Err(_) => {
                     drop(guard);
-                    let new_h = establish_raw_handle(&self.config).await?;
+                    let new_h = establish_raw_handle(&self.config, self.forwards.clone()).await?;
                     let mut g2 = self.handle.lock().await;
                     *g2 = new_h;
                     g2.channel_open_session()
@@ -291,7 +321,7 @@ impl ActiveSshSession {
                 Ok(ch) => ch,
                 Err(_) => {
                     drop(guard);
-                    let new_h = establish_raw_handle(&self.config).await?;
+                    let new_h = establish_raw_handle(&self.config, self.forwards.clone()).await?;
                     let mut g2 = self.handle.lock().await;
                     *g2 = new_h;
                     g2.channel_open_session()
@@ -324,6 +354,7 @@ impl ActiveSshSession {
 
 async fn establish_raw_handle(
     config: &SshConnectionConfig,
+    forwards: tunnel_iso::TunnelForwardRegistry,
 ) -> Result<client::Handle<SshClientHandler>> {
     let client_cfg = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(1800)),
@@ -335,7 +366,7 @@ async fn establish_raw_handle(
     let addr = format!("{}:{}", config.host.trim(), config.port);
     let mut session = tokio::time::timeout(
         Duration::from_secs(12),
-        client::connect(client_cfg, addr.as_str(), SshClientHandler),
+        client::connect(client_cfg, addr.as_str(), SshClientHandler { forwards }),
     )
     .await
     .map_err(|_| anyhow::anyhow!("连接 {} 超时（12秒），请检查 IP、端口及网络连通性", addr))?
@@ -468,7 +499,9 @@ pub async fn verify_independent_private_key_login(
         sudo_password: None,
     };
 
-    let handle = establish_raw_handle(&test_cfg)
+    let empty_forwards: tunnel_iso::TunnelForwardRegistry =
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let handle = establish_raw_handle(&test_cfg, empty_forwards)
         .await
         .context("独立新连接私钥免密握手失败")?;
     let channel = handle

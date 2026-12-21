@@ -1,6 +1,6 @@
 [package]
 name = "linux-init-tool"
-version = "0.1.0"
+version = "0.2.0"
 description = "linux初始化助手 — 跨发行版远端 Linux / ARM SoC 主机可视化批量初始化配置工具"
 authors = ["linux-init-helper contributors"]
 license = "GPL-3.0-only"
@@ -35,6 +35,8 @@ sha2 = "0.10"
 hex = "0.4"
 rand = "0.8"
 keyring = { version = "3", features = ["windows-native"] }
+flate2 = "1.1"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = "s"

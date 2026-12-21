@@ -117,6 +117,8 @@ export interface HostProbeInfo {
   mdns_active: boolean;
   firewall_type: string;
   firewall_active: boolean;
+  firewall_info?: FirewallProbeInfo;
+  storage_info?: StorageProbeInfo;
   selinux_mode: string;
   current_mirror_summary: string;
   users: SystemUserInfo[];
@@ -141,6 +143,10 @@ export interface HostProbeInfo {
   ubuntu_codename?: string;
   installed_packages?: string[];
   installed_pkg_count?: number;
+  is_live_installer?: boolean;
+  discovered_vlans?: VlanScanEntry[];
+  embedded_isos?: EmbeddedIsoEntry[];
+  mounted_iso?: IsoInspectResult;
 }
 
 export interface BootUnitItem {
@@ -285,6 +291,7 @@ export interface IpConfigReq {
   ipv4_cidr?: string;
   gateway?: string;
   dns_servers: string[];
+  vlan_id?: number;
 }
 
 export interface HostnameConfigReq {
@@ -298,6 +305,127 @@ export interface MdnsConfigReq {
   publish_ssh_service: boolean;
   open_firewall: boolean;
   enable_ipv6: boolean;
+}
+
+export interface FirewallRuleEntry {
+  id: string;
+  backend: string;
+  action: "ALLOW" | "DENY" | "REJECT" | "LIMIT" | string;
+  protocol: string;
+  port_or_service: string;
+  source: string;
+  direction: "IN" | "OUT" | "FWD" | string;
+  zone_or_chain: string;
+  comment: string;
+  raw_spec: string;
+  is_ssh_protected: boolean;
+}
+
+export interface ListeningPortEntry {
+  protocol: string;
+  bind_addr: string;
+  port: number;
+  process: string;
+  is_loopback_only: boolean;
+}
+
+export interface FirewallProbeInfo {
+  backend: string;
+  active: boolean;
+  enabled_on_boot: boolean;
+  default_incoming: string;
+  default_outgoing: string;
+  default_zone: string;
+  available_zones: string[];
+  rules: FirewallRuleEntry[];
+  listening_ports: ListeningPortEntry[];
+}
+
+export interface FirewallRuleSpec {
+  action: "allow" | "deny" | "reject" | "limit";
+  protocol: "tcp" | "udp" | "both" | "icmp";
+  port: string;
+  source: string;
+  direction: "in" | "out";
+  zone: string;
+  comment: string;
+}
+
+export interface FirewallConfigReq {
+  service_action: "keep" | "enable" | "disable";
+  auto_install_if_missing: boolean;
+  default_incoming_policy: "keep" | "deny" | "allow" | "reject";
+  default_outgoing_policy: "keep" | "allow" | "deny";
+  target_zone: string;
+  add_rules: FirewallRuleSpec[];
+  remove_rule_ids: string[];
+}
+
+export interface BlockDeviceEntry {
+  name: string;
+  path: string;
+  parent_name: string;
+  dev_type: "disk" | "part" | "lvm" | "crypt" | string;
+  size_bytes: number;
+  used_bytes?: number;
+  use_percent?: number;
+  fstype: string;
+  uuid: string;
+  label: string;
+  mountpoint: string;
+  fstab_mountpoint: string;
+  fstab_options: string;
+  model: string;
+  transport: string;
+  pttype: string;
+  read_only: boolean;
+  removable: boolean;
+  is_system_protected: boolean;
+  protection_reason: string;
+}
+
+export interface FstabEntryInfo {
+  spec: string;
+  mountpoint: string;
+  fstype: string;
+  options: string;
+  is_system_protected: boolean;
+}
+
+export interface StorageProbeInfo {
+  devices: BlockDeviceEntry[];
+  fstab_entries: FstabEntryInfo[];
+  available_mkfs: string[];
+  has_parted: boolean;
+  has_sfdisk: boolean;
+}
+
+export interface DiskPartitionSpec {
+  size_percent: number;
+  fstype: "ext4" | "xfs" | "btrfs" | "f2fs" | "exfat" | "vfat" | "swap" | string;
+  label: string;
+  mountpoint: string;
+  mount_options: string;
+  persist_fstab: boolean;
+}
+
+export interface StorageTaskSpec {
+  op_type: "init_disk" | "mount_or_format_part" | "unmount_part";
+  device_path: string;
+  label_type: "gpt" | "msdos";
+  partitions: DiskPartitionSpec[];
+  format_before_mount: boolean;
+  fstype: string;
+  label: string;
+  mountpoint: string;
+  mount_options: string;
+  persist_fstab: boolean;
+  remove_from_fstab: boolean;
+}
+
+export interface StorageConfigReq {
+  auto_install_tools: boolean;
+  tasks: StorageTaskSpec[];
 }
 
 export interface CloneDedupReq {
@@ -358,6 +486,10 @@ export interface BatchInitPlan {
   ip_config?: IpConfigReq;
   enable_boot_script?: boolean;
   boot_script?: BootScriptConfigReq;
+  enable_firewall_mgmt?: boolean;
+  firewall_mgmt?: FirewallConfigReq;
+  enable_storage_mgmt?: boolean;
+  storage_mgmt?: StorageConfigReq;
 }
 
 export interface InitTemplate {
@@ -507,4 +639,123 @@ export interface MultiTabBatchReq {
   items: MultiTabExecItem[];
   concurrency: number;
   continue_on_error: boolean;
+}
+
+export interface VlanScanEntry {
+  nic: string;
+  vlan_id?: number;
+  interface_name: string;
+  has_dhcp: boolean;
+  assigned_cidr: string;
+  gateway: string;
+  dhcp_server: string;
+  dns: string[];
+  gateway_reachable: boolean;
+  internet_reachable: boolean;
+  latency_ms?: number;
+}
+
+export interface DiscoveredMdnsHost {
+  id: string;
+  instance_name: string;
+  hostname: string;
+  ip: string;
+  ssh_port: number;
+  mac: string;
+  is_live_installer: boolean;
+  os_hint: string;
+  vlans_summary: string;
+  hardware_summary: string;
+  discovery_via: "mdns" | "udp_broadcast" | string;
+}
+
+export interface EmbeddedIsoEntry {
+  name: string;
+  remote_path: string;
+  size_bytes: number;
+}
+
+export interface IsoInspectResult {
+  file_path: string;
+  file_name: string;
+  size_bytes: number;
+  volume_id: string;
+  distro_id: string;
+  distro_pretty_name: string;
+  arch: string;
+  installer_engine: "squashfs_direct" | "alpine_sys" | "kickstart_kexec" | "preseed_kexec" | "unknown" | string;
+  squashfs_paths: string[];
+  kernel_path: string;
+  initrd_path: string;
+  boot_bios: boolean;
+  boot_uefi: boolean;
+  detail: string;
+}
+
+export interface LiveIsoBuildReq {
+  base_source: "mirror_virt" | "mirror_standard" | "local_file";
+  mirror_id: "tuna" | "aliyun" | "ustc" | "huawei" | string;
+  local_base_iso_path?: string;
+  output_iso_path: string;
+  root_password: string;
+  inject_ssh_public_key?: string;
+  private_key_path_for_pub?: string;
+  passphrase?: string;
+  hostname_prefix: string;
+  enable_vlan_scan: boolean;
+  vlan_scan_max: number;
+  enable_mdns: boolean;
+  bundle_offline_apks: boolean;
+  embedded_payload_isos: string[];
+}
+
+export interface LiveIsoBuildProgressEvent {
+  stage: string;
+  percent: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
+}
+
+export interface LiveIsoBuildResult {
+  output_iso_path: string;
+  size_bytes: number;
+  sha256: string;
+  bundled_apks_count: number;
+  embedded_isos_count: number;
+  summary: string;
+}
+
+export interface TunnelIsoStatus {
+  active: boolean;
+  local_iso_path: string;
+  iso_size_bytes: number;
+  remote_nbd_port: number;
+  remote_http_port: number;
+  remote_mountpoint: string;
+  transport_mode: "nbd" | "http_only" | string;
+  inspected?: IsoInspectResult;
+}
+
+export interface BareMetalInstallReq {
+  iso_source: "tunnel" | "embedded";
+  local_iso_path?: string;
+  embedded_iso_path?: string;
+  target_disk: string;
+  root_fstype: "ext4" | "xfs";
+  swap_size_mb: number;
+  root_size_percent: number;
+  data_mountpoint: string;
+  data_fstype: string;
+  persist_vlan_id?: number;
+  apply_init_plan: boolean;
+  init_plan?: BatchInitPlan;
+  auto_reboot: boolean;
+}
+
+export interface BareMetalInstallResult {
+  engine_used: string;
+  target_disk: string;
+  reboot_triggered: boolean;
+  summary: string;
 }

@@ -4,6 +4,7 @@ import {
   ApartmentOutlined,
   CloseOutlined,
   PlusOutlined,
+  RocketOutlined,
 } from "@ant-design/icons";
 import type { HostTabState } from "../utils/planMapper";
 
@@ -14,6 +15,7 @@ interface Props {
   onCloseTab: (id: string) => void;
   onAddNewTab: () => void;
   onOpenBatchAddModal: () => void;
+  onOpenLiveIsoBuilder: () => void;
 }
 
 export const BrowserTabBar: React.FC<Props> = ({
@@ -23,6 +25,7 @@ export const BrowserTabBar: React.FC<Props> = ({
   onCloseTab,
   onAddNewTab,
   onOpenBatchAddModal,
+  onOpenLiveIsoBuilder,
 }) => {
   const renderDotClass = (tab: HostTabState) => {
     if (tab.connecting || tab.execStatus === "running") {
@@ -99,7 +102,16 @@ export const BrowserTabBar: React.FC<Props> = ({
       </div>
 
       <Space size={6} style={{ flexShrink: 0, paddingLeft: 8 }}>
-        <Tooltip title="通过 IP 网段、CSV 或历史记录一次性添加多台主机标签并并发连接">
+        <Tooltip title="生成内嵌 mDNS + VLAN 1~4094 自动扫描的 Minimal Live 裸机装机引导 ISO">
+          <Button
+            size="small"
+            icon={<RocketOutlined />}
+            onClick={onOpenLiveIsoBuilder}
+          >
+            制作装机引导 ISO
+          </Button>
+        </Tooltip>
+        <Tooltip title="通过 mDNS 局域网发现、IP 网段、CSV 或历史记录一次性添加多台主机标签并并发连接">
           <Button
             size="small"
             type="primary"

@@ -10,6 +10,7 @@ import {
 } from "./components/BatchAddTabsModal";
 import { MultiTabExecModal } from "./components/MultiTabExecModal";
 import { CommandPreviewModal } from "./components/CommandPreviewModal";
+import { LiveIsoBuilderModal } from "./components/LiveIsoBuilderModal";
 import { LiveConsole } from "./components/LiveConsole";
 import {
   applyProbeDefaultsToForm,
@@ -68,6 +69,7 @@ export const App: React.FC = () => {
   const [consoleExpanded, setConsoleExpanded] = useState<boolean>(true);
   const [consoleTall, setConsoleTall] = useState<boolean>(false);
   const [batchAddOpen, setBatchAddOpen] = useState<boolean>(false);
+  const [liveIsoOpen, setLiveIsoOpen] = useState<boolean>(false);
   const [multiExecOpen, setMultiExecOpen] = useState<boolean>(false);
   const [batchStatuses, setBatchStatuses] = useState<
     Record<string, BatchHostStatusEvent>
@@ -481,6 +483,7 @@ export const App: React.FC = () => {
         onCloseTab={handleCloseTab}
         onAddNewTab={handleAddNewTab}
         onOpenBatchAddModal={() => setBatchAddOpen(true)}
+        onOpenLiveIsoBuilder={() => setLiveIsoOpen(true)}
       />
 
       <div className="main-workspace-single">
@@ -584,6 +587,13 @@ export const App: React.FC = () => {
         title={previewTitle}
         steps={previewSteps}
         onClose={() => setPreviewOpen(false)}
+      />
+
+      <LiveIsoBuilderModal
+        open={liveIsoOpen}
+        localKeys={localKeys}
+        localSshDir={localSshDir}
+        onClose={() => setLiveIsoOpen(false)}
       />
 
       <Modal

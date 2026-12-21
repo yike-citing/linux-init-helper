@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  BareMetalInstallReq,
+  BareMetalInstallResult,
   BatchConnectItem,
   BatchConnectResult,
   BatchExecutionResult,
@@ -10,9 +12,15 @@ import type {
   BatchHostPingResult,
   BatchHostStatusEvent,
   BatchInitPlan,
+  DiscoveredMdnsHost,
   DryRunStepPreview,
+  FirewallConfigReq,
   HostProbeInfo,
   InitTemplate,
+  IsoInspectResult,
+  LiveIsoBuildProgressEvent,
+  LiveIsoBuildReq,
+  LiveIsoBuildResult,
   LocalKeyFileCandidate,
   LocalKeyInspectResult,
   LocalScriptReadResult,
@@ -25,8 +33,10 @@ import type {
   SavedHostProfile,
   SshConnectionConfig,
   StepProgressPayload,
+  StorageConfigReq,
   TabLogEventPayload,
   TabProgressEventPayload,
+  TunnelIsoStatus,
 } from "../types";
 
 export const api = {
@@ -99,6 +109,14 @@ export const api = {
       tabId,
       keyword: keyword || null,
     }),
+  refreshTabFirewall: (tabId: string) =>
+    invoke<HostProbeInfo>("refresh_tab_firewall", { tabId }),
+  applyTabFirewallNow: (tabId: string, req: FirewallConfigReq) =>
+    invoke<HostProbeInfo>("apply_tab_firewall_now", { tabId, req }),
+  refreshTabStorage: (tabId: string) =>
+    invoke<HostProbeInfo>("refresh_tab_storage", { tabId }),
+  applyTabStorageNow: (tabId: string, req: StorageConfigReq) =>
+    invoke<HostProbeInfo>("apply_tab_storage_now", { tabId, req }),
 
   // Single-Tab Preview & Execution
   previewTabPlan: (tabId: string, plan: BatchInitPlan) =>
@@ -114,6 +132,42 @@ export const api = {
   cancelMultiHostBatch: () => invoke<void>("cancel_multi_host_batch"),
   exportBatchReportCsv: (filePath: string, csvContent: string) =>
     invoke<string>("export_batch_report_csv", { filePath, csvContent }),
+
+  // Live ISO Builder, mDNS Discovery, VLAN Scanner & SSH Tunnel ISO Mount
+  discoverLanMdnsHosts: (timeoutMs?: number) =>
+    invoke<DiscoveredMdnsHost[]>("discover_lan_mdns_hosts", {
+      timeoutMs: timeoutMs ?? 1800,
+    }),
+  scanTabVlans: (
+    tabId: string,
+    nicName: string,
+    startVlan: number,
+    endVlan: number
+  ) =>
+    invoke<HostProbeInfo>("scan_tab_vlans", {
+      tabId,
+      nicName,
+      startVlan,
+      endVlan,
+    }),
+  inspectLocalIsoFile: (filePath: string) =>
+    invoke<IsoInspectResult>("inspect_local_iso_file", { filePath }),
+  buildMinimalLiveIso: (req: LiveIsoBuildReq) =>
+    invoke<LiveIsoBuildResult>("build_minimal_live_iso", { req }),
+  mountTabIsoViaTunnel: (tabId: string, localIsoPath: string) =>
+    invoke<TunnelIsoStatus>("mount_tab_iso_via_tunnel", {
+      tabId,
+      localIsoPath,
+    }),
+  unmountTabTunnelIso: (tabId: string) =>
+    invoke<void>("unmount_tab_tunnel_iso", { tabId }),
+  getTabTunnelIsoStatus: (tabId: string) =>
+    invoke<TunnelIsoStatus>("get_tab_tunnel_iso_status", { tabId }),
+  executeTabBareMetalInstall: (tabId: string, req: BareMetalInstallReq) =>
+    invoke<BareMetalInstallResult>("execute_tab_bare_metal_install", {
+      tabId,
+      req,
+    }),
 
   // Native File Dialogs
   pickPrivateKeyFile: async (defaultDir?: string): Promise<string | null> => {
@@ -158,6 +212,33 @@ export const api = {
     });
     return typeof selected === "string" ? selected : null;
   },
+  pickOpenIsoFile: async (title?: string): Promise<string | null> => {
+    const selected = await open({
+      title: title || "选择 Linux 系统安装 ISO 镜像文件",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "ISO 光盘镜像", extensions: ["iso", "ISO"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+  pickOpenMultipleIsoFiles: async (): Promise<string[]> => {
+    const selected = await open({
+      title: "选择要可选内嵌进引导盘的系统 ISO（可多选）",
+      multiple: true,
+      directory: false,
+      filters: [{ name: "ISO 光盘镜像", extensions: ["iso", "ISO"] }],
+    });
+    if (Array.isArray(selected)) return selected;
+    if (typeof selected === "string") return [selected];
+    return [];
+  },
+  pickSaveLiveIsoFile: async (): Promise<string | null> => {
+    return await save({
+      title: "选择生成的 Minimal Live 装机引导 ISO 保存位置",
+      defaultPath: "linux-init-live-x86_64.iso",
+      filters: [{ name: "ISO 光盘镜像", extensions: ["iso"] }],
+    });
+  },
 
   // Event Streams
   onTabLog: (cb: (payload: TabLogEventPayload) => void): Promise<UnlistenFn> =>
@@ -180,4 +261,10 @@ export const api = {
     cb: (payload: BatchHostLogEvent) => void
   ): Promise<UnlistenFn> =>
     listen<BatchHostLogEvent>("batch-host-log", (e) => cb(e.payload)),
+  onLiveIsoProgress: (
+    cb: (payload: LiveIsoBuildProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<LiveIsoBuildProgressEvent>("live-iso-progress", (e) =>
+      cb(e.payload)
+    ),
 };

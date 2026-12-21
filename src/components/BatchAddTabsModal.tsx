@@ -12,6 +12,7 @@ import {
   Select,
   Space,
   Tabs,
+  Tag,
   Typography,
   message,
 } from "antd";
@@ -20,9 +21,11 @@ import {
   CloudUploadOutlined,
   FolderOpenOutlined,
   HistoryOutlined,
+  RadarChartOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/tauri";
 import type {
+  DiscoveredMdnsHost,
   LocalKeyFileCandidate,
   SavedHostProfile,
   SshAuthMethod,
@@ -88,6 +91,29 @@ export const BatchAddTabsModal: React.FC<Props> = ({
 
   // Saved multi-select
   const [selectedSavedIds, setSelectedSavedIds] = useState<string[]>([]);
+
+  // mDNS LAN discovery state
+  const [mdnsScanning, setMdnsScanning] = useState(false);
+  const [mdnsHosts, setMdnsHosts] = useState<DiscoveredMdnsHost[]>([]);
+  const [selectedMdnsIds, setSelectedMdnsIds] = useState<string[]>([]);
+
+  const handleScanMdns = async () => {
+    setMdnsScanning(true);
+    try {
+      const list = await api.discoverLanMdnsHosts(2000);
+      setMdnsHosts(list);
+      setSelectedMdnsIds(list.filter((h) => h.is_live_installer).map((h) => h.id));
+      if (list.length === 0) {
+        message.info("局域网暂未发现广播 mDNS 的主机");
+      } else {
+        message.success(`扫描完成，发现 ${list.length} 台主机`);
+      }
+    } catch (e) {
+      message.error(`mDNS 扫描失败: ${String(e)}`);
+    } finally {
+      setMdnsScanning(false);
+    }
+  };
 
   const handleConfirm = async () => {
     if (modeTab === "range") {
@@ -189,6 +215,38 @@ export const BatchAddTabsModal: React.FC<Props> = ({
       return;
     }
 
+    if (modeTab === "mdns") {
+      if (selectedMdnsIds.length === 0) {
+        message.warning("请先扫描并勾选至少一台 mDNS 发现的主机");
+        return;
+      }
+      const seeds: BatchTabSeed[] = mdnsHosts
+        .filter((h) => selectedMdnsIds.includes(h.id))
+        .map((h, idx) => {
+          const padded = String(idx + 1).padStart(2, "0");
+          const lastOct = h.ip.split(".").pop() || String(idx + 1);
+          const targetHostname = hostnameTpl
+            .trim()
+            .replace(/\{n\}/g, padded)
+            .replace(/\{ip4\}/g, lastOct);
+          return {
+            config: {
+              host: h.ip,
+              port: h.ssh_port || 22,
+              username: username.trim() || "root",
+              auth_method: authMethod,
+              password: authMethod === "password" ? password : "",
+              private_key_path: authMethod === "private_key" ? keyPath : undefined,
+              sudo_password: sudoPwd || undefined,
+            },
+            targetHostname: targetHostname || undefined,
+          };
+        });
+      onSubmitBatchTabs(seeds, concurrency);
+      onClose();
+      return;
+    }
+
     if (modeTab === "saved") {
       if (selectedSavedIds.length === 0) {
         message.warning("请至少勾选一台常用主机");
@@ -240,6 +298,106 @@ export const BatchAddTabsModal: React.FC<Props> = ({
         activeKey={modeTab}
         onChange={setModeTab}
         items={[
+          {
+            key: "mdns",
+            label: (
+              <span>
+                <RadarChartOutlined /> mDNS 局域网自动发现
+              </span>
+            ),
+            children: (
+              <Space direction="vertical" style={{ width: "100%" }} size={10}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    自动发现广播 `_linux-init._tcp.local` 与 `_ssh._tcp.local` 的最小引导盘及常规 Linux 主机
+                  </Typography.Text>
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<RadarChartOutlined />}
+                    loading={mdnsScanning}
+                    onClick={handleScanMdns}
+                  >
+                    {mdnsScanning ? "扫描中..." : "开始 mDNS 扫描"}
+                  </Button>
+                </div>
+
+                <Row gutter={10}>
+                  <Col span={6}>
+                    <Input
+                      size="small"
+                      addonBefore="账号"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                  </Col>
+                  <Col span={6}>
+                    <Select
+                      size="small"
+                      style={{ width: "100%" }}
+                      value={authMethod}
+                      onChange={setAuthMethod}
+                      options={[
+                        { value: "password", label: "统一密码" },
+                        { value: "private_key", label: "统一私钥" },
+                      ]}
+                    />
+                  </Col>
+                  <Col span={12}>
+                    {authMethod === "password" ? (
+                      <Input.Password
+                        size="small"
+                        placeholder="统一 SSH 密码（Live 镜像默认填写构建时设置的密码）"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                      />
+                    ) : (
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        value={keyPath}
+                        onChange={setKeyPath}
+                        placeholder="选择预置进镜像的私钥"
+                        options={localKeys.map((k) => ({ value: k.path, label: k.name }))}
+                      />
+                    )}
+                  </Col>
+                </Row>
+
+                <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid #e2e8f0", borderRadius: 6, padding: 8 }}>
+                  {mdnsHosts.length === 0 ? (
+                    <Alert type="info" message="点击右上角「开始 mDNS 扫描」发现局域网内所有在线 Live 装机主机与 mDNS Linux 主机" />
+                  ) : (
+                    <Checkbox.Group
+                      style={{ width: "100%" }}
+                      value={selectedMdnsIds}
+                      onChange={(vals) => setSelectedMdnsIds(vals as string[])}
+                    >
+                      <Space direction="vertical" style={{ width: "100%" }}>
+                        {mdnsHosts.map((h) => (
+                          <Checkbox key={h.id} value={h.id}>
+                            <Space wrap size={6}>
+                              <Typography.Text strong>{h.hostname}</Typography.Text>
+                              <Typography.Text code>{h.ip}:{h.ssh_port}</Typography.Text>
+                              <Tag color={h.is_live_installer ? "processing" : "default"} style={{ margin: 0 }}>
+                                {h.is_live_installer ? "Live 装机盘" : h.os_hint}
+                              </Tag>
+                              {h.vlans_summary && (
+                                <Tag color="purple" style={{ margin: 0 }}>VLAN: {h.vlans_summary}</Tag>
+                              )}
+                              {h.hardware_summary && (
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>{h.hardware_summary}</Typography.Text>
+                              )}
+                            </Space>
+                          </Checkbox>
+                        ))}
+                      </Space>
+                    </Checkbox.Group>
+                  )}
+                </div>
+              </Space>
+            ),
+          },
           {
             key: "range",
             label: (

@@ -25,11 +25,13 @@ import {
   FolderOpenOutlined,
   KeyOutlined,
   LockOutlined,
+  RadarChartOutlined,
   SearchOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/tauri";
 import type {
+  DiscoveredMdnsHost,
   LocalKeyFileCandidate,
   SavedHostProfile,
   SshConnectionConfig,
@@ -69,6 +71,44 @@ export const NewTabConnectView: React.FC<Props> = ({
 }) => {
   const [saveProfile, setSaveProfile] = useState(true);
   const [rememberSecret, setRememberSecret] = useState(true);
+  const [mdnsScanning, setMdnsScanning] = useState(false);
+  const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredMdnsHost[]>([]);
+  const [mdnsScannedOnce, setMdnsScannedOnce] = useState(false);
+
+  const handleScanMdns = async () => {
+    setMdnsScanning(true);
+    setMdnsScannedOnce(true);
+    try {
+      const list = await api.discoverLanMdnsHosts(1800);
+      setDiscoveredHosts(list);
+      if (list.length === 0) {
+        message.info("局域网内暂未发现广播 mDNS (_linux-init._tcp / _ssh._tcp) 的主机");
+      } else {
+        message.success(`扫描完成：发现 ${list.length} 台局域网主机`);
+      }
+    } catch (e) {
+      message.error(`mDNS 扫描失败: ${String(e)}`);
+    } finally {
+      setMdnsScanning(false);
+    }
+  };
+
+  const handleSelectDiscoveredHost = (h: DiscoveredMdnsHost) => {
+    const useKey = h.is_live_installer && localKeys.length > 0 && conn.auth_method === "private_key";
+    const nextCfg: SshConnectionConfig = {
+      ...conn,
+      host: h.ip,
+      port: h.ssh_port || 22,
+      username: h.is_live_installer ? "root" : conn.username || "root",
+      ...(useKey ? { private_key_path: conn.private_key_path || localKeys[0].path } : {}),
+    };
+    onChangeConn(nextCfg);
+    if (h.is_live_installer && (conn.password || useKey)) {
+      onConnect(false, false, nextCfg);
+    } else {
+      message.info(`已填入 ${h.hostname} (${h.ip}:${h.ssh_port})，请确认认证凭据后点击连接`);
+    }
+  };
 
   const handleAddressInput = (raw: string) => {
     const val = raw.trim();
@@ -362,6 +402,89 @@ export const NewTabConnectView: React.FC<Props> = ({
             description={connectError}
           />
         )}
+
+        {/* mDNS 局域网自动发现面板 */}
+        <div style={{ marginTop: 18 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 8,
+            }}
+          >
+            <Space size={8}>
+              <Typography.Text strong style={{ color: "#475569" }}>
+                局域网 mDNS 自动发现（待装机 Live 主机 / 开启 Avahi 的 Linux）
+              </Typography.Text>
+              {discoveredHosts.length > 0 && (
+                <Tag color="blue" style={{ margin: 0 }}>
+                  发现 {discoveredHosts.length} 台
+                </Tag>
+              )}
+            </Space>
+            <Button
+              size="small"
+              icon={<RadarChartOutlined />}
+              loading={mdnsScanning}
+              onClick={handleScanMdns}
+            >
+              {mdnsScanning ? "正在扫描局域网..." : "扫描局域网主机"}
+            </Button>
+          </div>
+          {discoveredHosts.length > 0 ? (
+            <Row gutter={[10, 10]}>
+              {discoveredHosts.map((h) => (
+                <Col span={8} key={h.id}>
+                  <div
+                    className="speed-dial-card"
+                    style={{
+                      borderColor: h.is_live_installer ? "#91caff" : undefined,
+                      background: h.is_live_installer ? "#f0f9ff" : undefined,
+                    }}
+                    onClick={() => handleSelectDiscoveredHost(h)}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
+                    >
+                      <Typography.Text strong ellipsis style={{ maxWidth: 130, fontSize: 13 }}>
+                        {h.hostname}
+                      </Typography.Text>
+                      <Tag
+                        color={h.is_live_installer ? "processing" : "default"}
+                        style={{ margin: 0, fontSize: 10 }}
+                      >
+                        {h.is_live_installer ? "Live装机" : "mDNS"}
+                      </Tag>
+                    </div>
+                    <Typography.Text type="secondary" style={{ fontSize: 12, display: "block" }}>
+                      {h.ip}:{h.ssh_port}
+                    </Typography.Text>
+                    {h.vlans_summary && (
+                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, display: "block" }}>
+                        VLAN: {h.vlans_summary}
+                      </Typography.Text>
+                    )}
+                    {h.hardware_summary && (
+                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, display: "block" }}>
+                        {h.hardware_summary}
+                      </Typography.Text>
+                    )}
+                  </div>
+                </Col>
+              ))}
+            </Row>
+          ) : mdnsScannedOnce && !mdnsScanning ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              暂未发现活跃的 mDNS 广播主机；若使用最小装机引导盘，请等待其启动完成 VLAN 扫描约 15~30 秒后重试。
+            </Typography.Text>
+          ) : null}
+        </div>
 
         {/* 下方常用主机快捷拨号卡片区 (Speed Dial) */}
         {savedHosts.length > 0 && (

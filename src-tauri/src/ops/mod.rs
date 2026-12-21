@@ -1,11 +1,17 @@
 pub mod batch_pool;
 pub mod boot_scripts;
 pub mod clone_base;
+pub mod disks;
+pub mod firewall;
+pub mod live_iso_builder;
+pub mod mdns_discover;
 pub mod mirrors;
 pub mod network;
 pub mod orchestrator;
+pub mod os_install;
 pub mod packages;
 pub mod probe;
 pub mod shell_util;
 pub mod ssh_hardening;
 pub mod users;
+pub mod vlan_scan;

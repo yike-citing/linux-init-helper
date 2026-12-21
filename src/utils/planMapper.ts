@@ -1,9 +1,11 @@
 import type {
   BatchInitPlan,
+  FirewallRuleSpec,
   HostProbeInfo,
   LogEventPayload,
   SshConnectionConfig,
   StepProgressPayload,
+  StorageTaskSpec,
 } from "../types";
 
 export interface PackageCatalogItem {
@@ -167,6 +169,7 @@ export interface HostFormState {
   ipCidr: string;
   ipGateway: string;
   ipDnsText: string;
+  ipVlanId?: number;
 
   // ===== 容器 5: 克隆去重与 ARM SoC 专项 =====
   checkResetMachineId: boolean;
@@ -192,6 +195,21 @@ export interface HostFormState {
   checkFirewall: boolean;
   disableFirewall: boolean;
   firewallAllowPortsText: string;
+
+  // ===== 容器 8: 独立可视化防火墙管理工具 =====
+  checkFirewallMgmt: boolean;
+  fwServiceAction: "keep" | "enable" | "disable";
+  fwAutoInstall: boolean;
+  fwDefaultIncoming: "keep" | "deny" | "allow" | "reject";
+  fwDefaultOutgoing: "keep" | "allow" | "deny";
+  fwTargetZone: string;
+  fwAddRules: FirewallRuleSpec[];
+  fwRemoveRuleIds: string[];
+
+  // ===== 容器 9: 硬盘分区、格式化与挂载点管理 =====
+  checkStorageMgmt: boolean;
+  storageAutoInstallTools: boolean;
+  storageTasks: StorageTaskSpec[];
 
   checkSelinux: boolean;
   selinuxTarget: "permissive" | "disabled";
@@ -328,6 +346,7 @@ export function createDefaultFormState(
       primaryNic && primaryNic.dns.length > 0
         ? primaryNic.dns.join(", ")
         : "223.5.5.5, 119.29.29.29",
+    ipVlanId: undefined,
 
     // 容器 5
     checkResetMachineId: false,
@@ -362,6 +381,19 @@ export function createDefaultFormState(
     checkFirewall: false,
     disableFirewall: false,
     firewallAllowPortsText: "",
+
+    checkFirewallMgmt: false,
+    fwServiceAction: "keep",
+    fwAutoInstall: true,
+    fwDefaultIncoming: "keep",
+    fwDefaultOutgoing: "keep",
+    fwTargetZone: probe?.firewall_info?.default_zone || "",
+    fwAddRules: [],
+    fwRemoveRuleIds: [],
+
+    checkStorageMgmt: false,
+    storageAutoInstallTools: true,
+    storageTasks: [],
 
     checkSelinux: false,
     selinuxTarget: "permissive",
@@ -454,6 +486,7 @@ export function applyProbeDefaultsToForm(
       (probe.init_system === "procd"
         ? "/etc/init-scripts/app-startup.sh"
         : "/usr/local/bin/app-startup.sh"),
+    fwTargetZone: prev.fwTargetZone || probe.firewall_info?.default_zone || "",
   };
 }
 
@@ -577,6 +610,7 @@ export function applyTemplateToFormState(
     if (plan.ip_config.dns_servers.length > 0) {
       next.ipDnsText = plan.ip_config.dns_servers.join(", ");
     }
+    next.ipVlanId = plan.ip_config.vlan_id;
   }
 
   // 容器 5
@@ -608,10 +642,47 @@ export function applyTemplateToFormState(
     next.purgePackageConfigs = bl.purge_package_configs ?? true;
   }
 
-  next.checkFirewall = !!(
+  // 容器 8: 防火墙管理（支持新版独立配置及兼容旧模板 baseline 防火墙字段自动迁移）
+  if (plan.enable_firewall_mgmt && plan.firewall_mgmt) {
+    next.checkFirewallMgmt = true;
+    next.fwServiceAction = plan.firewall_mgmt.service_action || "keep";
+    next.fwAutoInstall = plan.firewall_mgmt.auto_install_if_missing ?? true;
+    next.fwDefaultIncoming = plan.firewall_mgmt.default_incoming_policy || "keep";
+    next.fwDefaultOutgoing = plan.firewall_mgmt.default_outgoing_policy || "keep";
+    next.fwTargetZone = plan.firewall_mgmt.target_zone || next.fwTargetZone;
+    next.fwAddRules = plan.firewall_mgmt.add_rules || [];
+    next.fwRemoveRuleIds = plan.firewall_mgmt.remove_rule_ids || [];
+    next.checkFirewall = false;
+  } else if (
     blOn &&
     (bl.disable_firewall || bl.firewall_allow_ports.length > 0)
-  );
+  ) {
+    next.checkFirewallMgmt = true;
+    next.fwServiceAction = bl.disable_firewall ? "disable" : "keep";
+    next.fwAddRules = bl.disable_firewall
+      ? []
+      : bl.firewall_allow_ports.map((raw) => {
+          const [pPart, protoPart] = raw.trim().split("/");
+          const protoClean = (protoPart || "tcp").toLowerCase();
+          return {
+            action: "allow" as const,
+            protocol:
+              protoClean === "udp" || protoClean === "both" || protoClean === "icmp"
+                ? protoClean
+                : "tcp",
+            port: pPart || "",
+            source: "",
+            direction: "in" as const,
+            zone: "",
+            comment: "Migrated",
+          };
+        });
+    next.fwRemoveRuleIds = [];
+    next.checkFirewall = false;
+  } else {
+    next.checkFirewallMgmt = false;
+    next.checkFirewall = false;
+  }
   if (bl) {
     next.disableFirewall = bl.disable_firewall;
     next.firewallAllowPortsText = bl.firewall_allow_ports.join(", ");
@@ -691,6 +762,15 @@ export function applyTemplateToFormState(
     next.bootRunImmediately = !!bs.run_immediately;
   }
 
+  // 容器 9: 磁盘存储（默认从模板安全加载，仅包含非空任务）
+  if (plan.enable_storage_mgmt && plan.storage_mgmt) {
+    next.checkStorageMgmt = (plan.storage_mgmt.tasks?.length || 0) > 0;
+    next.storageAutoInstallTools = plan.storage_mgmt.auto_install_tools ?? true;
+    next.storageTasks = plan.storage_mgmt.tasks || [];
+  } else {
+    next.checkStorageMgmt = false;
+  }
+
   return next;
 }
 
@@ -704,7 +784,6 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
   const enableBaseline =
     form.checkTimezoneNtp ||
     form.checkPackages ||
-    form.checkFirewall ||
     form.checkSelinux ||
     form.checkSwap ||
     form.checkKernelSleep ||
@@ -713,11 +792,6 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
     form.checkCustomScript;
 
   const dnsServers = form.ipDnsText
-    .split(/[,;\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const allowPorts = form.firewallAllowPortsText
     .split(/[,;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -749,9 +823,8 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
       packages: form.checkPackages ? form.packages : [],
       remove_packages: form.checkPackages ? form.removePackages : [],
       purge_package_configs: form.purgePackageConfigs,
-      disable_firewall: form.checkFirewall ? form.disableFirewall : false,
-      firewall_allow_ports:
-        form.checkFirewall && !form.disableFirewall ? allowPorts : [],
+      disable_firewall: false,
+      firewall_allow_ports: [],
       selinux_target: form.checkSelinux ? form.selinuxTarget : "keep",
       swap_action: form.checkSwap ? form.swapAction : "keep",
       swap_size_mb: form.swapSizeMb || 2048,
@@ -855,6 +928,7 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
       ipv4_cidr: form.ipMode === "static" ? form.ipCidr : undefined,
       gateway: form.ipMode === "static" ? form.ipGateway : undefined,
       dns_servers: dnsServers,
+      vlan_id: form.ipVlanId && form.ipVlanId >= 1 && form.ipVlanId <= 4094 ? form.ipVlanId : undefined,
     },
 
     enable_boot_script: form.checkBootScript,
@@ -876,6 +950,23 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
       before_units: form.bootBeforeUnits,
       timeout_sec: form.bootTimeoutSec ?? 60,
       run_immediately: form.bootRunImmediately,
+    },
+
+    enable_firewall_mgmt: form.checkFirewallMgmt,
+    firewall_mgmt: {
+      service_action: form.fwServiceAction,
+      auto_install_if_missing: form.fwAutoInstall,
+      default_incoming_policy: form.fwDefaultIncoming,
+      default_outgoing_policy: form.fwDefaultOutgoing,
+      target_zone: form.fwTargetZone,
+      add_rules: form.fwAddRules,
+      remove_rule_ids: form.fwRemoveRuleIds,
+    },
+
+    enable_storage_mgmt: form.checkStorageMgmt && form.storageTasks.length > 0,
+    storage_mgmt: {
+      auto_install_tools: form.storageAutoInstallTools,
+      tasks: form.storageTasks,
     },
   };
 }
@@ -901,7 +992,8 @@ export function countCheckedItems(form: HostFormState): number {
     form.checkCpuGovernor,
     form.checkTimezoneNtp,
     form.checkPackages,
-    form.checkFirewall,
+    form.checkFirewallMgmt,
+    form.checkStorageMgmt,
     form.checkSelinux,
     form.checkSwap,
     form.checkKernelSleep,

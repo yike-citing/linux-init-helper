@@ -471,6 +471,7 @@ async fn run_single_batch_worker(
                 ipv4_cidr: Some(tip_clean.to_string()),
                 gateway: gw,
                 dns_servers: dns,
+                vlan_id: None,
             });
         } else {
             host_plan.enable_ip_change = false;

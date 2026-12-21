@@ -143,6 +143,8 @@ pub struct HostProbeInfo {
     pub mdns_active: bool,
     pub firewall_type: String,
     pub firewall_active: bool,
+    #[serde(default)]
+    pub firewall_info: FirewallProbeInfo,
     pub selinux_mode: String,
     pub current_mirror_summary: String,
     pub users: Vec<SystemUserInfo>,
@@ -183,11 +185,21 @@ pub struct HostProbeInfo {
     #[serde(default)]
     pub boot_info: BootOrchestrationProbe,
     #[serde(default)]
+    pub storage_info: StorageProbeInfo,
+    #[serde(default)]
     pub ubuntu_codename: String,
     #[serde(default)]
     pub installed_packages: Vec<String>,
     #[serde(default)]
     pub installed_pkg_count: usize,
+    #[serde(default)]
+    pub is_live_installer: bool,
+    #[serde(default)]
+    pub discovered_vlans: Vec<VlanScanEntry>,
+    #[serde(default)]
+    pub embedded_isos: Vec<EmbeddedIsoEntry>,
+    #[serde(default)]
+    pub mounted_iso: Option<IsoInspectResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +453,8 @@ pub struct IpConfigReq {
     pub gateway: Option<String>,
     #[serde(default)]
     pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub vlan_id: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -520,6 +534,241 @@ fn default_swap_mb() -> u32 {
     2048
 }
 
+// ==================== Module 6b: Cross-Distro Firewall Management ====================
+
+fn default_fw_allow() -> String {
+    "allow".to_string()
+}
+
+fn default_fw_tcp() -> String {
+    "tcp".to_string()
+}
+
+fn default_fw_in() -> String {
+    "in".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallRuleEntry {
+    pub id: String,
+    pub backend: String,
+    /// "ALLOW" | "DENY" | "REJECT" | "LIMIT"
+    pub action: String,
+    /// "tcp" | "udp" | "tcp+udp" | "icmp" | "all"
+    pub protocol: String,
+    pub port_or_service: String,
+    pub source: String,
+    /// "IN" | "OUT" | "FWD"
+    pub direction: String,
+    #[serde(default)]
+    pub zone_or_chain: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub raw_spec: String,
+    #[serde(default)]
+    pub is_ssh_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListeningPortEntry {
+    pub protocol: String,
+    pub bind_addr: String,
+    pub port: u16,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub is_loopback_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FirewallProbeInfo {
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub enabled_on_boot: bool,
+    #[serde(default)]
+    pub default_incoming: String,
+    #[serde(default)]
+    pub default_outgoing: String,
+    #[serde(default)]
+    pub default_zone: String,
+    #[serde(default)]
+    pub available_zones: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<FirewallRuleEntry>,
+    #[serde(default)]
+    pub listening_ports: Vec<ListeningPortEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallRuleSpec {
+    /// "allow" | "deny" | "reject" | "limit"
+    #[serde(default = "default_fw_allow")]
+    pub action: String,
+    /// "tcp" | "udp" | "both" | "icmp"
+    #[serde(default = "default_fw_tcp")]
+    pub protocol: String,
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub source: String,
+    /// "in" | "out"
+    #[serde(default = "default_fw_in")]
+    pub direction: String,
+    #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallConfigReq {
+    /// "keep" | "enable" | "disable"
+    #[serde(default = "default_keep")]
+    pub service_action: String,
+    #[serde(default = "default_true")]
+    pub auto_install_if_missing: bool,
+    /// "keep" | "deny" | "allow" | "reject"
+    #[serde(default = "default_keep")]
+    pub default_incoming_policy: String,
+    /// "keep" | "allow" | "deny"
+    #[serde(default = "default_keep")]
+    pub default_outgoing_policy: String,
+    #[serde(default)]
+    pub target_zone: String,
+    #[serde(default)]
+    pub add_rules: Vec<FirewallRuleSpec>,
+    #[serde(default)]
+    pub remove_rule_ids: Vec<String>,
+}
+
+// ==================== Module 6c: Disk Partition, Format & Mount Management ====================
+
+fn default_mount_opts() -> String {
+    "defaults,nofail".to_string()
+}
+
+fn default_gpt() -> String {
+    "gpt".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockDeviceEntry {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub parent_name: String,
+    /// "disk" | "part" | "lvm" | "crypt"
+    pub dev_type: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub use_percent: Option<u8>,
+    #[serde(default)]
+    pub fstype: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub mountpoint: String,
+    #[serde(default)]
+    pub fstab_mountpoint: String,
+    #[serde(default)]
+    pub fstab_options: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub pttype: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub removable: bool,
+    #[serde(default)]
+    pub is_system_protected: bool,
+    #[serde(default)]
+    pub protection_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FstabEntryInfo {
+    pub spec: String,
+    pub mountpoint: String,
+    pub fstype: String,
+    pub options: String,
+    #[serde(default)]
+    pub is_system_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StorageProbeInfo {
+    #[serde(default)]
+    pub devices: Vec<BlockDeviceEntry>,
+    #[serde(default)]
+    pub fstab_entries: Vec<FstabEntryInfo>,
+    #[serde(default)]
+    pub available_mkfs: Vec<String>,
+    #[serde(default)]
+    pub has_parted: bool,
+    #[serde(default)]
+    pub has_sfdisk: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskPartitionSpec {
+    /// 1..=100
+    pub size_percent: u8,
+    /// "ext4" | "xfs" | "btrfs" | "f2fs" | "exfat" | "vfat" | "swap"
+    pub fstype: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub mountpoint: String,
+    #[serde(default = "default_mount_opts")]
+    pub mount_options: String,
+    #[serde(default = "default_true")]
+    pub persist_fstab: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageTaskSpec {
+    /// "init_disk" | "mount_or_format_part" | "unmount_part"
+    pub op_type: String,
+    pub device_path: String,
+    #[serde(default = "default_gpt")]
+    pub label_type: String,
+    #[serde(default)]
+    pub partitions: Vec<DiskPartitionSpec>,
+    #[serde(default)]
+    pub format_before_mount: bool,
+    #[serde(default)]
+    pub fstype: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub mountpoint: String,
+    #[serde(default = "default_mount_opts")]
+    pub mount_options: String,
+    #[serde(default = "default_true")]
+    pub persist_fstab: bool,
+    #[serde(default = "default_true")]
+    pub remove_from_fstab: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StorageConfigReq {
+    #[serde(default = "default_true")]
+    pub auto_install_tools: bool,
+    #[serde(default)]
+    pub tasks: Vec<StorageTaskSpec>,
+}
+
 // ==================== Batch Wizard & Preset Templates ====================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,6 +844,16 @@ pub struct BatchInitPlan {
     pub enable_boot_script: bool,
     #[serde(default)]
     pub boot_script: Option<BootScriptConfigReq>,
+
+    #[serde(default)]
+    pub enable_firewall_mgmt: bool,
+    #[serde(default)]
+    pub firewall_mgmt: Option<FirewallConfigReq>,
+
+    #[serde(default)]
+    pub enable_storage_mgmt: bool,
+    #[serde(default)]
+    pub storage_mgmt: Option<StorageConfigReq>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,4 +1025,197 @@ pub struct MultiTabBatchReq {
     pub items: Vec<MultiTabExecItem>,
     pub concurrency: usize,
     pub continue_on_error: bool,
+}
+
+// ==================== Live Installer ISO, mDNS Discovery, VLAN 1..4094 & Tunnel Mount ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlanScanEntry {
+    pub nic: String,
+    #[serde(default)]
+    pub vlan_id: Option<u16>,
+    pub interface_name: String,
+    pub has_dhcp: bool,
+    #[serde(default)]
+    pub assigned_cidr: String,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(default)]
+    pub dhcp_server: String,
+    #[serde(default)]
+    pub dns: Vec<String>,
+    pub gateway_reachable: bool,
+    pub internet_reachable: bool,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredMdnsHost {
+    pub id: String,
+    pub instance_name: String,
+    pub hostname: String,
+    pub ip: String,
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub mac: String,
+    pub is_live_installer: bool,
+    #[serde(default)]
+    pub os_hint: String,
+    #[serde(default)]
+    pub vlans_summary: String,
+    #[serde(default)]
+    pub hardware_summary: String,
+    pub discovery_via: String, // "mdns" | "udp_broadcast"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddedIsoEntry {
+    pub name: String,
+    pub remote_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsoInspectResult {
+    pub file_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub volume_id: String,
+    pub distro_id: String,
+    pub distro_pretty_name: String,
+    pub arch: String,
+    pub installer_engine: String, // "squashfs_direct" | "alpine_sys" | "kickstart_kexec" | "preseed_kexec" | "unknown"
+    #[serde(default)]
+    pub squashfs_paths: Vec<String>,
+    #[serde(default)]
+    pub kernel_path: String,
+    #[serde(default)]
+    pub initrd_path: String,
+    pub boot_bios: bool,
+    pub boot_uefi: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn default_live_hostname_prefix() -> String {
+    "linux-init-live".to_string()
+}
+
+fn default_vlan_max() -> u16 {
+    4094
+}
+
+fn default_data_mount() -> String {
+    "/data".to_string()
+}
+
+fn default_ext4() -> String {
+    "ext4".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveIsoBuildReq {
+    /// "mirror_virt" | "mirror_standard" | "local_file"
+    pub base_source: String,
+    /// "tuna" | "aliyun" | "ustc" | "huawei"
+    #[serde(default)]
+    pub mirror_id: String,
+    #[serde(default)]
+    pub local_base_iso_path: Option<String>,
+    pub output_iso_path: String,
+    #[serde(default)]
+    pub root_password: String,
+    #[serde(default)]
+    pub inject_ssh_public_key: Option<String>,
+    #[serde(default)]
+    pub private_key_path_for_pub: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default = "default_live_hostname_prefix")]
+    pub hostname_prefix: String,
+    #[serde(default = "default_true")]
+    pub enable_vlan_scan: bool,
+    #[serde(default = "default_vlan_max")]
+    pub vlan_scan_max: u16,
+    #[serde(default = "default_true")]
+    pub enable_mdns: bool,
+    #[serde(default = "default_true")]
+    pub bundle_offline_apks: bool,
+    #[serde(default)]
+    pub embedded_payload_isos: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveIsoBuildProgressEvent {
+    pub stage: String,
+    pub percent: u8,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveIsoBuildResult {
+    pub output_iso_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub bundled_apks_count: usize,
+    pub embedded_isos_count: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TunnelIsoStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub local_iso_path: String,
+    #[serde(default)]
+    pub iso_size_bytes: u64,
+    #[serde(default)]
+    pub remote_nbd_port: u16,
+    #[serde(default)]
+    pub remote_http_port: u16,
+    #[serde(default)]
+    pub remote_mountpoint: String,
+    #[serde(default)]
+    pub transport_mode: String, // "nbd" | "http_only"
+    #[serde(default)]
+    pub inspected: Option<IsoInspectResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BareMetalInstallReq {
+    /// "tunnel" | "embedded"
+    pub iso_source: String,
+    #[serde(default)]
+    pub local_iso_path: Option<String>,
+    #[serde(default)]
+    pub embedded_iso_path: Option<String>,
+    pub target_disk: String,
+    #[serde(default = "default_ext4")]
+    pub root_fstype: String,
+    #[serde(default)]
+    pub swap_size_mb: u32,
+    pub root_size_percent: u8,
+    #[serde(default = "default_data_mount")]
+    pub data_mountpoint: String,
+    #[serde(default = "default_ext4")]
+    pub data_fstype: String,
+    #[serde(default)]
+    pub persist_vlan_id: Option<u16>,
+    #[serde(default)]
+    pub apply_init_plan: bool,
+    #[serde(default)]
+    pub init_plan: Option<BatchInitPlan>,
+    #[serde(default)]
+    pub auto_reboot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BareMetalInstallResult {
+    pub engine_used: String,
+    pub target_disk: String,
+    pub reboot_triggered: bool,
+    pub summary: String,
 }

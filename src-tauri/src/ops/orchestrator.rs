@@ -1,7 +1,7 @@
 use crate::models::{
     BatchInitPlan, DryRunStepPreview, HostProbeInfo, StepProgressPayload, UserPasswordReq,
 };
-use crate::ops::{boot_scripts, clone_base, mirrors, network, packages, ssh_hardening, users};
+use crate::ops::{boot_scripts, clone_base, disks, firewall, mirrors, network, packages, ssh_hardening, users};
 use crate::ssh::{emit_log, emit_progress, ActiveSshSession};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,55 @@ pub fn preview_batch_plan(
                     });
                     order += 1;
                 }
+            }
+        }
+    }
+
+    // 4b. 独立防火墙管理工具阶段（排在软件包管理之后，支持若未安装先装原生防火墙组件再配置规则）
+    if plan.enable_firewall_mgmt {
+        if let Some(fw_req) = &plan.firewall_mgmt {
+            let script = firewall::build_firewall_mgmt_script(probe, fw_req)?;
+            steps.push(DryRunStepPreview {
+                order,
+                stage: "防火墙管理".to_string(),
+                title: format!(
+                    "防火墙 ({})：服务动作 [{}] / 新增 {} 条 / 删除 {} 条",
+                    probe.firewall_info.backend,
+                    fw_req.service_action,
+                    fw_req.add_rules.len(),
+                    fw_req.remove_rule_ids.len()
+                ),
+                risk_note: Some(format!(
+                    "内置防锁死保护：自动优先放行并保护当前 SSH 端口 ({}/tcp)",
+                    probe.ssh_port
+                )),
+                commands: vec![script],
+            });
+            order += 1;
+        }
+    }
+
+    // 4c. 磁盘分区、格式化与挂载点管理（排在软件包管理之后、开机业务脚本之前）
+    if plan.enable_storage_mgmt {
+        if let Some(st_req) = &plan.storage_mgmt {
+            if !st_req.tasks.is_empty() {
+                let script = disks::build_storage_mgmt_script(probe, st_req)?;
+                let has_destructive = st_req
+                    .tasks
+                    .iter()
+                    .any(|t| t.op_type == "init_disk" || (t.op_type == "mount_or_format_part" && t.format_before_mount));
+                steps.push(DryRunStepPreview {
+                    order,
+                    stage: "磁盘分区与挂载".to_string(),
+                    title: format!("执行 {} 项磁盘分区 / 格式化 / 挂载任务", st_req.tasks.len()),
+                    risk_note: Some(if has_destructive {
+                        "高危不可逆操作：包含重分区或格式化任务！已启用系统盘硬锁定与 /etc/fstab mount -a 自动回滚保护".to_string()
+                    } else {
+                        "已启用系统盘硬锁定、UUID 持久化绑定与 /etc/fstab mount -a 自动回滚保护".to_string()
+                    }),
+                    commands: vec![script],
+                });
+                order += 1;
             }
         }
     }
@@ -496,6 +545,42 @@ where
                     app,
                 )
                 .await?;
+            }
+        }
+    }
+
+    // 阶段 4b: 独立防火墙管理
+    if plan.enable_firewall_mgmt {
+        if let Some(fw_req) = &plan.firewall_mgmt {
+            current += 1;
+            on_progress(StepProgressPayload {
+                current,
+                total,
+                title: format!(
+                    "应用防火墙策略 (新增{}条 / 删除{}条)",
+                    fw_req.add_rules.len(),
+                    fw_req.remove_rule_ids.len()
+                ),
+                status: "running".into(),
+                new_target_ip: None,
+            });
+            firewall::exec_firewall_mgmt(session, probe, fw_req, app).await?;
+        }
+    }
+
+    // 阶段 4c: 磁盘分区、格式化与挂载点管理
+    if plan.enable_storage_mgmt {
+        if let Some(st_req) = &plan.storage_mgmt {
+            if !st_req.tasks.is_empty() {
+                current += 1;
+                on_progress(StepProgressPayload {
+                    current,
+                    total,
+                    title: format!("执行 {} 项磁盘分区/格式化/挂载任务", st_req.tasks.len()),
+                    status: "running".into(),
+                    new_target_ip: None,
+                });
+                disks::exec_storage_mgmt(session, probe, st_req, app).await?;
             }
         }
     }

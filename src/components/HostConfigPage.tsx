@@ -11,9 +11,11 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Radio,
   Row,
   Select,
   Space,
+  Table,
   Tag,
   Tooltip,
   Typography,
@@ -35,14 +37,17 @@ import {
   FileTextOutlined,
   FolderOpenOutlined,
   GlobalOutlined,
+  HddOutlined,
   ImportOutlined,
   InfoCircleOutlined,
   KeyOutlined,
+  LockOutlined,
   OrderedListOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   RadarChartOutlined,
   ReloadOutlined,
+  RocketOutlined,
   RollbackOutlined,
   SafetyCertificateOutlined,
   SaveOutlined,
@@ -52,12 +57,16 @@ import {
 } from "@ant-design/icons";
 import { api } from "../api/tauri";
 import type {
+  BlockDeviceEntry,
+  DiskPartitionSpec,
+  FirewallRuleSpec,
   InitTemplate,
   LocalKeyFileCandidate,
   LocalKeyInspectResult,
   MirrorCandidate,
   MirrorLatencyResult,
   RemotePackageEntry,
+  TunnelIsoStatus,
 } from "../types";
 import { OsDiffMatrixModal } from "./OsDiffMatrixModal";
 import {
@@ -98,6 +107,18 @@ function randomStrongPassword(): string {
     out += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return out;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
 export const HostConfigPage: React.FC<Props> = ({
@@ -147,6 +168,184 @@ export const HostConfigPage: React.FC<Props> = ({
     RemotePackageEntry[]
   >([]);
   const [loadingRemotePkgs, setLoadingRemotePkgs] = useState(false);
+
+  // 防火墙管理工具本地交互状态
+  const [fwRefreshing, setFwRefreshing] = useState(false);
+  const [fwApplying, setFwApplying] = useState(false);
+  const [fwDeletingRuleId, setFwDeletingRuleId] = useState<string | null>(null);
+  const [fwRuleSearch, setFwRuleSearch] = useState("");
+  const [fwNewAction, setFwNewAction] = useState<"allow" | "deny" | "reject" | "limit">("allow");
+  const [fwNewProto, setFwNewProto] = useState<"tcp" | "udp" | "both" | "icmp">("tcp");
+  const [fwNewPort, setFwNewPort] = useState("");
+  const [fwNewSource, setFwNewSource] = useState("");
+  const [fwNewDir, setFwNewDir] = useState<"in" | "out">("in");
+  const [fwNewComment, setFwNewComment] = useState("");
+
+  // 硬盘分区、格式化与挂载点工具本地交互状态
+  const [stRefreshing, setStRefreshing] = useState(false);
+  const [stApplying, setStApplying] = useState(false);
+  const [stUnmountingDev, setStUnmountingDev] = useState<string | null>(null);
+  const [stOpType, setStOpType] = useState<"init_disk" | "mount_or_format_part" | "unmount_part">("init_disk");
+  const [stSelectedDev, setStSelectedDev] = useState<string>("");
+  const [stLabelType, setStLabelType] = useState<"gpt" | "msdos">("gpt");
+  const [stInitParts, setStInitParts] = useState<DiskPartitionSpec[]>([
+    {
+      size_percent: 100,
+      fstype: "ext4",
+      label: "data",
+      mountpoint: "/data",
+      mount_options: "defaults,nofail",
+      persist_fstab: true,
+    },
+  ]);
+  const [stFormatBeforeMount, setStFormatBeforeMount] = useState(false);
+  const [stPartFstype, setStPartFstype] = useState("ext4");
+  const [stPartLabel, setStPartLabel] = useState("");
+  const [stPartMountpoint, setStPartMountpoint] = useState("/data");
+  const [stPartOpts, setStPartOpts] = useState("defaults,nofail");
+  const [stPartPersistFstab, setStPartPersistFstab] = useState(true);
+  const [stUnmountRemoveFstab, setStUnmountRemoveFstab] = useState(true);
+
+  // 裸机装机 / SSH 加密隧道挂载 ISO / VLAN 1..4094 探测中心状态
+  const [showLivePanel, setShowLivePanel] = useState<boolean>(
+    Boolean(probe.is_live_installer)
+  );
+  const [vlanScanNic, setVlanScanNic] = useState<string>(
+    probe.nics.find((n) => n.is_primary)?.name || probe.nics[0]?.name || "eth0"
+  );
+  const [vlanScanStart, setVlanScanStart] = useState<number>(1);
+  const [vlanScanEnd, setVlanScanEnd] = useState<number>(256);
+  const [vlanScanning, setVlanScanning] = useState<boolean>(false);
+
+  const [isoSourceMode, setIsoSourceMode] = useState<"tunnel" | "embedded">(
+    "tunnel"
+  );
+  const [localIsoPath, setLocalIsoPath] = useState<string>("");
+  const [embeddedIsoPath, setEmbeddedIsoPath] = useState<string>(
+    probe.embedded_isos?.[0]?.remote_path || ""
+  );
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelIsoStatus | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
+
+  const [installDisk, setInstallDisk] = useState<string>("");
+  const [installRootFs, setInstallRootFs] = useState<"ext4" | "xfs">("ext4");
+  const [installSwapMb, setInstallSwapMb] = useState<number>(2048);
+  const [installRootPct, setInstallRootPct] = useState<number>(100);
+  const [installDataMp, setInstallDataMp] = useState<string>("/data");
+  const [installVlanId, setInstallVlanId] = useState<number | undefined>(() => {
+    const activeTagged = probe.discovered_vlans?.find((v) => v.vlan_id);
+    return activeTagged?.vlan_id;
+  });
+  const [installApplyInit, setInstallApplyInit] = useState<boolean>(true);
+  const [installAutoReboot, setInstallAutoReboot] = useState<boolean>(true);
+  const [installingOs, setInstallingOs] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (probe.is_live_installer) setShowLivePanel(true);
+    api
+      .getTabTunnelIsoStatus(tab.id)
+      .then((st) => {
+        if (st.active) {
+          setTunnelStatus(st);
+          setLocalIsoPath(st.local_iso_path);
+        }
+      })
+      .catch(() => {});
+  }, [tab.id, probe.is_live_installer]);
+
+  const handleOnDemandVlanScan = async () => {
+    setVlanScanning(true);
+    try {
+      const next = await api.scanTabVlans(
+        tab.id,
+        vlanScanNic,
+        vlanScanStart,
+        vlanScanEnd
+      );
+      onProbeUpdated(next);
+      message.success(
+        `VLAN 扫描完成，共发现 ${next.discovered_vlans?.length ?? 0} 个活跃 DHCP 网段`
+      );
+    } catch (e) {
+      message.error(`VLAN 扫描失败: ${String(e)}`);
+    } finally {
+      setVlanScanning(false);
+    }
+  };
+
+  const handlePickAndMountTunnelIso = async () => {
+    let target = localIsoPath.trim();
+    if (!target) {
+      const picked = await api.pickOpenIsoFile("选择要通过 SSH 加密隧道挂载的 OS ISO");
+      if (!picked) return;
+      target = picked;
+      setLocalIsoPath(picked);
+    }
+    setTunnelBusy(true);
+    try {
+      const st = await api.mountTabIsoViaTunnel(tab.id, target);
+      setTunnelStatus(st);
+      message.success(
+        `隧道挂载成功（${st.transport_mode === "nbd" ? "/dev/nbd0 直挂" : "HTTP Range 隧道"}）：${st.inspected?.distro_pretty_name || target}`
+      );
+    } catch (e) {
+      message.error(`SSH 隧道挂载 ISO 失败: ${String(e)}`);
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleUnmountTunnelIso = async () => {
+    setTunnelBusy(true);
+    try {
+      await api.unmountTabTunnelIso(tab.id);
+      setTunnelStatus(null);
+      message.info("已卸载远端 ISO 并回收加密隧道端口");
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStartBareMetalInstall = async () => {
+    if (!installDisk) {
+      message.warning("请先选择要安装操作系统的目标物理磁盘");
+      return;
+    }
+    if (isoSourceMode === "tunnel" && !tunnelStatus?.active) {
+      message.warning("请先建立 SSH 加密隧道并挂载本机 OS ISO 镜像");
+      return;
+    }
+    if (isoSourceMode === "embedded" && !embeddedIsoPath) {
+      message.warning("请选择引导盘内嵌的系统 ISO 镜像");
+      return;
+    }
+    setInstallingOs(true);
+    try {
+      const res = await api.executeTabBareMetalInstall(tab.id, {
+        iso_source: isoSourceMode,
+        local_iso_path: isoSourceMode === "tunnel" ? localIsoPath : undefined,
+        embedded_iso_path:
+          isoSourceMode === "embedded" ? embeddedIsoPath : undefined,
+        target_disk: installDisk,
+        root_fstype: installRootFs,
+        swap_size_mb: installSwapMb,
+        root_size_percent: installRootPct,
+        data_mountpoint: installDataMp,
+        data_fstype: "ext4",
+        persist_vlan_id: installVlanId,
+        apply_init_plan: installApplyInit,
+        init_plan: installApplyInit ? formStateToBatchPlan(f) : undefined,
+        auto_reboot: installAutoReboot,
+      });
+      message.success(res.summary);
+    } catch (e) {
+      message.error(`裸机装机失败: ${String(e)}`);
+    } finally {
+      setInstallingOs(false);
+    }
+  };
 
   useEffect(() => {
     if (!f.sshPrivateKeyPath && localKeys.length > 0) {
@@ -211,6 +410,9 @@ export const HostConfigPage: React.FC<Props> = ({
     if (plan.change_user_pwd) plan.change_user_pwd.new_password = "";
     plan.root_new_password = undefined;
     if (plan.ssh_key) plan.ssh_key.passphrase = undefined;
+    // 防跨机误格盘：保存通用模板时自动剥离与具体块设备绑定的高危分区/格式化队列
+    plan.enable_storage_mgmt = false;
+    if (plan.storage_mgmt) plan.storage_mgmt.tasks = [];
     try {
       const next = await api.saveInitTemplate({
         id: "",
@@ -419,6 +621,379 @@ export const HostConfigPage: React.FC<Props> = ({
   const isEffectiveStaticIp =
     (f.checkIpConfig && f.ipMode === "static") ||
     (!f.checkIpConfig && !!primaryNic && !primaryNic.is_dhcp);
+
+  const fwInfo = probe.firewall_info;
+  const fwBackend = fwInfo?.backend || probe.firewall_type || "none";
+  const fwRules = fwInfo?.rules || [];
+  const fwListeningPorts = fwInfo?.listening_ports || [];
+
+  const filteredFwRules = useMemo(() => {
+    const q = fwRuleSearch.trim().toLowerCase();
+    if (!q) return fwRules;
+    return fwRules.filter(
+      (r) =>
+        r.port_or_service.toLowerCase().includes(q) ||
+        r.protocol.toLowerCase().includes(q) ||
+        r.action.toLowerCase().includes(q) ||
+        r.source.toLowerCase().includes(q) ||
+        r.zone_or_chain.toLowerCase().includes(q) ||
+        r.comment.toLowerCase().includes(q)
+    );
+  }, [fwRules, fwRuleSearch]);
+
+  const isPortAllowedInFw = (port: number, proto: string): boolean => {
+    const pStr = String(port);
+    const inRemote = fwRules.some((r) => {
+      if (r.direction !== "IN" || (r.action !== "ALLOW" && r.action !== "LIMIT")) return false;
+      const pr = r.protocol.toLowerCase();
+      if (pr !== "all" && pr !== "tcp+udp" && pr !== proto.toLowerCase()) return false;
+      const ps = r.port_or_service.toLowerCase();
+      if (ps === "all" || ps === "any" || ps === "anywhere") return true;
+      if (ps === "ssh" && port === 22 && proto === "tcp") return true;
+      if (ps === "http" && port === 80 && proto === "tcp") return true;
+      if (ps === "https" && port === 443 && proto === "tcp") return true;
+      return ps.split(",").some((tok) => {
+        const clean = tok.trim();
+        if (clean === pStr) return true;
+        const rng = clean.split(/[-:]/);
+        if (rng.length === 2) {
+          const a = Number(rng[0]);
+          const b = Number(rng[1]);
+          if (Number.isFinite(a) && Number.isFinite(b) && a <= port && port <= b) return true;
+        }
+        return false;
+      });
+    });
+    if (inRemote) return true;
+    return f.fwAddRules.some(
+      (sr) =>
+        sr.action === "allow" &&
+        sr.direction === "in" &&
+        (sr.protocol === "both" || sr.protocol === proto) &&
+        sr.port.trim() === pStr
+    );
+  };
+
+  const handleRefreshFirewall = async () => {
+    setFwRefreshing(true);
+    try {
+      const next = await api.refreshTabFirewall(tab.id);
+      onProbeUpdated(next);
+      message.success(
+        `已重读防火墙配置 (${next.firewall_info?.backend || next.firewall_type})，规则 ${next.firewall_info?.rules.length ?? 0} 条，监听端口 ${next.firewall_info?.listening_ports.length ?? 0} 个`
+      );
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setFwRefreshing(false);
+    }
+  };
+
+  const handleApplyFirewallNow = async () => {
+    setFwApplying(true);
+    try {
+      const next = await api.applyTabFirewallNow(tab.id, {
+        service_action: f.fwServiceAction,
+        auto_install_if_missing: f.fwAutoInstall,
+        default_incoming_policy: f.fwDefaultIncoming,
+        default_outgoing_policy: f.fwDefaultOutgoing,
+        target_zone: f.fwTargetZone,
+        add_rules: f.fwAddRules,
+        remove_rule_ids: f.fwRemoveRuleIds,
+      });
+      onProbeUpdated(next);
+      onUpdateForm({
+        fwServiceAction: "keep",
+        fwDefaultIncoming: "keep",
+        fwDefaultOutgoing: "keep",
+        fwAddRules: [],
+        fwRemoveRuleIds: [],
+        checkFirewallMgmt: false,
+      });
+      message.success("防火墙策略已立即应用并刷新最新规则表");
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setFwApplying(false);
+    }
+  };
+
+  const handleDeleteSingleFwRule = async (ruleId: string) => {
+    setFwDeletingRuleId(ruleId);
+    try {
+      const next = await api.applyTabFirewallNow(tab.id, {
+        service_action: "keep",
+        auto_install_if_missing: false,
+        default_incoming_policy: "keep",
+        default_outgoing_policy: "keep",
+        target_zone: f.fwTargetZone,
+        add_rules: [],
+        remove_rule_ids: [ruleId],
+      });
+      onProbeUpdated(next);
+      onUpdateForm({
+        fwRemoveRuleIds: f.fwRemoveRuleIds.filter((id) => id !== ruleId),
+      });
+      message.success("已删除该条防火墙规则");
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setFwDeletingRuleId(null);
+    }
+  };
+
+  const appendFwRules = (specs: FirewallRuleSpec[]) => {
+    const next = [...f.fwAddRules];
+    let added = 0;
+    for (const s of specs) {
+      const dup = next.some(
+        (x) =>
+          x.action === s.action &&
+          x.protocol === s.protocol &&
+          x.port.trim() === s.port.trim() &&
+          x.source.trim() === s.source.trim() &&
+          x.direction === s.direction
+      );
+      if (!dup) {
+        next.push(s);
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      onUpdateForm({ fwAddRules: next, checkFirewallMgmt: true });
+    } else {
+      message.info("相同规则已在待添加队列中");
+    }
+  };
+
+  const handleAddCustomFwRule = () => {
+    if (fwNewProto !== "icmp" && !fwNewPort.trim()) {
+      message.warning("请输入端口或端口范围（如 80 或 8000-8010）");
+      return;
+    }
+    appendFwRules([
+      {
+        action: fwNewAction,
+        protocol: fwNewProto,
+        port: fwNewProto === "icmp" ? "icmp" : fwNewPort.trim(),
+        source: fwNewSource.trim(),
+        direction: fwNewDir,
+        zone: f.fwTargetZone,
+        comment: fwNewComment.trim(),
+      },
+    ]);
+    setFwNewPort("");
+    setFwNewComment("");
+  };
+
+  const toggleFwRemoveRule = (ruleId: string, checked: boolean) => {
+    const next = checked
+      ? Array.from(new Set([...f.fwRemoveRuleIds, ruleId]))
+      : f.fwRemoveRuleIds.filter((id) => id !== ruleId);
+    onUpdateForm({
+      fwRemoveRuleIds: next,
+      checkFirewallMgmt:
+        next.length > 0 ||
+        f.fwAddRules.length > 0 ||
+        f.fwServiceAction !== "keep" ||
+        f.fwDefaultIncoming !== "keep" ||
+        f.fwDefaultOutgoing !== "keep",
+    });
+  };
+
+  const storageInfo = probe.storage_info;
+  const allBlockDevs = storageInfo?.devices || [];
+  const physicalDisks = useMemo(
+    () => allBlockDevs.filter((d) => d.dev_type === "disk"),
+    [allBlockDevs]
+  );
+  const nonDiskParts = useMemo(
+    () => allBlockDevs.filter((d) => d.dev_type !== "disk"),
+    [allBlockDevs]
+  );
+  const usableDataDiskCount = useMemo(
+    () => physicalDisks.filter((d) => !d.is_system_protected).length,
+    [physicalDisks]
+  );
+  const childPartsByDisk = useMemo(() => {
+    const m: Record<string, BlockDeviceEntry[]> = {};
+    for (const p of nonDiskParts) {
+      const parent =
+        p.parent_name ||
+        physicalDisks.find((d) => p.path.startsWith(d.path) && p.path !== d.path)?.name ||
+        "";
+      if (!m[parent]) m[parent] = [];
+      m[parent].push(p);
+    }
+    return m;
+  }, [nonDiskParts, physicalDisks]);
+
+  const hasDestructiveStorageTask = useMemo(
+    () =>
+      f.storageTasks.some(
+        (t) =>
+          t.op_type === "init_disk" ||
+          (t.op_type === "mount_or_format_part" && t.format_before_mount)
+      ),
+    [f.storageTasks]
+  );
+
+  const handleRefreshStorage = async () => {
+    setStRefreshing(true);
+    try {
+      const next = await api.refreshTabStorage(tab.id);
+      onProbeUpdated(next);
+      message.success(
+        `已重读磁盘拓扑：${next.storage_info?.devices.filter((d) => d.dev_type === "disk").length ?? 0} 块物理盘，${next.storage_info?.devices.filter((d) => d.dev_type !== "disk").length ?? 0} 个分区`
+      );
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setStRefreshing(false);
+    }
+  };
+
+  const handleApplyStorageNow = async () => {
+    setStApplying(true);
+    try {
+      const next = await api.applyTabStorageNow(tab.id, {
+        auto_install_tools: f.storageAutoInstallTools,
+        tasks: f.storageTasks,
+      });
+      onProbeUpdated(next);
+      onUpdateForm({
+        storageTasks: [],
+        checkStorageMgmt: false,
+      });
+      message.success("磁盘操作执行完毕，已刷新最新块设备与挂载信息");
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setStApplying(false);
+    }
+  };
+
+  const handleQuickUnmountPart = async (devPath: string) => {
+    setStUnmountingDev(devPath);
+    try {
+      const next = await api.applyTabStorageNow(tab.id, {
+        auto_install_tools: false,
+        tasks: [
+          {
+            op_type: "unmount_part",
+            device_path: devPath,
+            label_type: "gpt",
+            partitions: [],
+            format_before_mount: false,
+            fstype: "",
+            label: "",
+            mountpoint: "",
+            mount_options: "",
+            persist_fstab: false,
+            remove_from_fstab: true,
+          },
+        ],
+      });
+      onProbeUpdated(next);
+      message.success(`已卸载分区 ${devPath} 并清理对应 fstab 记录`);
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setStUnmountingDev(null);
+    }
+  };
+
+  const handleAddStorageTask = () => {
+    if (!stSelectedDev) {
+      message.warning("请先选择目标数据磁盘或分区");
+      return;
+    }
+    const targetObj = allBlockDevs.find((d) => d.path === stSelectedDev);
+    if (targetObj?.is_system_protected) {
+      message.error(`系统盘保护硬锁：${targetObj.protection_reason}`);
+      return;
+    }
+    if (stOpType === "init_disk") {
+      const sumPct = stInitParts.reduce((acc, p) => acc + (Number(p.size_percent) || 0), 0);
+      if (sumPct <= 0 || sumPct > 100) {
+        message.warning(`分区占比总和需在 1%~100% 之间（当前 ${sumPct}%）`);
+        return;
+      }
+      if (stInitParts.some((p) => p.fstype !== "swap" && !p.mountpoint.trim().startsWith("/"))) {
+        message.warning("请为每个非 Swap 分区填写以 / 开头的挂载目录（如 /data）");
+        return;
+      }
+      onUpdateForm({
+        checkStorageMgmt: true,
+        storageTasks: [
+          ...f.storageTasks.filter((t) => t.device_path !== stSelectedDev),
+          {
+            op_type: "init_disk",
+            device_path: stSelectedDev,
+            label_type: stLabelType,
+            partitions: stInitParts.map((p) => ({
+              ...p,
+              mountpoint: p.fstype === "swap" ? "" : p.mountpoint.trim(),
+            })),
+            format_before_mount: true,
+            fstype: "",
+            label: "",
+            mountpoint: "",
+            mount_options: "defaults,nofail",
+            persist_fstab: true,
+            remove_from_fstab: false,
+          },
+        ],
+      });
+      message.success(`已将整盘初始化任务 (${stSelectedDev}) 加入待执行队列`);
+    } else if (stOpType === "mount_or_format_part") {
+      if (stPartFstype !== "swap" && !stPartMountpoint.trim().startsWith("/")) {
+        message.warning("请填写以 / 开头的有效挂载目录（如 /data）");
+        return;
+      }
+      onUpdateForm({
+        checkStorageMgmt: true,
+        storageTasks: [
+          ...f.storageTasks.filter((t) => t.device_path !== stSelectedDev),
+          {
+            op_type: "mount_or_format_part",
+            device_path: stSelectedDev,
+            label_type: "gpt",
+            partitions: [],
+            format_before_mount: stFormatBeforeMount,
+            fstype: stFormatBeforeMount ? stPartFstype : targetObj?.fstype || "auto",
+            label: stPartLabel.trim(),
+            mountpoint: stPartFstype === "swap" ? "" : stPartMountpoint.trim(),
+            mount_options: stPartOpts.trim() || "defaults,nofail",
+            persist_fstab: stPartPersistFstab,
+            remove_from_fstab: false,
+          },
+        ],
+      });
+      message.success(`已将分区操作 (${stSelectedDev}) 加入待执行队列`);
+    } else {
+      onUpdateForm({
+        checkStorageMgmt: true,
+        storageTasks: [
+          ...f.storageTasks.filter((t) => t.device_path !== stSelectedDev),
+          {
+            op_type: "unmount_part",
+            device_path: stSelectedDev,
+            label_type: "gpt",
+            partitions: [],
+            format_before_mount: false,
+            fstype: "",
+            label: "",
+            mountpoint: "",
+            mount_options: "",
+            persist_fstab: false,
+            remove_from_fstab: stUnmountRemoveFstab,
+          },
+        ],
+      });
+      message.success(`已将卸载任务 (${stSelectedDev}) 加入待执行队列`);
+    }
+  };
 
   const probeInstalledSet = useMemo(() => {
     const set = new Set<string>();
@@ -643,6 +1218,15 @@ export const HostConfigPage: React.FC<Props> = ({
           <Space size={6}>
             <Button
               size="small"
+              type={showLivePanel ? "primary" : "default"}
+              ghost={showLivePanel}
+              icon={<RocketOutlined />}
+              onClick={() => setShowLivePanel((v) => !v)}
+            >
+              {probe.is_live_installer ? "裸机装机控制台" : "裸机装机 / VLAN"}
+            </Button>
+            <Button
+              size="small"
               icon={<InfoCircleOutlined />}
               onClick={() => setOsDiffOpen(true)}
             >
@@ -751,8 +1335,331 @@ export const HostConfigPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 单页六大聚类容器全量展示（2列紧凑网格） */}
+      {/* 单页聚类容器全量展示（2列紧凑网格） */}
       <Row gutter={[14, 14]} style={{ padding: "12px 16px 20px" }}>
+        {/* 容器 0：裸机系统安装、SSH 加密隧道挂载 ISO 与 VLAN 1..4094 选路中心 */}
+        {showLivePanel && (
+          <Col span={24}>
+            <Card
+              size="small"
+              className="cluster-card"
+              style={{ borderColor: "#91caff", background: "#f8fbff" }}
+              title={
+                <Space>
+                  <RocketOutlined style={{ color: "#1677ff" }} />
+                  <span>0. 裸机系统安装、SSH 加密隧道挂载 ISO 与 VLAN 1~4094 选路中心</span>
+                  {probe.is_live_installer && (
+                    <Tag color="processing" style={{ margin: 0 }}>
+                      已识别为 Live 装机引导环境
+                    </Tag>
+                  )}
+                </Space>
+              }
+              extra={
+                <Button size="small" type="text" onClick={() => setShowLivePanel(false)}>
+                  折叠
+                </Button>
+              }
+            >
+              <Row gutter={[14, 12]}>
+                {/* A. VLAN 扫描结果与按需重扫 */}
+                <Col xs={24} lg={11}>
+                  <div style={{ marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      A. VLAN 1~4094 DHCP 与连通性扫描结果
+                    </Typography.Text>
+                    <Space size={4}>
+                      <Select
+                        size="small"
+                        style={{ width: 92 }}
+                        value={vlanScanNic}
+                        onChange={setVlanScanNic}
+                        options={probe.nics
+                          .filter((n) => !n.name.includes("."))
+                          .map((n) => ({ value: n.name, label: n.name }))}
+                      />
+                      <InputNumber size="small" min={1} max={4094} value={vlanScanStart} onChange={(v) => setVlanScanStart(Number(v || 1))} style={{ width: 58 }} />
+                      <span>-</span>
+                      <InputNumber size="small" min={1} max={4094} value={vlanScanEnd} onChange={(v) => setVlanScanEnd(Number(v || 256))} style={{ width: 62 }} />
+                      <Button
+                        size="small"
+                        icon={<RadarChartOutlined />}
+                        loading={vlanScanning}
+                        onClick={handleOnDemandVlanScan}
+                      >
+                        重扫
+                      </Button>
+                    </Space>
+                  </div>
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey="interface_name"
+                    scroll={{ y: 150 }}
+                    dataSource={probe.discovered_vlans || []}
+                    locale={{ emptyText: "暂未扫描到 VLAN DHCP 记录；可点击右上角「重扫」按需探测" }}
+                    columns={[
+                      {
+                        title: "VLAN",
+                        dataIndex: "vlan_id",
+                        width: 72,
+                        render: (v?: number) =>
+                          v ? <Tag color="purple">VLAN {v}</Tag> : <Tag>Untag</Tag>,
+                      },
+                      {
+                        title: "DHCP IP",
+                        dataIndex: "assigned_cidr",
+                        render: (t: string) => <Typography.Text code style={{ fontSize: 11 }}>{t || "-"}</Typography.Text>,
+                      },
+                      {
+                        title: "连通性",
+                        width: 115,
+                        render: (_: unknown, r) => (
+                          <Space size={2}>
+                            <Tag color={r.gateway_reachable ? "green" : "default"} style={{ margin: 0, fontSize: 10 }}>网关</Tag>
+                            <Tag color={r.internet_reachable ? "success" : "default"} style={{ margin: 0, fontSize: 10 }}>
+                              外网{r.latency_ms ? ` ${r.latency_ms}ms` : ""}
+                            </Tag>
+                          </Space>
+                        ),
+                      },
+                      {
+                        title: "选用",
+                        width: 58,
+                        render: (_: unknown, r) => (
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: 0 }}
+                            onClick={() => {
+                              setInstallVlanId(r.vlan_id);
+                              onUpdateForm({
+                                ipVlanId: r.vlan_id,
+                                ipNicName: r.nic || vlanScanNic,
+                                checkIpConfig: true,
+                              });
+                              message.success(`已将 ${r.vlan_id ? `VLAN ${r.vlan_id}` : "Untagged"} 填入装机与网卡配置`);
+                            }}
+                          >
+                            套用
+                          </Button>
+                        ),
+                      },
+                    ]}
+                  />
+                </Col>
+
+                {/* B. 镜像源与 SSH 加密隧道挂载 + C. 磁盘装机参数 */}
+                <Col xs={24} lg={13}>
+                  <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                      <Typography.Text strong style={{ fontSize: 13 }}>
+                        B. 目标系统 ISO 来源
+                      </Typography.Text>
+                      <Radio.Group
+                        size="small"
+                        value={isoSourceMode}
+                        onChange={(e) => setIsoSourceMode(e.target.value)}
+                      >
+                        <Radio.Button value="tunnel">SSH 加密隧道直挂本机 ISO</Radio.Button>
+                        <Radio.Button value="embedded" disabled={!probe.embedded_isos?.length}>
+                          引导盘内嵌 ISO ({probe.embedded_isos?.length || 0})
+                        </Radio.Button>
+                      </Radio.Group>
+                    </div>
+
+                    {isoSourceMode === "tunnel" ? (
+                      <Space.Compact style={{ width: "100%" }}>
+                        <Input
+                          size="small"
+                          placeholder="选择本机 Windows 系统安装 .iso（Ubuntu/Debian/Rocky/openEuler/Arch/Alpine）"
+                          value={localIsoPath}
+                          onChange={(e) => setLocalIsoPath(e.target.value)}
+                        />
+                        <Button
+                          size="small"
+                          icon={<FolderOpenOutlined />}
+                          onClick={async () => {
+                            const p = await api.pickOpenIsoFile();
+                            if (p) setLocalIsoPath(p);
+                          }}
+                        >
+                          选择 ISO
+                        </Button>
+                        {!tunnelStatus?.active ? (
+                          <Button
+                            size="small"
+                            type="primary"
+                            loading={tunnelBusy}
+                            onClick={handlePickAndMountTunnelIso}
+                          >
+                            建立隧道并挂载
+                          </Button>
+                        ) : (
+                          <Button
+                            size="small"
+                            danger
+                            loading={tunnelBusy}
+                            onClick={handleUnmountTunnelIso}
+                          >
+                            卸载隧道
+                          </Button>
+                        )}
+                      </Space.Compact>
+                    ) : (
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        value={embeddedIsoPath || undefined}
+                        onChange={setEmbeddedIsoPath}
+                        options={(probe.embedded_isos || []).map((iso) => ({
+                          value: iso.remote_path,
+                          label: `${iso.name} (${formatBytes(iso.size_bytes)}) — ${iso.remote_path}`,
+                        }))}
+                      />
+                    )}
+
+                    {tunnelStatus?.active && tunnelStatus.inspected && (
+                      <Alert
+                        type="success"
+                        showIcon
+                        style={{ padding: "4px 10px" }}
+                        message={
+                          <Space wrap size={6} style={{ fontSize: 12 }}>
+                            <strong>{tunnelStatus.inspected.distro_pretty_name}</strong>
+                            <Tag color="blue" style={{ margin: 0 }}>{tunnelStatus.inspected.installer_engine}</Tag>
+                            <Tag color="green" style={{ margin: 0 }}>
+                              {tunnelStatus.transport_mode === "nbd" ? "/dev/nbd0 已挂载" : `HTTP Range :${tunnelStatus.remote_http_port}`}
+                            </Tag>
+                          </Space>
+                        }
+                        description={<span style={{ fontSize: 11.5 }}>{tunnelStatus.inspected.detail}</span>}
+                      />
+                    )}
+
+                    <Divider style={{ margin: "2px 0" }} />
+
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      C. 目标物理磁盘、分区布局与装机后持久化
+                    </Typography.Text>
+                    <Row gutter={[8, 6]}>
+                      <Col span={12}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          placeholder="选择目标系统盘（已锁定引导盘）"
+                          value={installDisk || undefined}
+                          onChange={setInstallDisk}
+                          options={physicalDisks.map((d) => ({
+                            value: d.path,
+                            disabled: d.is_system_protected,
+                            label: (
+                              <Space size={4}>
+                                {d.is_system_protected && <LockOutlined style={{ color: "#cf1322" }} />}
+                                <span>{d.path} ({formatBytes(d.size_bytes)})</span>
+                                {d.is_system_protected && <Tag color="red" style={{ margin: 0, fontSize: 10 }}>引导盘锁定</Tag>}
+                              </Space>
+                            ),
+                          }))}
+                        />
+                      </Col>
+                      <Col span={4}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={installRootFs}
+                          onChange={setInstallRootFs}
+                          options={[
+                            { value: "ext4", label: "ext4" },
+                            { value: "xfs", label: "xfs" },
+                          ]}
+                        />
+                      </Col>
+                      <Col span={4}>
+                        <InputNumber
+                          size="small"
+                          addonBefore="Swap"
+                          min={0}
+                          max={32768}
+                          style={{ width: "100%" }}
+                          value={installSwapMb}
+                          onChange={(v) => setInstallSwapMb(Number(v ?? 2048))}
+                        />
+                      </Col>
+                      <Col span={4}>
+                        <InputNumber
+                          size="small"
+                          addonBefore="根%"
+                          min={50}
+                          max={100}
+                          style={{ width: "100%" }}
+                          value={installRootPct}
+                          onChange={(v) => setInstallRootPct(Number(v ?? 100))}
+                        />
+                      </Col>
+                      {installRootPct < 100 && (
+                        <Col span={8}>
+                          <Input
+                            size="small"
+                            addonBefore="数据盘挂载"
+                            value={installDataMp}
+                            onChange={(e) => setInstallDataMp(e.target.value)}
+                          />
+                        </Col>
+                      )}
+                      <Col span={installRootPct < 100 ? 16 : 24}>
+                        <Space wrap size={12}>
+                          <Space size={4}>
+                            <span style={{ fontSize: 12 }}>持久化 VLAN:</span>
+                            <InputNumber
+                              size="small"
+                              min={1}
+                              max={4094}
+                              placeholder="Untag"
+                              style={{ width: 72 }}
+                              value={installVlanId}
+                              onChange={(v) => setInstallVlanId(v ? Number(v) : undefined)}
+                            />
+                          </Space>
+                          <Checkbox
+                            checked={installApplyInit}
+                            onChange={(e) => setInstallApplyInit(e.target.checked)}
+                          >
+                            装机后在 chroot 内联动执行下方已勾选项
+                          </Checkbox>
+                          <Checkbox
+                            checked={installAutoReboot}
+                            onChange={(e) => setInstallAutoReboot(e.target.checked)}
+                          >
+                            完成后自动重启
+                          </Checkbox>
+                          <Popconfirm
+                            title={`确认擦除 ${installDisk || "所选磁盘"} 并安装操作系统吗？`}
+                            description="此操作将重建目标磁盘 GPT 分区表，请确认未选错数据盘！"
+                            okText="确认擦除并安装"
+                            okButtonProps={{ danger: true }}
+                            onConfirm={handleStartBareMetalInstall}
+                          >
+                            <Button
+                              size="small"
+                              type="primary"
+                              danger
+                              icon={<RocketOutlined />}
+                              loading={installingOs}
+                            >
+                              开始裸机安装系统
+                            </Button>
+                          </Popconfirm>
+                        </Space>
+                      </Col>
+                    </Row>
+                  </Space>
+                </Col>
+              </Row>
+            </Card>
+          </Col>
+        )}
+
         {/* 容器 1：账号、密码与权限管理 */}
         <Col xs={24} xl={12}>
           <Card
@@ -1621,7 +2528,7 @@ export const HostConfigPage: React.FC<Props> = ({
               </Checkbox>
               <div className="cluster-sub-grid">
                 <Row gutter={[8, 8]}>
-                  <Col span={8}>
+                  <Col span={7}>
                     <Select
                       size="small"
                       style={{ width: "100%" }}
@@ -1636,7 +2543,7 @@ export const HostConfigPage: React.FC<Props> = ({
                       ]}
                     />
                   </Col>
-                  <Col span={7}>
+                  <Col span={5}>
                     <Select
                       size="small"
                       style={{ width: "100%" }}
@@ -1650,8 +2557,26 @@ export const HostConfigPage: React.FC<Props> = ({
                       ]}
                     />
                   </Col>
+                  <Col span={4}>
+                    <Tooltip title="可选 802.1Q VLAN Tag (1~4094)，留空表示 Untagged 原生端口">
+                      <InputNumber
+                        size="small"
+                        style={{ width: "100%" }}
+                        min={1}
+                        max={4094}
+                        placeholder="VLAN"
+                        value={f.ipVlanId}
+                        onChange={(v) =>
+                          onUpdateForm({
+                            ipVlanId: v ? Number(v) : undefined,
+                            checkIpConfig: true,
+                          })
+                        }
+                      />
+                    </Tooltip>
+                  </Col>
                   {f.ipMode === "static" && (
-                    <Col span={9}>
+                    <Col span={8}>
                       <Input
                         size="small"
                         placeholder="IP/掩码 如 192.168.1.88/24"
@@ -1663,6 +2588,31 @@ export const HostConfigPage: React.FC<Props> = ({
                     </Col>
                   )}
                 </Row>
+                {probe.discovered_vlans && probe.discovered_vlans.some((v) => v.vlan_id) && (
+                  <Space wrap size={4} style={{ marginTop: 6 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      已探测 VLAN:
+                    </Typography.Text>
+                    {probe.discovered_vlans
+                      .filter((v) => v.vlan_id)
+                      .map((v) => (
+                        <Tag
+                          key={v.interface_name}
+                          color={f.ipVlanId === v.vlan_id ? "purple" : "default"}
+                          style={{ cursor: "pointer", margin: 0, fontSize: 11 }}
+                          onClick={() =>
+                            onUpdateForm({
+                              ipVlanId: v.vlan_id,
+                              ipNicName: v.nic,
+                              checkIpConfig: true,
+                            })
+                          }
+                        >
+                          VLAN {v.vlan_id} ({v.assigned_cidr || "DHCP"})
+                        </Tag>
+                      ))}
+                  </Space>
+                )}
 
                 {f.ipMode === "static" && (
                   <Row gutter={8} style={{ marginTop: 8 }}>
@@ -1881,52 +2831,6 @@ export const HostConfigPage: React.FC<Props> = ({
                       })
                     }
                     placeholder="ntp.aliyun.com"
-                  />
-                </Col>
-              </Row>
-
-              <Row gutter={8} align="middle">
-                <Col span={7}>
-                  <Checkbox
-                    checked={f.checkFirewall}
-                    onChange={(e) =>
-                      onUpdateForm({ checkFirewall: e.target.checked })
-                    }
-                  >
-                    <Typography.Text strong>
-                      防火墙 ({probe.firewall_type})
-                    </Typography.Text>
-                  </Checkbox>
-                </Col>
-                <Col span={8}>
-                  <Select
-                    size="small"
-                    style={{ width: "100%" }}
-                    value={f.disableFirewall ? "disable" : "allow"}
-                    onChange={(v) =>
-                      onUpdateForm({
-                        disableFirewall: v === "disable",
-                        checkFirewall: true,
-                      })
-                    }
-                    options={[
-                      { value: "allow", label: "放行指定端口" },
-                      { value: "disable", label: "关闭并禁用防火墙" },
-                    ]}
-                  />
-                </Col>
-                <Col span={9}>
-                  <Input
-                    size="small"
-                    disabled={f.disableFirewall}
-                    placeholder="放行端口: 80/tcp, 443"
-                    value={f.firewallAllowPortsText}
-                    onChange={(e) =>
-                      onUpdateForm({
-                        firewallAllowPortsText: e.target.value,
-                        checkFirewall: true,
-                      })
-                    }
                   />
                 </Col>
               </Row>
@@ -2328,7 +3232,1284 @@ export const HostConfigPage: React.FC<Props> = ({
           </Card>
         </Col>
 
-        {/* 容器 8：开机自启脚本部署与启动编排（全宽，左配右读） */}
+        {/* 容器 8：防火墙管理工具（先连接读取配置 -> 再可视化管理规则与监听端口） */}
+        <Col xs={24}>
+          <Card
+            size="small"
+            className="cluster-card"
+            title={
+              <Space>
+                <SafetyCertificateOutlined style={{ color: "#1677ff" }} />
+                <span>8. 防火墙管理工具（已预读远端规则 · 监听端口联动 · 防 SSH 锁死）</span>
+              </Space>
+            }
+            extra={
+              <Space wrap size={6}>
+                <Tag color={fwBackend === "none" ? "default" : "geekblue"}>
+                  引擎: {fwBackend}
+                </Tag>
+                <Tag color={fwInfo?.active ?? probe.firewall_active ? "success" : "warning"}>
+                  {fwInfo?.active ?? probe.firewall_active ? "运行中" : "未启用"}
+                </Tag>
+                {fwInfo?.default_incoming ? (
+                  <Tag color={fwInfo.default_incoming === "allow" ? "gold" : "blue"}>
+                    默认入站: {fwInfo.default_incoming.toUpperCase()}
+                  </Tag>
+                ) : null}
+                {fwInfo?.default_zone ? (
+                  <Tag color="cyan">Zone: {fwInfo.default_zone}</Tag>
+                ) : null}
+                <Tag color="green">待新增: {f.fwAddRules.length}</Tag>
+                <Tag color={f.fwRemoveRuleIds.length > 0 ? "error" : "default"}>
+                  待删除: {f.fwRemoveRuleIds.length}
+                </Tag>
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  loading={fwRefreshing}
+                  onClick={handleRefreshFirewall}
+                >
+                  重读防火墙配置
+                </Button>
+                <Popconfirm
+                  title={`确认立即对当前主机 (${probe.connected_host}) 应用防火墙变更吗？`}
+                  description={`内置 SSH 防锁死保护：当前 SSH 端口 ${probe.ssh_port}/tcp 将自动优先放行。`}
+                  onConfirm={handleApplyFirewallNow}
+                >
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<PlayCircleOutlined />}
+                    loading={fwApplying}
+                    disabled={
+                      f.fwServiceAction === "keep" &&
+                      f.fwDefaultIncoming === "keep" &&
+                      f.fwDefaultOutgoing === "keep" &&
+                      f.fwAddRules.length === 0 &&
+                      f.fwRemoveRuleIds.length === 0
+                    }
+                  >
+                    立即应用防火墙变更
+                  </Button>
+                </Popconfirm>
+              </Space>
+            }
+          >
+            <Row gutter={16}>
+              {/* 左侧：状态策略 + 监听端口联动 + 快捷/自定义规则新增 */}
+              <Col xs={24} lg={11}>
+                <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <Checkbox
+                      checked={f.checkFirewallMgmt}
+                      onChange={(e) =>
+                        onUpdateForm({ checkFirewallMgmt: e.target.checked })
+                      }
+                    >
+                      <Typography.Text strong>
+                        纳入一键初始化计划执行
+                      </Typography.Text>
+                    </Checkbox>
+                    <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>
+                      SSH 保护端口: {probe.ssh_port}/tcp
+                    </Tag>
+                  </div>
+
+                  <Row gutter={[8, 8]}>
+                    <Col span={8}>
+                      <div className="field-mini-label">防火墙总开关</div>
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        value={f.fwServiceAction}
+                        onChange={(v) =>
+                          onUpdateForm({ fwServiceAction: v, checkFirewallMgmt: true })
+                        }
+                        options={[
+                          { value: "keep", label: "保持当前状态" },
+                          { value: "enable", label: "启用并开机自启" },
+                          { value: "disable", label: "关闭并禁用防火墙" },
+                        ]}
+                      />
+                    </Col>
+                    <Col span={8}>
+                      <div className="field-mini-label">默认入站策略</div>
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        disabled={f.fwServiceAction === "disable"}
+                        value={f.fwDefaultIncoming}
+                        onChange={(v) =>
+                          onUpdateForm({ fwDefaultIncoming: v, checkFirewallMgmt: true })
+                        }
+                        options={[
+                          { value: "keep", label: "保持不变" },
+                          { value: "deny", label: "拒绝未放行 (DROP)" },
+                          { value: "reject", label: "驳回未放行 (REJECT)" },
+                          { value: "allow", label: "全部允许 (ACCEPT)" },
+                        ]}
+                      />
+                    </Col>
+                    <Col span={8}>
+                      <div className="field-mini-label">
+                        {fwInfo?.available_zones?.length ? "目标 Zone 区域" : "默认出站策略"}
+                      </div>
+                      {fwInfo?.available_zones?.length ? (
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={f.fwTargetZone || fwInfo.default_zone || undefined}
+                          onChange={(v) =>
+                            onUpdateForm({ fwTargetZone: v, checkFirewallMgmt: true })
+                          }
+                          options={fwInfo.available_zones.map((z) => ({
+                            value: z,
+                            label: z,
+                          }))}
+                        />
+                      ) : (
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          disabled={f.fwServiceAction === "disable"}
+                          value={f.fwDefaultOutgoing}
+                          onChange={(v) =>
+                            onUpdateForm({ fwDefaultOutgoing: v, checkFirewallMgmt: true })
+                          }
+                          options={[
+                            { value: "keep", label: "保持不变" },
+                            { value: "allow", label: "允许出站 (ACCEPT)" },
+                            { value: "deny", label: "拒绝出站 (DROP)" },
+                          ]}
+                        />
+                      )}
+                    </Col>
+                  </Row>
+
+                  {fwBackend === "none" && (
+                    <Checkbox
+                      checked={f.fwAutoInstall}
+                      onChange={(e) =>
+                        onUpdateForm({ fwAutoInstall: e.target.checked })
+                      }
+                    >
+                      当前系统未安装防火墙，启用时自动安装对应原生组件 (ufw / firewalld / nftables)
+                    </Checkbox>
+                  )}
+
+                  {/* 监听端口联动 */}
+                  <div
+                    style={{
+                      border: "1px solid #e2e8f0",
+                      borderRadius: 6,
+                      padding: "6px 8px",
+                      background: "#f8fafc",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        color: "#334155",
+                        marginBottom: 4,
+                      }}
+                    >
+                      远端实时监听端口（点击可一键加入放行）：
+                    </div>
+                    {fwListeningPorts.filter((p) => !p.is_loopback_only).length === 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                        未检测到对外监听端口（点击右上角“重读防火墙配置”刷新）
+                      </Typography.Text>
+                    ) : (
+                      <Space wrap size={[4, 4]}>
+                        {fwListeningPorts
+                          .filter((p) => !p.is_loopback_only)
+                          .slice(0, 18)
+                          .map((lp) => {
+                            const allowed = isPortAllowedInFw(lp.port, lp.protocol);
+                            const isSsh = lp.port === probe.ssh_port && lp.protocol === "tcp";
+                            return (
+                              <Tooltip
+                                key={`${lp.protocol}:${lp.port}:${lp.bind_addr}`}
+                                title={`${lp.bind_addr}:${lp.port} (${lp.protocol}) ${lp.process || "未知进程"}${allowed ? " - 已放行" : " - 点击加入放行"}`}
+                              >
+                                <Tag
+                                  color={isSsh ? "blue" : allowed ? "success" : "orange"}
+                                  style={{
+                                    margin: 0,
+                                    fontSize: 11,
+                                    cursor: allowed ? "default" : "pointer",
+                                  }}
+                                  onClick={() => {
+                                    if (!allowed && f.fwServiceAction !== "disable") {
+                                      appendFwRules([
+                                        {
+                                          action: "allow",
+                                          protocol: lp.protocol === "udp" ? "udp" : "tcp",
+                                          port: String(lp.port),
+                                          source: "",
+                                          direction: "in",
+                                          zone: f.fwTargetZone,
+                                          comment: lp.process || "service",
+                                        },
+                                      ]);
+                                    }
+                                  }}
+                                >
+                                  {lp.port}/{lp.protocol}
+                                  {lp.process ? ` ${lp.process}` : ""}
+                                  {isSsh ? " [SSH]" : allowed ? " ✓" : " +放行"}
+                                </Tag>
+                              </Tooltip>
+                            );
+                          })}
+                      </Space>
+                    )}
+                  </div>
+
+                  {/* 常用服务快捷添加 */}
+                  <div>
+                    <div className="field-mini-label">常用端口/服务快捷添加</div>
+                    <Space wrap size={[4, 4]}>
+                      {[
+                        {
+                          label: "+HTTP(80)",
+                          rules: [{ action: "allow" as const, protocol: "tcp" as const, port: "80", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "HTTP" }],
+                        },
+                        {
+                          label: "+HTTPS(443)",
+                          rules: [{ action: "allow" as const, protocol: "tcp" as const, port: "443", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "HTTPS" }],
+                        },
+                        {
+                          label: "+Web(80+443)",
+                          rules: [
+                            { action: "allow" as const, protocol: "tcp" as const, port: "80", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "HTTP" },
+                            { action: "allow" as const, protocol: "tcp" as const, port: "443", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "HTTPS" },
+                          ],
+                        },
+                        {
+                          label: "+MySQL(3306)",
+                          rules: [{ action: "allow" as const, protocol: "tcp" as const, port: "3306", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "MySQL" }],
+                        },
+                        {
+                          label: "+PgSQL(5432)",
+                          rules: [{ action: "allow" as const, protocol: "tcp" as const, port: "5432", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "PostgreSQL" }],
+                        },
+                        {
+                          label: "+Redis(6379)",
+                          rules: [{ action: "allow" as const, protocol: "tcp" as const, port: "6379", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "Redis" }],
+                        },
+                        {
+                          label: "+允许Ping",
+                          rules: [{ action: "allow" as const, protocol: "icmp" as const, port: "icmp", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "ICMP-Ping" }],
+                        },
+                        {
+                          label: "+禁Ping",
+                          rules: [{ action: "deny" as const, protocol: "icmp" as const, port: "icmp", source: "", direction: "in" as const, zone: f.fwTargetZone, comment: "Block-Ping" }],
+                        },
+                      ].map((preset) => (
+                        <Button
+                          key={preset.label}
+                          size="small"
+                          style={{ fontSize: 11, padding: "0 7px", height: 22 }}
+                          disabled={f.fwServiceAction === "disable"}
+                          onClick={() => appendFwRules(preset.rules)}
+                        >
+                          {preset.label}
+                        </Button>
+                      ))}
+                    </Space>
+                  </div>
+
+                  {/* 自定义规则添加器 */}
+                  <div
+                    style={{
+                      border: "1px solid #e2e8f0",
+                      borderRadius: 6,
+                      padding: 8,
+                      background: "#ffffff",
+                    }}
+                  >
+                    <div className="field-mini-label" style={{ marginBottom: 6 }}>
+                      新增自定义规则（支持单端口 / 端口段 / 来源 CIDR / 备注）
+                    </div>
+                    <Row gutter={[6, 6]}>
+                      <Col span={6}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={fwNewAction}
+                          onChange={setFwNewAction}
+                          options={[
+                            { value: "allow", label: "允许 ALLOW" },
+                            { value: "deny", label: "拒绝 DENY" },
+                            { value: "reject", label: "驳回 REJECT" },
+                            { value: "limit", label: "限速 LIMIT" },
+                          ]}
+                        />
+                      </Col>
+                      <Col span={5}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={fwNewProto}
+                          onChange={setFwNewProto}
+                          options={[
+                            { value: "tcp", label: "TCP" },
+                            { value: "udp", label: "UDP" },
+                            { value: "both", label: "TCP+UDP" },
+                            { value: "icmp", label: "ICMP" },
+                          ]}
+                        />
+                      </Col>
+                      <Col span={8}>
+                        <Input
+                          size="small"
+                          disabled={fwNewProto === "icmp"}
+                          placeholder="端口 如 8080 或 8000-8010"
+                          value={fwNewPort}
+                          onChange={(e) => setFwNewPort(e.target.value)}
+                          onPressEnter={handleAddCustomFwRule}
+                        />
+                      </Col>
+                      <Col span={5}>
+                        <Select
+                          size="small"
+                          style={{ width: "100%" }}
+                          value={fwNewDir}
+                          onChange={setFwNewDir}
+                          options={[
+                            { value: "in", label: "入站 IN" },
+                            { value: "out", label: "出站 OUT" },
+                          ]}
+                        />
+                      </Col>
+                      <Col span={11}>
+                        <Input
+                          size="small"
+                          placeholder="来源 IP/CIDR (空=任意来源)"
+                          value={fwNewSource}
+                          onChange={(e) => setFwNewSource(e.target.value)}
+                        />
+                      </Col>
+                      <Col span={8}>
+                        <Input
+                          size="small"
+                          placeholder="备注 (可选)"
+                          value={fwNewComment}
+                          onChange={(e) => setFwNewComment(e.target.value)}
+                          onPressEnter={handleAddCustomFwRule}
+                        />
+                      </Col>
+                      <Col span={5}>
+                        <Button
+                          size="small"
+                          type="primary"
+                          ghost
+                          block
+                          icon={<PlusOutlined />}
+                          disabled={f.fwServiceAction === "disable"}
+                          onClick={handleAddCustomFwRule}
+                        >
+                          添加
+                        </Button>
+                      </Col>
+                    </Row>
+
+                    {f.fwAddRules.length > 0 && (
+                      <div style={{ marginTop: 8 }}>
+                        <div style={{ fontSize: 11, color: "#15803d", marginBottom: 4 }}>
+                          待下发新增规则 ({f.fwAddRules.length} 条)：
+                        </div>
+                        <Space wrap size={[4, 4]}>
+                          {f.fwAddRules.map((r, idx) => (
+                            <Tag
+                              key={`${r.action}-${r.protocol}-${r.port}-${r.source}-${idx}`}
+                              closable
+                              color={
+                                r.action === "allow"
+                                  ? "green"
+                                  : r.action === "limit"
+                                    ? "gold"
+                                    : "red"
+                              }
+                              onClose={() => {
+                                const next = f.fwAddRules.filter((_, i) => i !== idx);
+                                onUpdateForm({
+                                  fwAddRules: next,
+                                  checkFirewallMgmt:
+                                    next.length > 0 ||
+                                    f.fwRemoveRuleIds.length > 0 ||
+                                    f.fwServiceAction !== "keep" ||
+                                    f.fwDefaultIncoming !== "keep" ||
+                                    f.fwDefaultOutgoing !== "keep",
+                                });
+                              }}
+                              style={{ margin: 0, fontSize: 11 }}
+                            >
+                              {r.action.toUpperCase()} {r.direction.toUpperCase()}{" "}
+                              {r.port}/{r.protocol}
+                              {r.source ? ` from ${r.source}` : ""}
+                              {r.comment ? ` (${r.comment})` : ""}
+                            </Tag>
+                          ))}
+                        </Space>
+                      </div>
+                    )}
+                  </div>
+                </Space>
+              </Col>
+
+              {/* 右侧：预读到的远端现有防火墙规则表 + 最右侧红色删除框 */}
+              <Col xs={24} lg={13}>
+                <div
+                  style={{
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    height: "100%",
+                    display: "flex",
+                    flexDirection: "column",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "6px 10px",
+                      background: "#f8fafc",
+                      borderBottom: "1px solid #e2e8f0",
+                      gap: 8,
+                    }}
+                  >
+                    <Typography.Text strong style={{ fontSize: 12.5 }}>
+                      远端现有防火墙规则（已预读 {fwRules.length} 条）
+                    </Typography.Text>
+                    <Input
+                      size="small"
+                      allowClear
+                      style={{ width: 190 }}
+                      placeholder="筛选端口/协议/来源/备注..."
+                      value={fwRuleSearch}
+                      onChange={(e) => setFwRuleSearch(e.target.value)}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "68px 66px 96px 1fr 118px 98px",
+                      background: "#f1f5f9",
+                      borderBottom: "1px solid #e2e8f0",
+                      padding: "5px 8px",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: "#475569",
+                    }}
+                  >
+                    <div>动作</div>
+                    <div>方向</div>
+                    <div>端口 / 协议</div>
+                    <div>来源 / Zone / 备注</div>
+                    <div style={{ textAlign: "center" }}>保护 / 操作</div>
+                    <div style={{ textAlign: "center", color: "#cf1322" }}>
+                      删除 (危险)
+                    </div>
+                  </div>
+                  <div style={{ maxHeight: 330, overflowY: "auto", flex: 1 }}>
+                    {filteredFwRules.length === 0 ? (
+                      <div style={{ padding: 14, fontSize: 12, color: "#64748b" }}>
+                        {fwBackend === "none"
+                          ? "当前系统未检测到活跃防火墙组件。"
+                          : "暂无匹配的规则记录（可点击右上角“重读防火墙配置”刷新）。"}
+                      </div>
+                    ) : (
+                      filteredFwRules.map((rule) => {
+                        const isRemoving = f.fwRemoveRuleIds.includes(rule.id);
+                        const actColor =
+                          rule.action === "ALLOW"
+                            ? "green"
+                            : rule.action === "LIMIT"
+                              ? "gold"
+                              : "red";
+                        return (
+                          <div
+                            key={rule.id}
+                            className={isRemoving ? "pkg-row-removing" : undefined}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "68px 66px 96px 1fr 118px 98px",
+                              alignItems: "center",
+                              padding: "5px 8px",
+                              borderBottom: "1px solid #f1f5f9",
+                              fontSize: 12,
+                            }}
+                          >
+                            <div>
+                              <Tag color={actColor} style={{ margin: 0, fontSize: 10.5 }}>
+                                {rule.action}
+                              </Tag>
+                            </div>
+                            <div style={{ color: "#475569", fontSize: 11.5 }}>
+                              {rule.direction}
+                            </div>
+                            <div style={{ fontFamily: "Cascadia Mono, Consolas, monospace", fontSize: 11.5 }}>
+                              {rule.port_or_service}
+                              <span style={{ color: "#64748b" }}>/{rule.protocol}</span>
+                            </div>
+                            <div style={{ minWidth: 0, fontSize: 11.5 }}>
+                              <Typography.Text
+                                ellipsis
+                                style={{ maxWidth: "100%", display: "block" }}
+                                title={`${rule.source} | ${rule.zone_or_chain}${rule.comment ? ` | ${rule.comment}` : ""}`}
+                              >
+                                {rule.source}
+                                {rule.zone_or_chain && rule.zone_or_chain !== rule.backend ? (
+                                  <span style={{ color: "#64748b" }}> · {rule.zone_or_chain}</span>
+                                ) : null}
+                                {rule.comment ? (
+                                  <span style={{ color: "#475569" }}> ({rule.comment})</span>
+                                ) : null}
+                              </Typography.Text>
+                            </div>
+                            <div style={{ textAlign: "center" }}>
+                              {rule.is_ssh_protected ? (
+                                <Tooltip title={`该规则放行当前 SSH 端口 (${probe.ssh_port}/tcp)，已启用防锁死保护`}>
+                                  <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
+                                    SSH保护
+                                  </Tag>
+                                </Tooltip>
+                              ) : (
+                                <Popconfirm
+                                  title={`立即删除规则 ${rule.port_or_service}/${rule.protocol}？`}
+                                  onConfirm={() => handleDeleteSingleFwRule(rule.id)}
+                                >
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    danger
+                                    loading={fwDeletingRuleId === rule.id}
+                                    style={{ padding: "0 4px", fontSize: 11 }}
+                                  >
+                                    即时删除
+                                  </Button>
+                                </Popconfirm>
+                              )}
+                            </div>
+                            <div style={{ textAlign: "center" }}>
+                              <Checkbox
+                                className="pkg-uninstall-checkbox"
+                                disabled={rule.is_ssh_protected && f.fwServiceAction !== "disable"}
+                                checked={isRemoving}
+                                onChange={(e) => toggleFwRemoveRule(rule.id, e.target.checked)}
+                              >
+                                <span
+                                  style={{
+                                    color:
+                                      rule.is_ssh_protected && f.fwServiceAction !== "disable"
+                                        ? "#94a3b8"
+                                        : "#cf1322",
+                                    fontSize: 11.5,
+                                    fontWeight: isRemoving ? 700 : 500,
+                                  }}
+                                >
+                                  删除
+                                </span>
+                              </Checkbox>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </Col>
+            </Row>
+          </Card>
+        </Col>
+
+        {/* 容器 9：硬盘分区、格式化与挂载点管理（先读取块设备拓扑 -> 再可视化编排，硬锁系统盘） */}
+        <Col xs={24}>
+          <Card
+            size="small"
+            className="cluster-card"
+            title={
+              <Space>
+                <HddOutlined style={{ color: "#1677ff" }} />
+                <span>9. 硬盘分区、格式化与挂载点管理（UUID 持久化 · 系统盘硬锁定）</span>
+              </Space>
+            }
+            extra={
+              <Space wrap size={6}>
+                <Tag color="geekblue">物理磁盘: {physicalDisks.length}</Tag>
+                <Tag color={usableDataDiskCount > 0 ? "success" : "default"}>
+                  可用数据盘: {usableDataDiskCount}
+                </Tag>
+                <Tag color={storageInfo?.has_parted ? "cyan" : "gold"}>
+                  parted: {storageInfo?.has_parted ? "就绪" : "缺失(可自动装)"}
+                </Tag>
+                <Tag color={f.storageTasks.length > 0 ? "warning" : "default"}>
+                  待执行任务: {f.storageTasks.length}
+                </Tag>
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  loading={stRefreshing}
+                  onClick={handleRefreshStorage}
+                >
+                  重读磁盘与挂载配置
+                </Button>
+                <Popconfirm
+                  title={
+                    hasDestructiveStorageTask
+                      ? "高危确认：队列包含整盘分区或格式化操作，目标数据将被永久清空！"
+                      : `确认立即对主机 (${probe.connected_host}) 执行 ${f.storageTasks.length} 项磁盘挂载任务？`
+                  }
+                  description="系统盘硬锁定与 /etc/fstab mount -a 校验回滚保护已开启。"
+                  okButtonProps={{ danger: hasDestructiveStorageTask }}
+                  onConfirm={handleApplyStorageNow}
+                >
+                  <Button
+                    size="small"
+                    type="primary"
+                    danger={hasDestructiveStorageTask}
+                    icon={<PlayCircleOutlined />}
+                    loading={stApplying}
+                    disabled={f.storageTasks.length === 0}
+                  >
+                    立即执行磁盘操作
+                  </Button>
+                </Popconfirm>
+              </Space>
+            }
+          >
+            <Row gutter={16}>
+              {/* 左侧：分区 / 格式化 / 挂载任务编排 */}
+              <Col xs={24} lg={11}>
+                <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <Checkbox
+                      checked={f.checkStorageMgmt}
+                      onChange={(e) =>
+                        onUpdateForm({ checkStorageMgmt: e.target.checked })
+                      }
+                    >
+                      <Typography.Text strong>纳入一键初始化计划执行</Typography.Text>
+                    </Checkbox>
+                    <Checkbox
+                      checked={f.storageAutoInstallTools}
+                      onChange={(e) =>
+                        onUpdateForm({ storageAutoInstallTools: e.target.checked })
+                      }
+                    >
+                      缺失工具自动安装 (parted/mkfs.*)
+                    </Checkbox>
+                  </div>
+
+                  <Row gutter={[8, 8]}>
+                    <Col span={11}>
+                      <div className="field-mini-label">操作模式</div>
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        value={stOpType}
+                        onChange={(v) => {
+                          setStOpType(v);
+                          setStSelectedDev("");
+                        }}
+                        options={[
+                          { value: "init_disk", label: "整盘分区初始化 (GPT/MBR + 格式化 + 挂载)" },
+                          { value: "mount_or_format_part", label: "单分区挂载 / 格式化" },
+                          { value: "unmount_part", label: "卸载分区与清理 fstab" },
+                        ]}
+                      />
+                    </Col>
+                    <Col span={13}>
+                      <div className="field-mini-label">
+                        {stOpType === "init_disk" ? "选择目标物理数据盘" : "选择目标分区"}
+                      </div>
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        placeholder={stOpType === "init_disk" ? "选择空盘或数据盘..." : "选择分区..."}
+                        value={stSelectedDev || undefined}
+                        onChange={(val) => {
+                          setStSelectedDev(val);
+                          const obj = allBlockDevs.find((d) => d.path === val);
+                          if (obj && stOpType === "mount_or_format_part") {
+                            if (obj.fstype) {
+                              setStFormatBeforeMount(false);
+                              setStPartFstype(obj.fstype);
+                            } else {
+                              setStFormatBeforeMount(true);
+                              setStPartFstype("ext4");
+                            }
+                            if (obj.label) setStPartLabel(obj.label);
+                            if (obj.mountpoint && obj.mountpoint !== "[SWAP]") {
+                              setStPartMountpoint(obj.mountpoint);
+                            }
+                          }
+                        }}
+                        options={(stOpType === "init_disk" ? physicalDisks : nonDiskParts).map(
+                          (d) => ({
+                            value: d.path,
+                            disabled: d.is_system_protected,
+                            label: `${d.path} (${formatBytes(d.size_bytes)}${d.fstype ? ` · ${d.fstype}` : ""}${d.is_system_protected ? " [系统盘保护]" : ""})`,
+                          })
+                        )}
+                      />
+                    </Col>
+                  </Row>
+
+                  {stOpType === "init_disk" && (
+                    <div
+                      style={{
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 6,
+                        padding: 8,
+                        background: "#f8fafc",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 6,
+                        }}
+                      >
+                        <Space size={6}>
+                          <span style={{ fontSize: 11.5, fontWeight: 600 }}>分区表:</span>
+                          <Select
+                            size="small"
+                            style={{ width: 108 }}
+                            value={stLabelType}
+                            onChange={setStLabelType}
+                            options={[
+                              { value: "gpt", label: "GPT (推荐)" },
+                              { value: "msdos", label: "MBR / DOS" },
+                            ]}
+                          />
+                        </Space>
+                        <Button
+                          size="small"
+                          style={{ fontSize: 11, height: 22 }}
+                          disabled={stInitParts.length >= 6}
+                          onClick={() => {
+                            const used = stInitParts.reduce((s, x) => s + Number(x.size_percent || 0), 0);
+                            const remain = Math.max(10, 100 - used);
+                            setStInitParts([
+                              ...stInitParts,
+                              {
+                                size_percent: remain,
+                                fstype: "ext4",
+                                label: `data${stInitParts.length + 1}`,
+                                mountpoint: `/data${stInitParts.length + 1}`,
+                                mount_options: "defaults,nofail",
+                                persist_fstab: true,
+                              },
+                            ]);
+                          }}
+                        >
+                          + 拆分新增分区
+                        </Button>
+                      </div>
+
+                      <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                        {stInitParts.map((part, idx) => (
+                          <Row key={idx} gutter={4} align="middle">
+                            <Col span={4}>
+                              <InputNumber
+                                size="small"
+                                min={1}
+                                max={100}
+                                style={{ width: "100%" }}
+                                addonAfter="%"
+                                value={part.size_percent}
+                                onChange={(v) => {
+                                  const next = [...stInitParts];
+                                  next[idx] = { ...next[idx], size_percent: Number(v || 100) };
+                                  setStInitParts(next);
+                                }}
+                              />
+                            </Col>
+                            <Col span={5}>
+                              <Select
+                                size="small"
+                                style={{ width: "100%" }}
+                                value={part.fstype}
+                                onChange={(v) => {
+                                  const next = [...stInitParts];
+                                  next[idx] = { ...next[idx], fstype: v };
+                                  setStInitParts(next);
+                                }}
+                                options={[
+                                  { value: "ext4", label: "ext4" },
+                                  { value: "xfs", label: "xfs" },
+                                  { value: "btrfs", label: "btrfs" },
+                                  { value: "f2fs", label: "f2fs (闪存)" },
+                                  { value: "exfat", label: "exfat" },
+                                  { value: "vfat", label: "FAT32" },
+                                  { value: "swap", label: "swap" },
+                                ]}
+                              />
+                            </Col>
+                            <Col span={8}>
+                              <Input
+                                size="small"
+                                disabled={part.fstype === "swap"}
+                                placeholder="挂载点 如 /data"
+                                value={part.mountpoint}
+                                onChange={(e) => {
+                                  const next = [...stInitParts];
+                                  next[idx] = { ...next[idx], mountpoint: e.target.value };
+                                  setStInitParts(next);
+                                }}
+                              />
+                            </Col>
+                            <Col span={5}>
+                              <Input
+                                size="small"
+                                placeholder="卷标"
+                                value={part.label}
+                                onChange={(e) => {
+                                  const next = [...stInitParts];
+                                  next[idx] = { ...next[idx], label: e.target.value };
+                                  setStInitParts(next);
+                                }}
+                              />
+                            </Col>
+                            <Col span={2} style={{ textAlign: "center" }}>
+                              {stInitParts.length > 1 && (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  danger
+                                  icon={<DeleteOutlined />}
+                                  onClick={() =>
+                                    setStInitParts(stInitParts.filter((_, i) => i !== idx))
+                                  }
+                                />
+                              )}
+                            </Col>
+                          </Row>
+                        ))}
+                      </Space>
+                      <Alert
+                        type="warning"
+                        showIcon
+                        style={{ marginTop: 6, padding: "4px 8px", fontSize: 11.5 }}
+                        message="注意：整盘初始化将清空目标数据盘原有分区表与全部数据，请仔细核对盘符与容量！"
+                      />
+                    </div>
+                  )}
+
+                  {stOpType === "mount_or_format_part" && (
+                    <div
+                      style={{
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 6,
+                        padding: 8,
+                        background: "#f8fafc",
+                      }}
+                    >
+                      <Space wrap size={10} style={{ marginBottom: 6 }}>
+                        <Select
+                          size="small"
+                          style={{ width: 220 }}
+                          value={stFormatBeforeMount ? "format" : "mount_only"}
+                          onChange={(v) => setStFormatBeforeMount(v === "format")}
+                          options={[
+                            { value: "mount_only", label: "仅挂载（保留原有数据，不格式化）" },
+                            { value: "format", label: "先格式化再挂载（清空该分区数据！）" },
+                          ]}
+                        />
+                        {stFormatBeforeMount && (
+                          <Select
+                            size="small"
+                            style={{ width: 100 }}
+                            value={stPartFstype}
+                            onChange={setStPartFstype}
+                            options={[
+                              { value: "ext4", label: "ext4" },
+                              { value: "xfs", label: "xfs" },
+                              { value: "btrfs", label: "btrfs" },
+                              { value: "f2fs", label: "f2fs" },
+                              { value: "exfat", label: "exfat" },
+                              { value: "vfat", label: "FAT32" },
+                              { value: "swap", label: "swap" },
+                            ]}
+                          />
+                        )}
+                      </Space>
+                      <Row gutter={[6, 6]}>
+                        <Col span={10}>
+                          <Input
+                            size="small"
+                            disabled={stPartFstype === "swap"}
+                            addonBefore="挂载点"
+                            placeholder="/data"
+                            value={stPartMountpoint}
+                            onChange={(e) => setStPartMountpoint(e.target.value)}
+                          />
+                        </Col>
+                        <Col span={9}>
+                          <Input
+                            size="small"
+                            addonBefore="参数"
+                            value={stPartOpts}
+                            onChange={(e) => setStPartOpts(e.target.value)}
+                          />
+                        </Col>
+                        <Col span={5}>
+                          <Input
+                            size="small"
+                            placeholder="卷标"
+                            value={stPartLabel}
+                            onChange={(e) => setStPartLabel(e.target.value)}
+                          />
+                        </Col>
+                      </Row>
+                      <Space wrap size={[4, 4]} style={{ marginTop: 6 }}>
+                        {["/data", "/mnt/data", "/backup", "/var/lib/docker", "/opt/data"].map(
+                          (mp) => (
+                            <Button
+                              key={mp}
+                              size="small"
+                              style={{ fontSize: 11, height: 20, padding: "0 6px" }}
+                              onClick={() => setStPartMountpoint(mp)}
+                            >
+                              {mp}
+                            </Button>
+                          )
+                        )}
+                        <Checkbox
+                          checked={stPartPersistFstab}
+                          onChange={(e) => setStPartPersistFstab(e.target.checked)}
+                          style={{ marginLeft: 4, fontSize: 11.5 }}
+                        >
+                          按 UUID 写入 fstab 开机挂载
+                        </Checkbox>
+                      </Space>
+                    </div>
+                  )}
+
+                  {stOpType === "unmount_part" && (
+                    <div
+                      style={{
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 6,
+                        padding: 8,
+                        background: "#f8fafc",
+                      }}
+                    >
+                      <Checkbox
+                        checked={stUnmountRemoveFstab}
+                        onChange={(e) => setStUnmountRemoveFstab(e.target.checked)}
+                      >
+                        同时从 /etc/fstab 中清理该分区的自动挂载条目
+                      </Checkbox>
+                    </div>
+                  )}
+
+                  <Button
+                    size="small"
+                    type="primary"
+                    ghost
+                    icon={<PlusOutlined />}
+                    onClick={handleAddStorageTask}
+                  >
+                    加入待执行磁盘任务队列
+                  </Button>
+
+                  {f.storageTasks.length > 0 && (
+                    <div
+                      style={{
+                        border: "1px dashed #cbd5e1",
+                        borderRadius: 6,
+                        padding: "6px 8px",
+                        background: "#fff",
+                      }}
+                    >
+                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                        待执行队列 ({f.storageTasks.length} 项)：
+                      </div>
+                      <Space wrap size={[4, 4]}>
+                        {f.storageTasks.map((t) => {
+                          const isDestructive =
+                            t.op_type === "init_disk" ||
+                            (t.op_type === "mount_or_format_part" && t.format_before_mount);
+                          const desc =
+                            t.op_type === "init_disk"
+                              ? `整盘初始化 ${t.device_path} (${t.label_type.toUpperCase()}, ${t.partitions.map((p) => `${p.size_percent}% ${p.fstype}->${p.mountpoint || "swap"}`).join(" / ")})`
+                              : t.op_type === "mount_or_format_part"
+                                ? `${t.format_before_mount ? "格式化+" : "仅"}挂载 ${t.device_path} -> ${t.mountpoint || "swap"}`
+                                : `卸载 ${t.device_path}${t.remove_from_fstab ? " (+删fstab)" : ""}`;
+                          return (
+                            <Tag
+                              key={t.device_path}
+                              closable
+                              color={isDestructive ? "red" : t.op_type === "unmount_part" ? "gold" : "green"}
+                              onClose={() => {
+                                const next = f.storageTasks.filter(
+                                  (x) => x.device_path !== t.device_path
+                                );
+                                onUpdateForm({
+                                  storageTasks: next,
+                                  checkStorageMgmt: next.length > 0,
+                                });
+                              }}
+                              style={{ margin: 0, fontSize: 11 }}
+                            >
+                              {desc}
+                            </Tag>
+                          );
+                        })}
+                      </Space>
+                    </div>
+                  )}
+                </Space>
+              </Col>
+
+              {/* 右侧：预读到的远端物理磁盘 -> 子分区拓扑与挂载状态 */}
+              <Col xs={24} lg={13}>
+                <div
+                  style={{
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    height: "100%",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "6px 10px",
+                      background: "#f8fafc",
+                      borderBottom: "1px solid #e2e8f0",
+                    }}
+                  >
+                    <Typography.Text strong style={{ fontSize: 12.5 }}>
+                      远端块设备与挂载拓扑（已预读 {physicalDisks.length} 块盘 / {nonDiskParts.length} 个分区）
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      fstab 条目: {storageInfo?.fstab_entries.length ?? 0}
+                    </Typography.Text>
+                  </div>
+
+                  <div style={{ maxHeight: 330, overflowY: "auto", padding: 8 }}>
+                    {physicalDisks.length === 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        暂未读取到物理磁盘信息，请点击右上角“重读磁盘与挂载配置”。
+                      </Typography.Text>
+                    ) : (
+                      <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                        {physicalDisks.map((disk) => {
+                          const parts = childPartsByDisk[disk.name] || [];
+                          return (
+                            <div
+                              key={disk.path}
+                              style={{
+                                border: disk.is_system_protected
+                                  ? "1px solid #bfdbfe"
+                                  : "1px solid #bbf7d0",
+                                borderRadius: 6,
+                                background: disk.is_system_protected ? "#f8fafc" : "#f0fdf4",
+                                overflow: "hidden",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  padding: "5px 8px",
+                                  gap: 6,
+                                  borderBottom: parts.length > 0 ? "1px dashed #cbd5e1" : undefined,
+                                }}
+                              >
+                                <Space wrap size={5}>
+                                  <HddOutlined
+                                    style={{
+                                      color: disk.is_system_protected ? "#2563eb" : "#16a34a",
+                                    }}
+                                  />
+                                  <Typography.Text strong style={{ fontSize: 12 }}>
+                                    {disk.path}
+                                  </Typography.Text>
+                                  <Tag style={{ margin: 0, fontSize: 10.5 }}>
+                                    {formatBytes(disk.size_bytes)}
+                                  </Tag>
+                                  {disk.transport && (
+                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10.5 }}>
+                                      {disk.transport.toUpperCase()}
+                                    </Tag>
+                                  )}
+                                  {disk.pttype && (
+                                    <Tag style={{ margin: 0, fontSize: 10.5 }}>
+                                      {disk.pttype.toUpperCase()}
+                                    </Tag>
+                                  )}
+                                  {disk.model && (
+                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                      {disk.model}
+                                    </Typography.Text>
+                                  )}
+                                  {disk.is_system_protected ? (
+                                    <Tooltip title={disk.protection_reason}>
+                                      <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
+                                        系统盘保护
+                                      </Tag>
+                                    </Tooltip>
+                                  ) : (
+                                    <Tag color="success" style={{ margin: 0, fontSize: 10.5 }}>
+                                      可操作数据盘
+                                    </Tag>
+                                  )}
+                                </Space>
+                                {!disk.is_system_protected && (
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    style={{ padding: "0 4px", fontSize: 11 }}
+                                    onClick={() => {
+                                      setStOpType("init_disk");
+                                      setStSelectedDev(disk.path);
+                                    }}
+                                  >
+                                    整盘初始化
+                                  </Button>
+                                )}
+                              </div>
+
+                              {parts.length === 0 ? (
+                                <div style={{ padding: "4px 12px", fontSize: 11.5, color: "#64748b" }}>
+                                  未划分分区（空盘 / 可点击右侧“整盘初始化”建 GPT 分区并挂载）
+                                </div>
+                              ) : (
+                                parts.map((p) => (
+                                  <div
+                                    key={p.path}
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      padding: "4px 10px 4px 20px",
+                                      borderBottom: "1px solid #f1f5f9",
+                                      background: "#ffffff",
+                                      fontSize: 11.5,
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <Space wrap size={5} style={{ minWidth: 0, flex: 1 }}>
+                                      <Typography.Text
+                                        code
+                                        style={{ fontSize: 11, margin: 0 }}
+                                        title={p.uuid ? `UUID=${p.uuid}` : "无 UUID"}
+                                      >
+                                        {p.path}
+                                      </Typography.Text>
+                                      <span>{formatBytes(p.size_bytes)}</span>
+                                      {p.fstype ? (
+                                        <Tag color="purple" style={{ margin: 0, fontSize: 10.5 }}>
+                                          {p.fstype}
+                                        </Tag>
+                                      ) : (
+                                        <Tag style={{ margin: 0, fontSize: 10.5 }}>未格式化</Tag>
+                                      )}
+                                      {p.mountpoint ? (
+                                        <Tag color="green" style={{ margin: 0, fontSize: 10.5 }}>
+                                          已挂: {p.mountpoint}
+                                          {p.use_percent !== undefined ? ` (${p.use_percent}%)` : ""}
+                                        </Tag>
+                                      ) : (
+                                        <Tag style={{ margin: 0, fontSize: 10.5 }}>未挂载</Tag>
+                                      )}
+                                      {p.fstab_mountpoint && (
+                                        <Tooltip title={`fstab: ${p.fstab_mountpoint} (${p.fstab_options})`}>
+                                          <Tag color="cyan" style={{ margin: 0, fontSize: 10.5 }}>
+                                            开机挂载
+                                          </Tag>
+                                        </Tooltip>
+                                      )}
+                                      {p.is_system_protected && (
+                                        <Tooltip title={p.protection_reason}>
+                                          <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
+                                            保护
+                                          </Tag>
+                                        </Tooltip>
+                                      )}
+                                    </Space>
+                                    {!p.is_system_protected && (
+                                      <Space size={2}>
+                                        <Button
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: "0 4px", fontSize: 11 }}
+                                          onClick={() => {
+                                            setStOpType("mount_or_format_part");
+                                            setStSelectedDev(p.path);
+                                            setStFormatBeforeMount(!p.fstype);
+                                            setStPartFstype(p.fstype || "ext4");
+                                            if (p.mountpoint && p.mountpoint !== "[SWAP]") {
+                                              setStPartMountpoint(p.mountpoint);
+                                            }
+                                          }}
+                                        >
+                                          挂载/格式化
+                                        </Button>
+                                        {p.mountpoint && (
+                                          <Popconfirm
+                                            title={`确定卸载 ${p.path} (${p.mountpoint}) 并移除 fstab 记录吗？`}
+                                            onConfirm={() => handleQuickUnmountPart(p.path)}
+                                          >
+                                            <Button
+                                              size="small"
+                                              type="link"
+                                              danger
+                                              loading={stUnmountingDev === p.path}
+                                              style={{ padding: "0 4px", fontSize: 11 }}
+                                            >
+                                              卸载
+                                            </Button>
+                                          </Popconfirm>
+                                        )}
+                                      </Space>
+                                    )}
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          );
+                        })}
+                      </Space>
+                    )}
+                  </div>
+                </div>
+              </Col>
+            </Row>
+          </Card>
+        </Col>
+
+        {/* 容器 10：开机自启脚本部署与启动编排（全宽，左配右读） */}
         <Col xs={24}>
           <Card
             size="small"
@@ -2336,7 +4517,7 @@ export const HostConfigPage: React.FC<Props> = ({
             title={
               <Space>
                 <OrderedListOutlined style={{ color: "#1677ff" }} />
-                <span>8. 开机自启脚本部署与启动编排（已预读系统开机编排）</span>
+                <span>10. 开机自启脚本部署与启动编排（已预读系统开机编排）</span>
               </Space>
             }
             extra={

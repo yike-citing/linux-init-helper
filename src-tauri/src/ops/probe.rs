@@ -325,7 +325,7 @@ else
   echo "MDNS_ACT=0"
 fi
 
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "Status: active"; then
   echo "FW_TYPE=ufw"
   echo "FW_ACT=1"
 elif systemctl is-active firewalld >/dev/null 2>&1; then
@@ -349,8 +349,17 @@ elif command -v ufw >/dev/null 2>&1; then
 elif command -v firewall-cmd >/dev/null 2>&1; then
   echo "FW_TYPE=firewalld"
   echo "FW_ACT=0"
+elif command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -q 'chain '; then
+  echo "FW_TYPE=nftables"
+  echo "FW_ACT=1"
+elif command -v iptables >/dev/null 2>&1 && LC_ALL=C iptables -S INPUT 2>/dev/null | grep -Eq '^-A INPUT|^-P INPUT (DROP|REJECT)'; then
+  echo "FW_TYPE=iptables"
+  echo "FW_ACT=1"
 elif command -v nft >/dev/null 2>&1; then
   echo "FW_TYPE=nftables"
+  echo "FW_ACT=0"
+elif command -v iptables >/dev/null 2>&1; then
+  echo "FW_TYPE=iptables"
   echo "FW_ACT=0"
 else
   echo "FW_TYPE=none"
@@ -609,11 +618,44 @@ CURATED_RE="^(vim|curl|wget|git|htop|tmux|net-tools|net-tools-deprecated|dnsutil
 echo "$PKG_LIST_ALL" | grep -E "$CURATED_RE" 2>/dev/null | sort -u | while read -r pn; do
   [ -n "$pn" ] && echo "INST_PKG|$pn"
 done
+
+echo "===SECTION:LIVE_ENV==="
+if [ -f /etc/linux-init-live.marker ]; then
+  echo "IS_LIVE_INSTALLER=1"
+else
+  echo "IS_LIVE_INSTALLER=0"
+fi
+if [ -f /run/linux-init/vlan_report.tsv ]; then
+  cat /run/linux-init/vlan_report.tsv 2>/dev/null || true
+elif [ -f /proc/net/vlan/config ]; then
+  awk -F'|' '/\./ {
+    dev=$1; vid=$2; phys=$3;
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", dev);
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", vid);
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", phys);
+    if (dev != "" && vid ~ /^[0-9]+$/) print "VLAN_ACTIVE|"phys"|"vid"|"dev;
+  }' /proc/net/vlan/config 2>/dev/null || true
+fi
+for iso_f in /media/*/payload/*.iso /media/*/payload/*.ISO; do
+  [ -f "$iso_f" ] || continue
+  iso_bn=$(basename "$iso_f")
+  iso_sz=$(wc -c < "$iso_f" 2>/dev/null | tr -d ' ' || echo 0)
+  echo "EMBED_ISO|${iso_bn}|${iso_f}|${iso_sz}"
+done
+if grep -q ' /mnt/linux-init-iso ' /proc/mounts 2>/dev/null; then
+  echo "MOUNTED_ISO_DIR|/mnt/linux-init-iso"
+fi
 "#;
 
 pub async fn run_system_probe(session: &ActiveSshSession) -> Result<HostProbeInfo> {
+    let full_script = format!(
+        "{}\n{}\n{}",
+        PROBE_SCRIPT,
+        crate::ops::firewall::FIREWALL_PROBE_SNIPPET,
+        crate::ops::disks::STORAGE_PROBE_SNIPPET
+    );
     let out = session
-        .exec_privileged(PROBE_SCRIPT, None, "系统探针")
+        .exec_privileged(&full_script, None, "系统探针")
         .await
         .context("执行远端系统环境探测失败")?;
 
@@ -1168,6 +1210,83 @@ pub fn parse_probe_output(
         }
     }
 
+    let parsed_ssh_port: u16 = ssh_sec
+        .get("SSH_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(22);
+
+    let fw_lines: &[&str] = sections.get("FIREWALL").map(|v| v.as_slice()).unwrap_or(&[]);
+    let listen_lines: &[&str] = sections
+        .get("LISTEN_PORTS")
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let mut firewall_info = crate::ops::firewall::parse_firewall_and_listen_sections(
+        fw_lines,
+        listen_lines,
+        parsed_ssh_port,
+    );
+    let fallback_fw_type = ssh_sec
+        .get("FW_TYPE")
+        .cloned()
+        .unwrap_or_else(|| "none".into());
+    let fallback_fw_act = ssh_sec.get("FW_ACT").map(|s| s == "1").unwrap_or(false);
+    if firewall_info.backend == "none" && fallback_fw_type != "none" {
+        firewall_info.backend = fallback_fw_type.clone();
+        firewall_info.active = fallback_fw_act;
+    }
+    let final_fw_type = if firewall_info.backend != "none" {
+        firewall_info.backend.clone()
+    } else {
+        fallback_fw_type
+    };
+    let final_fw_active = if !fw_lines.is_empty() {
+        firewall_info.active
+    } else {
+        fallback_fw_act
+    };
+
+    let st_lines: &[&str] = sections.get("STORAGE").map(|v| v.as_slice()).unwrap_or(&[]);
+    let storage_info = crate::ops::disks::parse_storage_section(st_lines);
+
+    let live_lines: &[&str] = sections.get("LIVE_ENV").map(|v| v.as_slice()).unwrap_or(&[]);
+    let mut is_live_installer = false;
+    let mut discovered_vlans = crate::ops::vlan_scan::parse_vlan_report_lines(live_lines);
+    let mut embedded_isos = Vec::new();
+    for line in live_lines {
+        if let Some(v) = line.strip_prefix("IS_LIVE_INSTALLER=") {
+            is_live_installer = v.trim() == "1";
+        } else if let Some(rest) = line.strip_prefix("EMBED_ISO|") {
+            let p: Vec<&str> = rest.split('|').collect();
+            if p.len() >= 3 {
+                embedded_isos.push(crate::models::EmbeddedIsoEntry {
+                    name: p[0].trim().to_string(),
+                    remote_path: p[1].trim().to_string(),
+                    size_bytes: p[2].trim().parse::<u64>().unwrap_or(0),
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("VLAN_ACTIVE|") {
+            let p: Vec<&str> = rest.split('|').collect();
+            if p.len() >= 3 && !discovered_vlans.iter().any(|v| v.interface_name == p[2].trim()) {
+                let vid = p[1].trim().parse::<u16>().ok();
+                let iface = p[2].trim().to_string();
+                let matched_nic = nics.iter().find(|n| n.name == iface);
+                discovered_vlans.push(crate::models::VlanScanEntry {
+                    nic: p[0].trim().to_string(),
+                    vlan_id: vid,
+                    interface_name: iface,
+                    has_dhcp: matched_nic.map(|n| n.is_dhcp).unwrap_or(false),
+                    assigned_cidr: matched_nic.map(|n| n.ipv4_cidr.clone()).unwrap_or_default(),
+                    gateway: matched_nic.map(|n| n.gateway.clone()).unwrap_or_default(),
+                    dhcp_server: String::new(),
+                    dns: matched_nic.map(|n| n.dns.clone()).unwrap_or_default(),
+                    gateway_reachable: matched_nic.map(|n| !n.gateway.is_empty()).unwrap_or(false),
+                    internet_reachable: false,
+                    latency_ms: None,
+                });
+            }
+        }
+    }
+
     Ok(HostProbeInfo {
         connected_host: host.to_string(),
         connected_port: port,
@@ -1195,10 +1314,7 @@ pub fn parse_probe_output(
             .unwrap_or(0),
         network_manager,
         nics,
-        ssh_port: ssh_sec
-            .get("SSH_PORT")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(22),
+        ssh_port: parsed_ssh_port,
         ssh_password_auth: ssh_sec
             .get("SSH_PASS")
             .map(|s| s != "no")
@@ -1213,11 +1329,9 @@ pub fn parse_probe_output(
             .unwrap_or_else(|| "prohibit-password".into()),
         mdns_installed: ssh_sec.get("MDNS_INST").map(|s| s == "1").unwrap_or(false),
         mdns_active: ssh_sec.get("MDNS_ACT").map(|s| s == "1").unwrap_or(false),
-        firewall_type: ssh_sec
-            .get("FW_TYPE")
-            .cloned()
-            .unwrap_or_else(|| "none".into()),
-        firewall_active: ssh_sec.get("FW_ACT").map(|s| s == "1").unwrap_or(false),
+        firewall_type: final_fw_type,
+        firewall_active: final_fw_active,
+        firewall_info,
         selinux_mode: ssh_sec
             .get("SELINUX")
             .cloned()
@@ -1245,8 +1359,13 @@ pub fn parse_probe_output(
         apt_deb822,
         resolved_active,
         boot_info,
+        storage_info,
         ubuntu_codename,
         installed_packages,
         installed_pkg_count,
+        is_live_installer,
+        discovered_vlans,
+        embedded_isos,
+        mounted_iso: None,
     })
 }

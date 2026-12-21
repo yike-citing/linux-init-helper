@@ -20,8 +20,25 @@ pub fn build_ip_config_script_with_hostname(
     req: &IpConfigReq,
     target_hostname: Option<&str>,
 ) -> Result<String, String> {
+    build_ip_config_script_full(probe, req, target_hostname, false)
+}
+
+/// 生成修改网卡静态 IP / DHCP 及可选 802.1Q VLAN Tag 的跨发行版脚本
+/// 当 `chroot_offline = true` 时仅写入持久化配置文件，不触发实时 `apply/restart` 或 `modprobe`，避免在 chroot 装机阶段误触 Live 宿主机网络
+pub fn build_ip_config_script_full(
+    probe: &HostProbeInfo,
+    req: &IpConfigReq,
+    target_hostname: Option<&str>,
+    chroot_offline: bool,
+) -> Result<String, String> {
+    if let Some(vid) = req.vlan_id {
+        if vid == 0 || vid > 4094 {
+            return Err(format!("802.1Q VLAN ID 必须在 1 ~ 4094 之间（当前值: {}）", vid));
+        }
+    }
+
     let raw_nic = req.nic_name.trim();
-    let nic = if raw_nic.is_empty() || raw_nic == "auto" {
+    let base_nic_raw = if raw_nic.is_empty() || raw_nic == "auto" {
         probe
             .nics
             .iter()
@@ -32,9 +49,31 @@ pub fn build_ip_config_script_with_hostname(
     } else {
         raw_nic
     };
-    if nic.is_empty() || !nic.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+    if base_nic_raw.is_empty()
+        || !base_nic_raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
         return Err("无效的网卡名称".to_string());
     }
+
+    let vlan_id = req.vlan_id;
+    let parent_nic = if let Some(vid) = vlan_id {
+        let suffix = format!(".{}", vid);
+        if let Some(stripped) = base_nic_raw.strip_suffix(&suffix) {
+            if !stripped.is_empty() {
+                stripped
+            } else {
+                base_nic_raw
+            }
+        } else {
+            base_nic_raw
+        }
+    } else {
+        base_nic_raw
+    };
+    let vlan_ifname_owned = vlan_id.map(|vid| format!("{}.{}", parent_nic, vid));
+    let nic = vlan_ifname_owned.as_deref().unwrap_or(parent_nic);
 
     let is_static = req.mode.trim() == "static";
     let (ip_addr_str, prefix_len, cidr_str, gw_opt) = if is_static {
@@ -77,17 +116,160 @@ pub fn build_ip_config_script_with_hostname(
 
     let mut lines = vec!["set -e".to_string()];
 
+    if vlan_id.is_some() {
+        lines.push(
+            "mkdir -p /etc/modules-load.d\n\
+echo '8021q' > /etc/modules-load.d/8021q.conf\n\
+if [ -f /etc/modules ] && ! grep -Eq '^\\s*8021q\\b' /etc/modules; then echo '8021q' >> /etc/modules; fi"
+                .to_string(),
+        );
+        if !chroot_offline {
+            lines.push("modprobe 8021q 2>/dev/null || true".to_string());
+        }
+    }
+
     match probe.network_manager {
         NetworkManagerKind::Nmcli => {
-            let nic_q = sh_quote(nic);
-            let hint_conn = req
-                .connection_name
-                .as_deref()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("");
-            lines.push(format!(
-                "CONN_NAME={hc}\n\
+            if let Some(vid) = vlan_id {
+                let conn_name = format!("vlan-{}-{}", parent_nic, vid);
+                if chroot_offline {
+                    let uuid_seed = format!("{}:{}", parent_nic, vid);
+                    let mut hash: u64 = 0xcbf29ce484222325;
+                    for b in uuid_seed.bytes() {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                    let nm_uuid = format!(
+                        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                        (hash >> 32) as u32,
+                        (hash >> 16) as u16,
+                        (hash & 0x0fff) as u16,
+                        ((hash >> 4) & 0x0fff) as u16,
+                        hash & 0xffff_ffff_ffff
+                    );
+                    let mut nm_ini = format!(
+                        "[connection]\nid={cn}\nuuid={uuid}\ntype=vlan\ninterface-name={ifn}\nautoconnect=true\n\n[vlan]\nflags=1\nid={vid}\nparent={parent}\n\n[ipv4]\n",
+                        cn = conn_name,
+                        uuid = nm_uuid,
+                        ifn = nic,
+                        vid = vid,
+                        parent = parent_nic
+                    );
+                    if is_static {
+                        let gw = gw_opt.as_deref().unwrap_or("");
+                        if gw.is_empty() {
+                            nm_ini.push_str(&format!("address1={}\nmethod=manual\n", cidr_str));
+                        } else {
+                            nm_ini.push_str(&format!("address1={},{}\nmethod=manual\n", cidr_str, gw));
+                        }
+                        if !dns_clean.is_empty() {
+                            nm_ini.push_str(&format!(
+                                "dns={};\nignore-auto-dns=true\n",
+                                dns_clean.join(";")
+                            ));
+                        }
+                    } else {
+                        nm_ini.push_str("method=auto\ndhcp-send-hostname=true\n");
+                        if let Some(eh) = eff_dhcp_host {
+                            nm_ini.push_str(&format!("dhcp-hostname={}\n", eh));
+                        }
+                    }
+                    nm_ini.push_str("\n[ipv6]\nmethod=auto\n");
+                    let b64 = B64.encode(nm_ini.as_bytes());
+                    lines.push(format!(
+                        "mkdir -p /etc/NetworkManager/system-connections\n\
+printf '%s' '{b64}' | base64 -d > /etc/NetworkManager/system-connections/{cn}.nmconnection\n\
+chmod 600 /etc/NetworkManager/system-connections/{cn}.nmconnection",
+                        b64 = b64,
+                        cn = conn_name
+                    ));
+                } else {
+                    lines.push(format!(
+                        "CONN_NAME={cn_q}\n\
+if ! nmcli connection show \"$CONN_NAME\" >/dev/null 2>&1; then\n\
+  nmcli connection add type vlan con-name \"$CONN_NAME\" ifname {ifn_q} dev {parent_q} id {vid}\n\
+fi",
+                        cn_q = sh_quote(&conn_name),
+                        ifn_q = sh_quote(nic),
+                        parent_q = sh_quote(parent_nic),
+                        vid = vid
+                    ));
+                    if is_static {
+                        let gw_arg = gw_opt.as_deref().unwrap_or("");
+                        let dns_joined = dns_clean.join(" ");
+                        lines.push(format!(
+                            "nmcli connection modify \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
+                            cidr = sh_quote(&cidr_str)
+                        ));
+                        if !gw_arg.is_empty() {
+                            lines.push(format!(
+                                "nmcli connection modify \"$CONN_NAME\" ipv4.gateway {gw}",
+                                gw = sh_quote(gw_arg)
+                            ));
+                        } else {
+                            lines.push("nmcli connection modify \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
+                        }
+                        if !dns_joined.is_empty() {
+                            lines.push(format!(
+                                "nmcli connection modify \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
+                                dns = sh_quote(&dns_joined)
+                            ));
+                        }
+                    } else {
+                        let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
+                        if let Some(eh) = eff_dhcp_host {
+                            nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
+                        }
+                        lines.push(nm_cmd);
+                    }
+                    lines.push(
+                        "echo \"NetworkManager VLAN 连接 [$CONN_NAME] 已配置，将在 1 秒后异步启用...\"\n\
+nohup sh -c \"sleep 1 && nmcli connection up \\\"$CONN_NAME\\\"\" >/dev/null 2>&1 &"
+                            .to_string(),
+                    );
+                }
+            } else if chroot_offline {
+                let conn_name = format!("ethernet-{}", nic);
+                let mut nm_ini = format!(
+                    "[connection]\nid={cn}\ntype=ethernet\ninterface-name={nic}\nautoconnect=true\n\n[ipv4]\n",
+                    cn = conn_name,
+                    nic = nic
+                );
+                if is_static {
+                    let gw = gw_opt.as_deref().unwrap_or("");
+                    if gw.is_empty() {
+                        nm_ini.push_str(&format!("address1={}\nmethod=manual\n", cidr_str));
+                    } else {
+                        nm_ini.push_str(&format!("address1={},{}\nmethod=manual\n", cidr_str, gw));
+                    }
+                    if !dns_clean.is_empty() {
+                        nm_ini.push_str(&format!("dns={};\nignore-auto-dns=true\n", dns_clean.join(";")));
+                    }
+                } else {
+                    nm_ini.push_str("method=auto\ndhcp-send-hostname=true\n");
+                    if let Some(eh) = eff_dhcp_host {
+                        nm_ini.push_str(&format!("dhcp-hostname={}\n", eh));
+                    }
+                }
+                nm_ini.push_str("\n[ipv6]\nmethod=auto\n");
+                let b64 = B64.encode(nm_ini.as_bytes());
+                lines.push(format!(
+                    "mkdir -p /etc/NetworkManager/system-connections\n\
+printf '%s' '{b64}' | base64 -d > /etc/NetworkManager/system-connections/{cn}.nmconnection\n\
+chmod 600 /etc/NetworkManager/system-connections/{cn}.nmconnection",
+                    b64 = b64,
+                    cn = conn_name
+                ));
+            } else {
+                let nic_q = sh_quote(nic);
+                let hint_conn = req
+                    .connection_name
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                lines.push(format!(
+                    "CONN_NAME={hc}\n\
 if [ -z \"$CONN_NAME\" ]; then\n\
   CONN_NAME=$(nmcli -g GENERAL.CONNECTION device show {nic} 2>/dev/null | head -n1)\n\
 fi\n\
@@ -98,50 +280,52 @@ if [ -z \"$CONN_NAME\" ]; then\n\
   CONN_NAME=\"ethernet-{nic_raw}\"\n\
   nmcli connection add type ethernet ifname {nic} con-name \"$CONN_NAME\"\n\
 fi",
-                hc = sh_quote(hint_conn),
-                nic = nic_q,
-                nic_raw = nic
-            ));
-
-            if is_static {
-                let gw_arg = gw_opt.as_deref().unwrap_or("");
-                let dns_joined = dns_clean.join(" ");
-                lines.push(format!(
-                    "nmcli connection modify \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
-                    cidr = sh_quote(&cidr_str)
+                    hc = sh_quote(hint_conn),
+                    nic = nic_q,
+                    nic_raw = nic
                 ));
-                if !gw_arg.is_empty() {
-                    lines.push(format!(
-                        "nmcli connection modify \"$CONN_NAME\" ipv4.gateway {gw}",
-                        gw = sh_quote(gw_arg)
-                    ));
-                } else {
-                    lines.push("nmcli connection modify \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
-                }
-                if !dns_joined.is_empty() {
-                    lines.push(format!(
-                        "nmcli connection modify \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
-                        dns = sh_quote(&dns_joined)
-                    ));
-                }
-            } else {
-                let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
-                if let Some(eh) = eff_dhcp_host {
-                    nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
-                }
-                lines.push(nm_cmd);
-            }
 
-            lines.push(
-                "echo \"NetworkManager 配置已写入连接 [$CONN_NAME]，将在 1 秒后异步切换网络...\"\n\
+                if is_static {
+                    let gw_arg = gw_opt.as_deref().unwrap_or("");
+                    let dns_joined = dns_clean.join(" ");
+                    lines.push(format!(
+                        "nmcli connection modify \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
+                        cidr = sh_quote(&cidr_str)
+                    ));
+                    if !gw_arg.is_empty() {
+                        lines.push(format!(
+                            "nmcli connection modify \"$CONN_NAME\" ipv4.gateway {gw}",
+                            gw = sh_quote(gw_arg)
+                        ));
+                    } else {
+                        lines.push("nmcli connection modify \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
+                    }
+                    if !dns_joined.is_empty() {
+                        lines.push(format!(
+                            "nmcli connection modify \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
+                            dns = sh_quote(&dns_joined)
+                        ));
+                    }
+                } else {
+                    let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
+                    if let Some(eh) = eff_dhcp_host {
+                        nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
+                    }
+                    lines.push(nm_cmd);
+                }
+
+                lines.push(
+                    "echo \"NetworkManager 配置已写入连接 [$CONN_NAME]，将在 1 秒后异步切换网络...\"\n\
 nohup sh -c \"sleep 1 && nmcli connection up \\\"$CONN_NAME\\\"\" >/dev/null 2>&1 &"
-                    .to_string(),
-            );
+                        .to_string(),
+                );
+            }
         }
 
         NetworkManagerKind::Netplan => {
             lines.push(
-                "if [ ! -d /etc/netplan/initbackup_orig ]; then\n\
+                "mkdir -p /etc/netplan\n\
+if [ ! -d /etc/netplan/initbackup_orig ] && ls /etc/netplan/*.yaml >/dev/null 2>&1; then\n\
   mkdir -p /etc/netplan/initbackup_orig\n\
   cp -a /etc/netplan/*.yaml /etc/netplan/initbackup_orig/ 2>/dev/null || true\n\
 fi\n\
@@ -167,7 +351,40 @@ cp -a /etc/netplan/*.yaml /etc/netplan/initbackup_last/ 2>/dev/null || true"
                 ""
             };
 
-            let yaml = if is_static {
+            let yaml = if let Some(vid) = vlan_id {
+                let mut y = format!(
+                    "# Generated by LinuxInitTool\nnetwork:\n  version: 2\n{ren}  ethernets:\n    {parent}:\n      dhcp4: false\n  vlans:\n    {ifn}:\n      id: {vid}\n      link: {parent}\n",
+                    ren = renderer_line,
+                    parent = parent_nic,
+                    ifn = nic,
+                    vid = vid
+                );
+                if is_static {
+                    y.push_str(&format!(
+                        "      dhcp4: false\n      addresses:\n        - {cidr}\n",
+                        cidr = cidr_str
+                    ));
+                    if let Some(gw) = &gw_opt {
+                        if use_legacy_gw4 {
+                            y.push_str(&format!("      gateway4: {gw}\n", gw = gw));
+                        } else {
+                            y.push_str(&format!(
+                                "      routes:\n        - to: default\n          via: {gw}\n",
+                                gw = gw
+                            ));
+                        }
+                    }
+                    if !dns_clean.is_empty() {
+                        y.push_str(&format!(
+                            "      nameservers:\n        addresses: [{}]\n",
+                            dns_clean.join(", ")
+                        ));
+                    }
+                } else {
+                    y.push_str("      dhcp4: true\n");
+                }
+                y
+            } else if is_static {
                 let mut y = format!(
                     "# Generated by LinuxInitTool\nnetwork:\n  version: 2\n{ren}  ethernets:\n    {nic}:\n      dhcp4: false\n      addresses:\n        - {cidr}\n",
                     ren = renderer_line,
@@ -201,15 +418,25 @@ cp -a /etc/netplan/*.yaml /etc/netplan/initbackup_last/ 2>/dev/null || true"
 
             let b64 = B64.encode(yaml.as_bytes());
             // 注意：Netplan 会合并 /etc/netplan/*.yaml！若单网卡机器直接替换原 yaml（已备份至 initbackup_orig），可彻底杜绝旧静态 IP 与新 IP 叠加变成双 IP！
-            let single_nic = probe.nics.len() <= 1;
+            let single_nic = probe.nics.len() <= 1 || chroot_offline;
             let clean_old = if single_nic {
                 "rm -f /etc/netplan/*.yaml\n"
             } else {
                 "rm -f /etc/netplan/99-linux-init-*.yaml\n"
             };
 
-            lines.push(format!(
-                "{clean}printf '%s' '{b64}' | base64 -d > /etc/netplan/99-linux-init-{nic}.yaml\n\
+            if chroot_offline {
+                lines.push(format!(
+                    "{clean}printf '%s' '{b64}' | base64 -d > /etc/netplan/99-linux-init-{nic}.yaml\n\
+chmod 600 /etc/netplan/*.yaml\n\
+if command -v netplan >/dev/null 2>&1; then netplan generate || true; fi",
+                    clean = clean_old,
+                    b64 = b64,
+                    nic = nic
+                ));
+            } else {
+                lines.push(format!(
+                    "{clean}printf '%s' '{b64}' | base64 -d > /etc/netplan/99-linux-init-{nic}.yaml\n\
 chmod 600 /etc/netplan/*.yaml\n\
 if ! netplan generate; then\n\
   echo 'ERROR: netplan generate 语法校验未通过，自动回滚配置！' >&2\n\
@@ -219,10 +446,11 @@ if ! netplan generate; then\n\
 fi\n\
 echo 'Netplan 配置语法预检通过，将在 1 秒后异步应用新网络配置...'\n\
 nohup sh -c 'sleep 1 && netplan apply' >/dev/null 2>&1 &",
-                clean = clean_old,
-                b64 = b64,
-                nic = nic
-            ));
+                    clean = clean_old,
+                    b64 = b64,
+                    nic = nic
+                ));
+            }
         }
 
         NetworkManagerKind::Dhcpcd => {
@@ -267,48 +495,125 @@ fi"
         }
 
         NetworkManagerKind::Ifcfg => {
-            let cfg_file = format!("/etc/sysconfig/network-scripts/ifcfg-{}", nic);
-            let mut body = format!(
-                "TYPE=Ethernet\nDEVICE={nic}\nNAME={nic}\nONBOOT=yes\n",
-                nic = nic
-            );
-            if is_static {
-                body.push_str(&format!(
-                    "BOOTPROTO=static\nIPADDR={ip}\nPREFIX={pf}\n",
-                    ip = ip_addr_str,
-                    pf = prefix_len
+            if let Some(vid) = vlan_id {
+                let parent_cfg = format!("/etc/sysconfig/network-scripts/ifcfg-{}", parent_nic);
+                let p_body = format!(
+                    "TYPE=Ethernet\nDEVICE={p}\nNAME={p}\nONBOOT=yes\nBOOTPROTO=none\n",
+                    p = parent_nic
+                );
+                let p_b64 = B64.encode(p_body.as_bytes());
+                lines.push(format!(
+                    "mkdir -p /etc/sysconfig/network-scripts\n\
+if [ ! -f {pf} ]; then printf '%s' '{pb64}' | base64 -d > {pf}; fi",
+                    pf = sh_quote(&parent_cfg),
+                    pb64 = p_b64
                 ));
-                if let Some(gw) = &gw_opt {
-                    body.push_str(&format!("GATEWAY={}\n", gw));
+                let cfg_file = format!("/etc/sysconfig/network-scripts/ifcfg-{}", nic);
+                let mut body = format!(
+                    "VLAN=yes\nPHYSDEV={parent}\nDEVICE={nic}\nNAME={nic}\nONBOOT=yes\nVLAN_ID={vid}\n",
+                    parent = parent_nic,
+                    nic = nic,
+                    vid = vid
+                );
+                if is_static {
+                    body.push_str(&format!(
+                        "BOOTPROTO=static\nIPADDR={ip}\nPREFIX={pf}\n",
+                        ip = ip_addr_str,
+                        pf = prefix_len
+                    ));
+                    if let Some(gw) = &gw_opt {
+                        body.push_str(&format!("GATEWAY={}\n", gw));
+                    }
+                    for (i, d) in dns_clean.iter().take(2).enumerate() {
+                        body.push_str(&format!("DNS{}={}\n", i + 1, d));
+                    }
+                } else {
+                    body.push_str("BOOTPROTO=dhcp\n");
+                    if let Some(eh) = eff_dhcp_host {
+                        body.push_str(&format!("DHCP_HOSTNAME={}\n", eh));
+                    }
                 }
-                for (i, d) in dns_clean.iter().take(2).enumerate() {
-                    body.push_str(&format!("DNS{}={}\n", i + 1, d));
-                }
+                let b64 = B64.encode(body.as_bytes());
+                lines.push(format!(
+                    "printf '%s' '{b64}' | base64 -d > {f}",
+                    f = sh_quote(&cfg_file),
+                    b64 = b64
+                ));
             } else {
-                body.push_str("BOOTPROTO=dhcp\n");
-                if let Some(eh) = eff_dhcp_host {
-                    body.push_str(&format!("DHCP_HOSTNAME={}\n", eh));
+                let cfg_file = format!("/etc/sysconfig/network-scripts/ifcfg-{}", nic);
+                let mut body = format!(
+                    "TYPE=Ethernet\nDEVICE={nic}\nNAME={nic}\nONBOOT=yes\n",
+                    nic = nic
+                );
+                if is_static {
+                    body.push_str(&format!(
+                        "BOOTPROTO=static\nIPADDR={ip}\nPREFIX={pf}\n",
+                        ip = ip_addr_str,
+                        pf = prefix_len
+                    ));
+                    if let Some(gw) = &gw_opt {
+                        body.push_str(&format!("GATEWAY={}\n", gw));
+                    }
+                    for (i, d) in dns_clean.iter().take(2).enumerate() {
+                        body.push_str(&format!("DNS{}={}\n", i + 1, d));
+                    }
+                } else {
+                    body.push_str("BOOTPROTO=dhcp\n");
+                    if let Some(eh) = eff_dhcp_host {
+                        body.push_str(&format!("DHCP_HOSTNAME={}\n", eh));
+                    }
                 }
+                let b64 = B64.encode(body.as_bytes());
+                lines.push(format!(
+                    "mkdir -p /etc/sysconfig/network-scripts\n\
+[ -f {f} ] && [ ! -f {f}.initbackup.orig ] && cp -a {f} {f}.initbackup.orig || true\n\
+printf '%s' '{b64}' | base64 -d > {f}",
+                    f = sh_quote(&cfg_file),
+                    b64 = b64
+                ));
             }
-            let b64 = B64.encode(body.as_bytes());
-            lines.push(format!(
-                "[ -f {f} ] && [ ! -f {f}.initbackup.orig ] && cp -a {f} {f}.initbackup.orig || true\n\
-printf '%s' '{b64}' | base64 -d > {f}\n\
-echo 'ifcfg 网络脚本已写入，1 秒后异步重启 network 服务...'\n\
-nohup sh -c 'sleep 1 && (systemctl restart network || service network restart || /etc/init.d/network restart || nmcli connection reload)' >/dev/null 2>&1 &",
-                f = sh_quote(&cfg_file),
-                b64 = b64
-            ));
+            if !chroot_offline {
+                lines.push(
+                    "echo 'ifcfg 网络脚本已写入，1 秒后异步重启 network 服务...'\n\
+nohup sh -c 'sleep 1 && (systemctl restart network || service network restart || /etc/init.d/network restart || nmcli connection reload)' >/dev/null 2>&1 &"
+                        .to_string(),
+                );
+            }
         }
 
         NetworkManagerKind::SystemdNetworkd => {
             lines.push(
-                "if [ ! -d /etc/systemd/network/initbackup_orig ]; then\n\
+                "mkdir -p /etc/systemd/network\n\
+if [ ! -d /etc/systemd/network/initbackup_orig ] && ls /etc/systemd/network/*.network >/dev/null 2>&1; then\n\
   mkdir -p /etc/systemd/network/initbackup_orig\n\
   cp -a /etc/systemd/network/*.network /etc/systemd/network/initbackup_orig/ 2>/dev/null || true\n\
 fi"
                 .to_string(),
             );
+            if let Some(vid) = vlan_id {
+                let netdev = format!(
+                    "# Managed by LinuxInitTool\n[NetDev]\nName={ifn}\nKind=vlan\n\n[VLAN]\nId={vid}\n",
+                    ifn = nic,
+                    vid = vid
+                );
+                let parent_net = format!(
+                    "# Managed by LinuxInitTool\n[Match]\nName={parent}\n\n[Network]\nVLAN={ifn}\n",
+                    parent = parent_nic,
+                    ifn = nic
+                );
+                lines.push(format!(
+                    "rm -f /etc/systemd/network/10-linux-init-*.network /etc/systemd/network/10-linux-init-*.netdev\n\
+printf '%s' '{nd_b64}' | base64 -d > /etc/systemd/network/10-linux-init-{ifn}.netdev\n\
+printf '%s' '{pn_b64}' | base64 -d > /etc/systemd/network/10-linux-init-{parent}.network\n\
+chmod 644 /etc/systemd/network/10-linux-init-*.netdev /etc/systemd/network/10-linux-init-*.network",
+                    nd_b64 = B64.encode(netdev.as_bytes()),
+                    pn_b64 = B64.encode(parent_net.as_bytes()),
+                    ifn = nic,
+                    parent = parent_nic
+                ));
+            } else {
+                lines.push("rm -f /etc/systemd/network/10-linux-init-*.network".to_string());
+            }
             let mut body = format!("# Managed by LinuxInitTool\n[Match]\nName={}\n\n[Network]\n", nic);
             if is_static {
                 body.push_str(&format!("Address={}\n", cidr_str));
@@ -323,8 +628,7 @@ fi"
             }
             let b64 = B64.encode(body.as_bytes());
             lines.push(format!(
-                "rm -f /etc/systemd/network/10-linux-init-*.network\n\
-printf '%s' '{b64}' | base64 -d > /etc/systemd/network/10-linux-init-{nic}.network\n\
+                "printf '%s' '{b64}' | base64 -d > /etc/systemd/network/10-linux-init-{nic}.network\n\
 chmod 644 /etc/systemd/network/10-linux-init-{nic}.network",
                 b64 = b64,
                 nic = nic
@@ -343,11 +647,13 @@ fi",
                     rb64 = res_b64
                 ));
             }
-            lines.push(
-                "echo 'systemd-networkd 配置已写入，1 秒后异步重启网络服务...'\n\
+            if !chroot_offline {
+                lines.push(
+                    "echo 'systemd-networkd 配置已写入，1 秒后异步重启网络服务...'\n\
 nohup sh -c 'sleep 1 && systemctl restart systemd-networkd' >/dev/null 2>&1 &"
-                    .to_string(),
-            );
+                        .to_string(),
+                );
+            }
         }
 
         NetworkManagerKind::Uci => {
@@ -388,19 +694,38 @@ uci delete network.lan.gateway 2>/dev/null || true"
                     lines.push(format!("uci set network.lan.hostname={}", sh_quote(eh)));
                 }
             }
-            lines.push(
-                "uci commit network\n\
+            if let Some(vid) = vlan_id {
+                lines.push(format!(
+                    "uci set network.lan.device={}",
+                    sh_quote(&format!("{}.{}", parent_nic, vid))
+                ));
+            }
+            if !chroot_offline {
+                lines.push(
+                    "uci commit network\n\
 echo 'OpenWrt UCI 网络配置已提交，1 秒后异步重载网络...'\n\
 nohup sh -c 'sleep 1 && /etc/init.d/network reload' >/dev/null 2>&1 &"
-                    .to_string(),
-            );
+                        .to_string(),
+                );
+            } else {
+                lines.push("uci commit network".to_string());
+            }
         }
 
         NetworkManagerKind::Wicked => {
-            let mut ifcfg = format!(
-                "# Generated by LinuxInitTool\nSTARTMODE='auto'\nNAME='{nic}'\n",
-                nic = nic
-            );
+            let mut ifcfg = if let Some(vid) = vlan_id {
+                format!(
+                    "# Generated by LinuxInitTool\nSTARTMODE='auto'\nNAME='{nic}'\nETHERDEVICE='{parent}'\nVLAN_ID='{vid}'\n",
+                    nic = nic,
+                    parent = parent_nic,
+                    vid = vid
+                )
+            } else {
+                format!(
+                    "# Generated by LinuxInitTool\nSTARTMODE='auto'\nNAME='{nic}'\n",
+                    nic = nic
+                )
+            };
             if is_static {
                 ifcfg.push_str(&format!("BOOTPROTO='static'\nIPADDR='{}'\n", cidr_str));
             } else {
@@ -587,7 +912,15 @@ nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 manual {ip} {nm} {gw} 
                 let m: u32 = if p == 0 { 0 } else { !0u32 << (32 - p) };
                 std::net::Ipv4Addr::from(m).to_string()
             };
-            let mut snippet = format!("# Managed by LinuxInitTool\nauto {nic}\n", nic = nic);
+            let mut snippet = if vlan_id.is_some() {
+                format!(
+                    "# Managed by LinuxInitTool\nauto {parent}\niface {parent} inet manual\n\nauto {nic}\n",
+                    parent = parent_nic,
+                    nic = nic
+                )
+            } else {
+                format!("# Managed by LinuxInitTool\nauto {nic}\n", nic = nic)
+            };
             if is_static {
                 snippet.push_str(&format!(
                     "iface {nic} inet static\n    address {ip}\n    netmask {nm}\n",
@@ -607,6 +940,14 @@ nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 manual {ip} {nm} {gw} 
                     snippet.push_str(&format!("    hostname {}\n", eh));
                 }
             }
+            if let Some(vid) = vlan_id {
+                snippet.push_str(&format!(
+                    "    vlan-raw-device {parent}\n    pre-up ip link add link {parent} name {nic} type vlan id {vid} 2>/dev/null || true\n",
+                    parent = parent_nic,
+                    nic = nic,
+                    vid = vid
+                ));
+            }
             let snippet_marked = format!(
                 "# >>> LinuxInitTool {nic} >>>\n{snip}# <<< LinuxInitTool {nic} <<<\n",
                 nic = nic,
@@ -622,12 +963,17 @@ mkdir -p /etc/network\n\
 touch /etc/network/interfaces\n\
 sed -i '/# >>> LinuxInitTool {nic} >>>/,/# <<< LinuxInitTool {nic} <<</d' /etc/network/interfaces\n\
 sed -i -E 's/^(\\s*(auto|allow-hotplug|iface)\\s+{nic}\\b)/# [replaced-by-init-tool] \\1/' /etc/network/interfaces\n\
-printf '\\n%s\\n' \"$(printf '%s' '{b64m}' | base64 -d)\" >> /etc/network/interfaces\n\
-echo 'Alpine/BusyBox interfaces 配置已直接写入 /etc/network/interfaces，1 秒后异步重启 networking...'\n\
-nohup sh -c 'sleep 1 && (rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+printf '\\n%s\\n' \"$(printf '%s' '{b64m}' | base64 -d)\" >> /etc/network/interfaces",
                     nic = nic,
                     b64m = b64_marked
                 ));
+                if !chroot_offline {
+                    lines.push(format!(
+                        "echo 'Alpine/BusyBox interfaces 配置已直接写入 /etc/network/interfaces，1 秒后异步重启 networking...'\n\
+nohup sh -c 'sleep 1 && (rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+                        nic = nic
+                    ));
+                }
             } else {
                 lines.push(format!(
                     "[ -f /etc/network/interfaces ] && [ ! -f /etc/network/interfaces.initbackup.orig ] && cp -a /etc/network/interfaces /etc/network/interfaces.initbackup.orig || true\n\
@@ -636,12 +982,17 @@ if [ -f /etc/network/interfaces ]; then\n\
   sed -i -E 's/^(\\s*(auto|allow-hotplug|iface)\\s+{nic}\\b)/# [moved-to-interfaces.d] \\1/' /etc/network/interfaces\n\
   grep -Eq '^\\s*source(-directory)?\\s+/etc/network/interfaces\\.d' /etc/network/interfaces || echo 'source /etc/network/interfaces.d/*' >> /etc/network/interfaces\n\
 fi\n\
-printf '%s' '{b64}' | base64 -d > /etc/network/interfaces.d/99-init-{nic}\n\
-echo 'interfaces 网络配置已更新，1 秒后异步重启 networking...'\n\
-nohup sh -c 'sleep 1 && (systemctl restart networking || rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+printf '%s' '{b64}' | base64 -d > /etc/network/interfaces.d/99-init-{nic}",
                     nic = nic,
                     b64 = b64
                 ));
+                if !chroot_offline {
+                    lines.push(format!(
+                        "echo 'interfaces 网络配置已更新，1 秒后异步重启 networking...'\n\
+nohup sh -c 'sleep 1 && (systemctl restart networking || rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+                        nic = nic
+                    ));
+                }
             }
         }
     }

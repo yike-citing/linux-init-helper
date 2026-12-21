@@ -81,10 +81,12 @@ jobs:
         with:
           name: "linux初始化助手 ${{ github.ref_name }}"
           body: |
-            ### 更新亮点
-            - **纯净单文件绿色版**：仅需单个 `.exe` 即可在 Windows 10 / 11 (x64) 上双击运行，内嵌前端界面与全部资源，无任何第三方 DLL 依赖，并开启 Release LTO 体积瘦身。
-            - **U 盘便携模式**：支持在 `.exe` 同级目录放置 `data/` 文件夹（也可直接下载下方 `-udisk-portable.zip` 解压至 U 盘），主机列表与预设模板随盘携带，宿主电脑零残留、凭据零落盘。
-            - **路由器 DHCP 主机名同步**：设置主机名后自动写入各发行版/网管组件的 DHCP Option 12 配置并零断连平滑续租，刷新路由器 DHCP 客户端列表。
+            ### 更新亮点 (v0.2.0)
+            - **Minimal Live 裸机装机引导 ISO 生成器**：一键合成约 68 MB 极速版 / 210 MB 全驱版 BIOS+UEFI 双引导镜像，预注入本机 SSH 公钥与临时密码，开机自动并发扫描 **Untagged + VLAN 1~4094 DHCP 与内外网连通性**（自动配置多 VLAN 源策略路由防回包黑洞），并**内嵌 mDNS (`_linux-init._tcp.local`) 与局域网广播发现**供控制台一键批量发现连接。
+            - **SSH 内置加密隧道远程挂载 ISO 与双引擎裸机装机**：无需开放 Windows 防火墙端口、无需将数 GB 镜像上传进内存，直接复用 SSH 反向隧道 (`NBD` + `HTTP Range`) 将本机 `.iso` 挂载至远端 `/dev/nbd0`（同时支持可选离线内嵌 ISO），内置引导盘防误擦硬锁，支持 SquashFS 直写 + `chroot` 全量初始化（含 802.1Q VLAN 持久化）以及 Kickstart/Preseed + `kexec` 热引导无人值守装机。
+            - **跨发行版可视化防火墙管理工具**：连接后自动读取 `ufw` / `firewalld` / `nftables` / `iptables` / `SuSEfirewall2` / `OpenWrt fw4` 现有规则与实时监听端口，支持增删改规则与 SSH 端口防锁死保护。
+            - **跨发行版硬盘分区、格式化与挂载点管理工具**：可视化读取块设备拓扑与 `/etc/fstab`，内置 5 层系统盘溯源硬锁、`nvme/mmcblk` 分区命名适配、`UUID + nofail` 持久化写入及 `mount -a` 异常自动回滚。
+            - **纯净单文件绿色版 & U 盘便携模式**：单个 `.exe` 双击即用，同级放置 `data/` 即开启宿主零残留便携模式。
 
             ### 产物说明
             - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）

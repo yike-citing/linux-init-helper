@@ -1,7 +1,7 @@
 {
   "name": "linux-init-helper",
   "private": false,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "GPL-3.0-only",
   "description": "linux初始化助手 — 跨发行版远端 Linux / ARM SoC 主机可视化批量初始化配置工具",
   "type": "module",

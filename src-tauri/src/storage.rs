@@ -37,7 +37,7 @@ pub fn is_portable_mode() -> bool {
         .unwrap_or(false)
 }
 
-fn app_data_dir() -> Result<PathBuf> {
+pub fn app_data_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().ok();
     let sys_base = dirs::data_dir().or_else(dirs::config_dir);
     let (dir, _) = resolve_storage_dir(exe.as_deref(), sys_base)?;
@@ -232,6 +232,10 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 ip_config: None,
                 enable_boot_script: false,
                 boot_script: None,
+                enable_firewall_mgmt: false,
+                firewall_mgmt: None,
+                enable_storage_mgmt: false,
+                storage_mgmt: None,
             },
         },
         InitTemplate {
@@ -317,6 +321,10 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 ip_config: None,
                 enable_boot_script: false,
                 boot_script: None,
+                enable_firewall_mgmt: false,
+                firewall_mgmt: None,
+                enable_storage_mgmt: false,
+                storage_mgmt: None,
             },
         },
         InitTemplate {
@@ -408,6 +416,10 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 ip_config: None,
                 enable_boot_script: false,
                 boot_script: None,
+                enable_firewall_mgmt: false,
+                firewall_mgmt: None,
+                enable_storage_mgmt: false,
+                storage_mgmt: None,
             },
         },
     ]
