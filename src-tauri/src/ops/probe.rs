@@ -157,6 +157,16 @@ echo "TIMEZONE=${TZ_VAL:-UTC}"
 echo "SYSTIME=$(date '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || date)"
 echo "UPTIME=$(uptime -p 2>/dev/null || uptime)"
 free -m 2>/dev/null | awk '/^Mem:/ {printf "MEM=%sMB / %sMB\n", $3, $2} /^Swap:/ {printf "SWAP_MB=%s\n", $2}'
+echo "PRODUCT_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null | tr -d '\r\n' || true)"
+echo "SYSTEM_UUID=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '\r\n' || true)"
+DMI_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null | tr -d '\r\n' || true)
+DMI_PROD=$(cat /sys/class/dmi/id/product_name 2>/dev/null | tr -d '\r\n' || true)
+echo "HW_MODEL=$(printf '%s %s' "$DMI_VENDOR" "$DMI_PROD" | sed 's/^ *//;s/ *$//')"
+if [ -d /sys/firmware/efi ]; then echo "BOOT_MODE=UEFI"; else echo "BOOT_MODE=BIOS"; fi
+DEF_IF_SPD=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+if [ -n "$DEF_IF_SPD" ] && [ -r "/sys/class/net/${DEF_IF_SPD}/speed" ]; then
+  echo "PRIMARY_NIC_SPEED=$(cat "/sys/class/net/${DEF_IF_SPD}/speed" 2>/dev/null || true)"
+fi
 
 echo "===SECTION:NETMGR==="
 NM_ACTIVE=inactive
@@ -708,6 +718,20 @@ fn detect_soc_vendor(dt_compat: &str, dt_model: &str, cpu_hw: &str, is_jetson: b
         "Qualcomm".to_string()
     } else {
         String::new()
+    }
+}
+
+fn sanitize_dmi_field(raw: Option<&String>) -> String {
+    let Some(s) = raw else {
+        return String::new();
+    };
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "" | "to be filled by o.e.m." | "default string" | "none" | "system serial number"
+        | "not specified" | "n/a" | "0" | "00000000-0000-0000-0000-000000000000" => {
+            String::new()
+        }
+        _ => t.to_string(),
     }
 }
 
@@ -1367,5 +1391,14 @@ pub fn parse_probe_output(
         discovered_vlans,
         embedded_isos,
         mounted_iso: None,
+        product_serial: sanitize_dmi_field(basic.get("PRODUCT_SERIAL")),
+        system_uuid: sanitize_dmi_field(basic.get("SYSTEM_UUID")),
+        hardware_model: sanitize_dmi_field(basic.get("HW_MODEL")),
+        boot_firmware: basic.get("BOOT_MODE").cloned().unwrap_or_default(),
+        primary_nic_speed_mbps: basic
+            .get("PRIMARY_NIC_SPEED")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v as u32),
     })
 }

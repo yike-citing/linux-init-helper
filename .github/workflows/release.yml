@@ -81,11 +81,11 @@ jobs:
         with:
           name: "linux初始化助手 ${{ github.ref_name }}"
           body: |
-            ### 更新亮点 (v0.2.0)
-            - **Minimal Live 裸机装机引导 ISO 生成器**：一键合成约 68 MB 极速版 / 210 MB 全驱版 BIOS+UEFI 双引导镜像，预注入本机 SSH 公钥与临时密码，开机自动并发扫描 **Untagged + VLAN 1~4094 DHCP 与内外网连通性**（自动配置多 VLAN 源策略路由防回包黑洞），并**内嵌 mDNS (`_linux-init._tcp.local`) 与局域网广播发现**供控制台一键批量发现连接。
-            - **SSH 内置加密隧道远程挂载 ISO 与双引擎裸机装机**：无需开放 Windows 防火墙端口、无需将数 GB 镜像上传进内存，直接复用 SSH 反向隧道 (`NBD` + `HTTP Range`) 将本机 `.iso` 挂载至远端 `/dev/nbd0`（同时支持可选离线内嵌 ISO），内置引导盘防误擦硬锁，支持 SquashFS 直写 + `chroot` 全量初始化（含 802.1Q VLAN 持久化）以及 Kickstart/Preseed + `kexec` 热引导无人值守装机。
-            - **跨发行版可视化防火墙管理工具**：连接后自动读取 `ufw` / `firewalld` / `nftables` / `iptables` / `SuSEfirewall2` / `OpenWrt fw4` 现有规则与实时监听端口，支持增删改规则与 SSH 端口防锁死保护。
-            - **跨发行版硬盘分区、格式化与挂载点管理工具**：可视化读取块设备拓扑与 `/etc/fstab`，内置 5 层系统盘溯源硬锁、`nvme/mmcblk` 分区命名适配、`UUID + nofail` 持久化写入及 `mount -a` 异常自动回滚。
+            ### 更新亮点 (v0.3.0)
+            - **跨生态多系统裸机无人值守装机（Linux + Windows 10/11/Server + VMware ESXi 7/8）**：纯 Rust 解析 ISO9660/UDF/WIM/ESD 自动识别镜像家族与版本；Linux 支持 SquashFS + OverlayFS 多层合并 + `chroot` 全量初始化及 Kickstart/Preseed + `kexec`；Windows 支持单盘尾部 `WIN_STAGE` 暂存、`>3.8 GB install.wim` 自动切分 `.swm`、WinPE `DISM + BCDBOOT` 原生释放、`VirtIO/RAID` 驱动递归注入 `boot.wim` 与离线系统、精简版 PE 缺驱动预检防变砖、自动开启 RDP 与异步部署 OpenSSH Server + 公钥、进系统后自动删除暂存分区并将 C 盘在线扩满 100%；ESXi 支持单盘内存预载全部模块与 `KS.CFG` 自动化安装。
+            - **零侵入内置 PXE + UEFI HTTP Boot / iPXE 网络装机引擎**：内置 **ProxyDHCP (`UDP 67/4011`，不分配 IP、零改动现网路由器/机房 DHCP)** + **Mini-TFTP (`UDP 69`)** + **HTTP Range 高速流式镜像服务**，支持 `x86_64/arm64` BIOS & UEFI 自动分流与 **SMBIOS UUID/MAC 防循环重装放行**。
+            - **双层二层（L2）零三层发现与 `fe80::%if_index` 免配网 SSH 直连**：第一层零驱动支持多网卡 IPv6 Link-Local 多播（`ff02::1`/`ff02::fb`）、内核 ND/ARP 邻居表 `:22` 指纹探测、MAC OUI 硬件厂商识别、`169.254.x.x` APIPA 与 **`fe80::xxxx%if_index` 跨网段/无 DHCP 直接 SSH 连接与 NBD 挂载装机**；第二层支持动态按需加载 `Npcap` 原始以太网帧（`EtherType 0x88B5` 双层 VLAN 解包、SHA-256 签名二层临时配 IP、被动嗅探陌生网段存量盲盒 `ARP / 802.1Q / LLDP` 交换机端口）。
+            - **Minimal Live 引导盘无损瘦身（~62 MB）与高吞吐 SSH 隧道（~110 MB/s）**：Dropbear 4 MiB 窗口 + NBD 多连接管道优化，新增 SMBIOS `SN/MAC` CSV 批量资产自动绑定。
             - **纯净单文件绿色版 & U 盘便携模式**：单个 `.exe` 双击即用，同级放置 `data/` 即开启宿主零残留便携模式。
 
             ### 产物说明

@@ -27,3 +27,12 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Local ISO / WIM / VM test & packaging scratch files
+release_dist/
+hv_test/
+*.iso
+*.wim
+*.esd
+*.swm
+*.vhdx

@@ -1,8 +1,9 @@
 use crate::models::{
     IsoInspectResult, LiveIsoBuildProgressEvent, LiveIsoBuildReq, LiveIsoBuildResult,
+    OsEditionEntry,
 };
 use crate::ops::vlan_scan::build_boot_vlan_scanner_scripts;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
@@ -302,11 +303,392 @@ pub fn parse_iso_structure(path: &Path) -> Result<ParsedIso, String> {
         bios_boot_sectors_512,
         efi_boot_lba,
         efi_boot_sectors_512,
-        entries,
+        entries: {
+            // Official Windows 10/11/Server ISOs (>4 GiB) use UDF Bridge where ISO9660
+            // only contains a stub /README.TXT. Fall back to pure-Rust UDF 1.02/1.50 reader.
+            let needs_udf = entries.len() <= 4
+                && !entries.iter().any(|e| {
+                    let lp = e.path.to_lowercase();
+                    lp.starts_with("/sources")
+                        || lp.starts_with("/casper")
+                        || lp.starts_with("/apks")
+                        || lp == "/.alpine-release"
+                        || lp == "/boot.cfg"
+                });
+            if needs_udf {
+                if let Some(udf_entries) = parse_udf_bridge_entries(&mut f, size_bytes) {
+                    if udf_entries.len() > entries.len() {
+                        udf_entries
+                    } else {
+                        entries
+                    }
+                } else {
+                    entries
+                }
+            } else {
+                entries
+            }
+        },
     })
 }
 
-/// 识别并分类任意本地 OS 安装 ISO（Ubuntu/Debian/Rocky/RHEL/openEuler/Arch/Alpine/Fedora 等）
+fn read_u64_le(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+/// 解码 UDF OSTA CS0 dstring / dchars (compId 8 = Latin1/ASCII, 16 = UTF-16BE)
+fn decode_udf_dchars(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    match raw[0] {
+        8 => raw[1..].iter().map(|&b| b as char).collect(),
+        16 => {
+            let mut u16s = Vec::with_capacity((raw.len() - 1) / 2);
+            let mut i = 1usize;
+            while i + 1 < raw.len() {
+                u16s.push(u16::from_be_bytes([raw[i], raw[i + 1]]));
+                i += 2;
+            }
+            String::from_utf16_lossy(&u16s).to_string()
+        }
+        _ => String::from_utf8_lossy(raw).to_string(),
+    }
+}
+
+/// 解析 UDF File Entry (Tag 261) 或 Extended File Entry (Tag 266) 的第一个 Extent 位置与长度
+fn parse_udf_file_entry(
+    f: &mut File,
+    size_bytes: u64,
+    abs_lba: u32,
+    part_start: u32,
+) -> Option<(bool, u32, u64, bool)> {
+    let mut sec = [0u8; SECTOR_SIZE];
+    if (abs_lba as u64 + 1) * SECTOR_SIZE as u64 > size_bytes {
+        return None;
+    }
+    read_sector(f, abs_lba, &mut sec).ok()?;
+    let tag_id = read_u16_le(&sec, 0);
+    if tag_id != 261 && tag_id != 266 {
+        return None;
+    }
+    // ICB Tag file type at offset 16 + 11 = 27 (4 = directory, 5 = regular file)
+    let file_type = sec[27];
+    let is_dir = file_type == 4;
+    let flags = read_u16_le(&sec, 34);
+    let alloc_type = flags & 0x03; // 0 = short_ad, 1 = long_ad, 2 = ext_ad, 3 = embedded inline
+    let (info_len, l_ea, l_ad, ad_off) = if tag_id == 261 {
+        let info_len = read_u64_le(&sec, 56);
+        let l_ea = read_u32_le(&sec, 168) as usize;
+        let l_ad = read_u32_le(&sec, 172) as usize;
+        (info_len, l_ea, l_ad, 176usize)
+    } else {
+        let info_len = read_u64_le(&sec, 56);
+        let l_ea = read_u32_le(&sec, 208) as usize;
+        let l_ad = read_u32_le(&sec, 212) as usize;
+        (info_len, l_ea, l_ad, 216usize)
+    };
+    let start = ad_off.saturating_add(l_ea);
+    if start > SECTOR_SIZE {
+        return None;
+    }
+    if alloc_type == 3 {
+        // Inline data inside FE itself; caller reads at FE offset if needed
+        return Some((is_dir, abs_lba, info_len, true));
+    }
+    if l_ad >= 8 && alloc_type == 0 && start + 8 <= SECTOR_SIZE {
+        let _ext_len = read_u32_le(&sec, start) & 0x3FFF_FFFF;
+        let rel_lba = read_u32_le(&sec, start + 4);
+        return Some((is_dir, part_start.saturating_add(rel_lba), info_len, false));
+    }
+    if l_ad >= 16 && alloc_type == 1 && start + 16 <= SECTOR_SIZE {
+        let _ext_len = read_u32_le(&sec, start) & 0x3FFF_FFFF;
+        let rel_lba = read_u32_le(&sec, start + 4);
+        return Some((is_dir, part_start.saturating_add(rel_lba), info_len, false));
+    }
+    None
+}
+
+/// 纯 Rust 只读 UDF 1.02/1.50 Bridge 目录树解析（用于识别 Windows 10/11/Server >4GB ISO）
+pub fn parse_udf_bridge_entries(f: &mut File, size_bytes: u64) -> Option<Vec<IsoEntry>> {
+    // 1. Anchor Volume Descriptor Pointer at sector 256 (or fallback last sector)
+    let mut avdp = [0u8; SECTOR_SIZE];
+    let mut found_avdp = false;
+    for cand in [256u32, (size_bytes / SECTOR_SIZE as u64).saturating_sub(1) as u32] {
+        if (cand as u64 + 1) * SECTOR_SIZE as u64 <= size_bytes
+            && read_sector(f, cand, &mut avdp).is_ok()
+            && read_u16_le(&avdp, 0) == 2
+        {
+            found_avdp = true;
+            break;
+        }
+    }
+    if !found_avdp {
+        return None;
+    }
+
+    // 2. Main Volume Descriptor Sequence Extent (offset 16: len u32, loc u32)
+    let mvds_len = read_u32_le(&avdp, 16);
+    let mvds_loc = read_u32_le(&avdp, 20);
+    let mvds_sectors = ((mvds_len as usize + SECTOR_SIZE - 1) / SECTOR_SIZE).min(64);
+    let mut part_start: Option<u32> = None;
+    let mut fsd_rel_lba: Option<u32> = None;
+
+    let mut sec = [0u8; SECTOR_SIZE];
+    for i in 0..mvds_sectors {
+        let lba = mvds_loc.saturating_add(i as u32);
+        if read_sector(f, lba, &mut sec).is_err() {
+            break;
+        }
+        let tag_id = read_u16_le(&sec, 0);
+        if tag_id == 8 {
+            break; // Terminating Descriptor
+        } else if tag_id == 5 {
+            // Partition Descriptor: PartitionStartingLocation at offset 188
+            part_start = Some(read_u32_le(&sec, 188));
+        } else if tag_id == 6 {
+            // Logical Volume Descriptor: LogicalVolumeContentsUse (long_ad) at offset 248
+            fsd_rel_lba = Some(read_u32_le(&sec, 248 + 4));
+        }
+    }
+    let part_start = part_start?;
+    let fsd_abs_lba = part_start.saturating_add(fsd_rel_lba?);
+
+    // 3. File Set Descriptor (Tag 256) -> RootDirectoryICB (long_ad) at offset 400
+    read_sector(f, fsd_abs_lba, &mut sec).ok()?;
+    if read_u16_le(&sec, 0) != 256 {
+        return None;
+    }
+    let root_icb_rel = read_u32_le(&sec, 400 + 4);
+    let root_fe_lba = part_start.saturating_add(root_icb_rel);
+
+    // 4. BFS walk directory File Entries & File Identifier Descriptors (Tag 257)
+    let mut entries = Vec::new();
+    let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    queue.push_back(("/".to_string(), root_fe_lba));
+    visited.insert(root_fe_lba);
+
+    while let Some((dir_path, dir_fe_lba)) = queue.pop_front() {
+        let Some((true, data_lba, info_len, is_inline)) =
+            parse_udf_file_entry(f, size_bytes, dir_fe_lba, part_start)
+        else {
+            continue;
+        };
+        let clamped_len = (info_len as usize).min(4 * 1024 * 1024);
+        let dir_bytes = if is_inline {
+            let mut fe_sec = [0u8; SECTOR_SIZE];
+            if read_sector(f, data_lba, &mut fe_sec).is_err() {
+                continue;
+            }
+            let tag_id = read_u16_le(&fe_sec, 0);
+            let (l_ea, ad_off) = if tag_id == 261 {
+                (read_u32_le(&fe_sec, 168) as usize, 176usize)
+            } else {
+                (read_u32_le(&fe_sec, 208) as usize, 216usize)
+            };
+            let st = ad_off.saturating_add(l_ea);
+            if st >= SECTOR_SIZE {
+                continue;
+            }
+            let take = clamped_len.min(SECTOR_SIZE - st);
+            fe_sec[st..st + take].to_vec()
+        } else {
+            if data_lba as u64 * SECTOR_SIZE as u64 + clamped_len as u64 > size_bytes {
+                continue;
+            }
+            let mut buf = vec![0u8; clamped_len];
+            if f.seek(SeekFrom::Start(data_lba as u64 * SECTOR_SIZE as u64)).is_err() {
+                continue;
+            }
+            if f.read_exact(&mut buf).is_err() {
+                continue;
+            }
+            buf
+        };
+
+        let mut pos = 0usize;
+        while pos + 38 <= dir_bytes.len() {
+            let tag = read_u16_le(&dir_bytes, pos);
+            if tag != 257 {
+                break;
+            }
+            let chars = dir_bytes[pos + 18];
+            let l_fi = dir_bytes[pos + 19] as usize;
+            let icb_rel = read_u32_le(&dir_bytes, pos + 20 + 4);
+            let l_iu = read_u16_le(&dir_bytes, pos + 36) as usize;
+            let fi_off = pos + 38 + l_iu;
+            let rec_len = (38 + l_iu + l_fi + 3) & !3;
+            if fi_off + l_fi > dir_bytes.len() || rec_len == 0 {
+                break;
+            }
+            let is_parent = (chars & 0x08) != 0;
+            let is_deleted = (chars & 0x04) != 0;
+            let is_dir = (chars & 0x02) != 0;
+            if !is_parent && !is_deleted && l_fi > 0 {
+                let name = decode_udf_dchars(&dir_bytes[fi_off..fi_off + l_fi]);
+                if !name.is_empty() && entries.len() < 12000 {
+                    let full_path = if dir_path == "/" {
+                        format!("/{}", name)
+                    } else {
+                        format!("{}/{}", dir_path, name)
+                    };
+                    let child_fe_lba = part_start.saturating_add(icb_rel);
+                    if is_dir {
+                        if visited.insert(child_fe_lba) {
+                            entries.push(IsoEntry {
+                                path: full_path.clone(),
+                                is_dir: true,
+                                lba: child_fe_lba,
+                                size: 0,
+                                raw_id: name.into_bytes(),
+                            });
+                            queue.push_back((full_path, child_fe_lba));
+                        }
+                    } else if let Some((_, f_lba, f_sz, _)) =
+                        parse_udf_file_entry(f, size_bytes, child_fe_lba, part_start)
+                    {
+                        entries.push(IsoEntry {
+                            path: full_path,
+                            is_dir: false,
+                            lba: f_lba,
+                            size: f_sz,
+                            raw_id: name.into_bytes(),
+                        });
+                    }
+                }
+            }
+            pos += rec_len;
+        }
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+/// 纯 Rust 解析 Windows `.wim` / `.esd` 二进制头与 UTF-16LE XML 元数据，提取所有系统版本（Index / Name / DisplayName / Language）
+pub fn parse_wim_editions_from_xml(xml: &str) -> Vec<OsEditionEntry> {
+    let mut editions = Vec::new();
+    let extract_tag = |block: &str, tag: &str| -> String {
+        let open = format!("<{}>", tag);
+        let close = format!("</{}>", tag);
+        if let Some(s) = block.find(&open) {
+            let after = &block[s + open.len()..];
+            if let Some(e) = after.find(&close) {
+                return after[..e].trim().to_string();
+            }
+        }
+        String::new()
+    };
+
+    let mut search = xml;
+    while let Some(idx_pos) = search.find("<IMAGE ") {
+        let after_start = &search[idx_pos..];
+        let Some(end_pos) = after_start.find("</IMAGE>") else {
+            break;
+        };
+        let block = &after_start[..end_pos + 8];
+        let index = if let Some(ip) = block.find("INDEX=\"") {
+            let rest = &block[ip + 7..];
+            rest.split('"')
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or((editions.len() + 1) as u32)
+        } else {
+            (editions.len() + 1) as u32
+        };
+        let name = extract_tag(block, "NAME");
+        let display_name = {
+            let d = extract_tag(block, "DISPLAYNAME");
+            if d.is_empty() {
+                name.clone()
+            } else {
+                d
+            }
+        };
+        let default_lang = {
+            let l = extract_tag(block, "DEFAULT");
+            if l.is_empty() {
+                "zh-CN".to_string()
+            } else {
+                l
+            }
+        };
+        if !name.is_empty() || !display_name.is_empty() {
+            editions.push(OsEditionEntry {
+                index,
+                name: if name.is_empty() {
+                    display_name.clone()
+                } else {
+                    name
+                },
+                display_name,
+                default_lang,
+            });
+        }
+        search = &after_start[end_pos + 8..];
+    }
+    editions
+}
+
+pub fn parse_wim_editions_from_file(
+    f: &mut File,
+    wim_byte_offset: u64,
+    wim_size: u64,
+) -> Vec<OsEditionEntry> {
+    if wim_size < 96 {
+        return Vec::new();
+    }
+    let mut hdr = [0u8; 96];
+    if f.seek(SeekFrom::Start(wim_byte_offset)).is_err() || f.read_exact(&mut hdr).is_err() {
+        return Vec::new();
+    }
+    if &hdr[0..8] != b"MSWIM\0\0\0" && &hdr[0..8] != b"WLPWM\0\0\0" {
+        return Vec::new();
+    }
+    // WIMHEADER_V1_PACKED: rhXmlData RESHDR_DISK_SHORT starts at offset 72 (24 bytes):
+    //   [72..80]: size & flags in top byte [79]
+    //   [80..88]: liOffset relative to start of WIM file
+    let raw_size = read_u64_le(&hdr, 72) & 0x00FF_FFFF_FFFF_FFFF;
+    let xml_rel_off = read_u64_le(&hdr, 80);
+    if raw_size == 0 || raw_size > 4 * 1024 * 1024 || xml_rel_off.saturating_add(raw_size) > wim_size
+    {
+        return Vec::new();
+    }
+    let mut xml_bytes = vec![0u8; raw_size as usize];
+    if f.seek(SeekFrom::Start(wim_byte_offset.saturating_add(xml_rel_off)))
+        .is_err()
+        || f.read_exact(&mut xml_bytes).is_err()
+    {
+        return Vec::new();
+    }
+    let xml_str = if xml_bytes.len() >= 2 && xml_bytes[0] == 0xFF && xml_bytes[1] == 0xFE {
+        let mut u16s = Vec::with_capacity((xml_bytes.len() - 2) / 2);
+        let mut i = 2usize;
+        while i + 1 < xml_bytes.len() {
+            u16s.push(u16::from_le_bytes([xml_bytes[i], xml_bytes[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16_lossy(&u16s).to_string()
+    } else {
+        String::from_utf8_lossy(&xml_bytes).to_string()
+    };
+    parse_wim_editions_from_xml(&xml_str)
+}
+
+/// 识别并分类任意本地 OS 安装 ISO（Linux / Windows 10/11/Server / VMware ESXi 7/8）
 pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
     let parsed = parse_iso_structure(path)?;
     let mut f = File::open(path).map_err(|e| format!("打开 ISO 失败: {}", e))?;
@@ -320,6 +702,113 @@ pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    // 1. Check Windows 10 / 11 / Server ISO (/sources/install.wim | install.esd | install.swm)
+    let win_wim_entry = find_ci("/sources/install.wim")
+        .or_else(|| find_ci("/sources/install.esd"))
+        .or_else(|| find_ci("/sources/install.swm"));
+    if let Some(wim_e) = win_wim_entry {
+        let editions =
+            parse_wim_editions_from_file(&mut f, wim_e.lba as u64 * SECTOR_SIZE as u64, wim_e.size);
+        let pretty = editions
+            .first()
+            .map(|e| e.display_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if parsed.volume_id.is_empty() {
+                    "Windows Setup ISO".to_string()
+                } else {
+                    parsed.volume_id.clone()
+                }
+            });
+        let has_uefi = parsed.efi_boot_lba.is_some()
+            || find_ci("/efi/boot/bootx64.efi").is_some()
+            || find_ci("/efi/microsoft/boot/bootx64.efi").is_some();
+        let detail = if editions.is_empty() {
+            format!(
+                "检测到 Windows 安装镜像（{}），将使用 Autounattend.xml + 单分区 FAT32/wimlib 分片引擎无人值守安装并自动开启 RDP/OpenSSH",
+                wim_e.path
+            )
+        } else {
+            format!(
+                "检测到 Windows 安装镜像（含 {} 个可选版本，首项：{}），支持 Autounattend.xml 全自动装机、VirtIO 驱动注入、静态IP/VLAN、RDP 与 OpenSSH 公钥登录",
+                editions.len(),
+                pretty
+            )
+        };
+        return Ok(IsoInspectResult {
+            file_path: path.to_string_lossy().to_string(),
+            file_name,
+            size_bytes: parsed.size_bytes,
+            volume_id: parsed.volume_id,
+            distro_id: "windows".to_string(),
+            distro_pretty_name: pretty,
+            arch: if find_ci("/efi/boot/bootaa64.efi").is_some() {
+                "aarch64".to_string()
+            } else {
+                "x86_64".to_string()
+            },
+            installer_engine: "windows_unattend".to_string(),
+            squashfs_paths: Vec::new(),
+            kernel_path: "/sources/boot.wim".to_string(),
+            initrd_path: wim_e.path.clone(),
+            boot_bios: parsed.bios_boot_lba.is_some() || find_ci("/bootmgr").is_some(),
+            boot_uefi: has_uefi,
+            detail,
+            os_family: "windows".to_string(),
+            editions,
+        });
+    }
+
+    // 2. Check VMware ESXi (7.0 / 8.0) ISO
+    let esxi_boot_cfg = find_ci("/efi/boot/boot.cfg").or_else(|| find_ci("/boot.cfg"));
+    let is_esxi = esxi_boot_cfg.is_some()
+        && (find_ci("/b.b00").is_some()
+            || find_ci("/k.b00").is_some()
+            || find_ci("/s.vgz").is_some()
+            || find_ci("/tboot.b00").is_some()
+            || find_ci("/mboot.c32").is_some());
+    if is_esxi {
+        let mut pretty = if parsed.volume_id.is_empty() {
+            "VMware ESXi".to_string()
+        } else {
+            parsed.volume_id.clone()
+        };
+        if let Some(bc) = esxi_boot_cfg {
+            if let Ok(raw) = read_iso_file_bytes(&mut f, bc, 65536) {
+                let text = String::from_utf8_lossy(&raw);
+                for line in text.lines() {
+                    if let Some(t) = line.trim().strip_prefix("title=") {
+                        let cleaned = t.trim().trim_start_matches('+').trim();
+                        if !cleaned.is_empty() {
+                            pretty = cleaned.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(IsoInspectResult {
+            file_path: path.to_string_lossy().to_string(),
+            file_name,
+            size_bytes: parsed.size_bytes,
+            volume_id: parsed.volume_id,
+            distro_id: "esxi".to_string(),
+            distro_pretty_name: pretty,
+            arch: "x86_64".to_string(),
+            installer_engine: "esxi_kickstart".to_string(),
+            squashfs_paths: Vec::new(),
+            kernel_path: "/efi/boot/bootx64.efi".to_string(),
+            initrd_path: esxi_boot_cfg
+                .map(|e| e.path.clone())
+                .unwrap_or_else(|| "/boot.cfg".to_string()),
+            boot_bios: parsed.bios_boot_lba.is_some(),
+            boot_uefi: parsed.efi_boot_lba.is_some() || find_ci("/efi/boot/bootx64.efi").is_some(),
+            detail: "检测到 VMware ESXi 安装镜像，支持 RAM 全模块预加载 + KS.CFG %pre 自清理单盘覆盖安装与 %firstboot 自动开启 SSH/VLAN 管理网".to_string(),
+            os_family: "esxi".to_string(),
+            editions: Vec::new(),
+        });
+    }
 
     let mut distro_pretty = parsed.volume_id.clone();
     let mut distro_id = "linux".to_string();
@@ -398,7 +887,10 @@ pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
         .filter(|e| {
             !e.is_dir && {
                 let lp = e.path.to_lowercase();
-                (lp.starts_with("/casper/") && lp.ends_with(".squashfs"))
+                (lp.starts_with("/casper/")
+                    && lp.ends_with(".squashfs")
+                    && !lp.contains(".installer.")
+                    && !lp.ends_with("/installer.squashfs"))
                     || lp == "/live/filesystem.squashfs"
                     || lp == "/liveos/squashfs.img"
                     || (lp.starts_with("/arch/") && lp.ends_with("/airootfs.sfs"))
@@ -407,7 +899,7 @@ pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
         })
         .map(|e| e.path.clone())
         .collect();
-    squashfs_paths.sort();
+    squashfs_paths.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
 
     // Locate kernel & initrd
     let kernel_path = [
@@ -496,6 +988,8 @@ pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
         boot_bios: parsed.bios_boot_lba.is_some(),
         boot_uefi: parsed.efi_boot_lba.is_some(),
         detail,
+        os_family: "linux".to_string(),
+        editions: Vec::new(),
     })
 }
 
@@ -615,7 +1109,9 @@ pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>)
         "etc/runlevels/sysinit",
         "etc/runlevels/boot",
         "etc/runlevels/default",
+        "etc/runlevels/shutdown",
         "etc/ssh",
+        "etc/dropbear",
         "root",
         "root/.ssh",
         "usr",
@@ -623,7 +1119,14 @@ pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>)
         "usr/local/bin",
         "usr/local/libexec",
     ] {
-        tar.add_dir(dir, if dir == "root/.ssh" { 0o700 } else { 0o755 });
+        tar.add_dir(
+            dir,
+            if dir == "root" || dir == "root/.ssh" || dir == "etc/dropbear" {
+                0o700
+            } else {
+                0o755
+            },
+        );
     }
 
     let hn_prefix = {
@@ -644,7 +1147,7 @@ pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>)
         "etc/linux-init-live.marker",
         0o644,
         format!(
-            "mode=live_installer\nversion=0.2.0\nhostname_prefix={}\nvlan_scan={}\nmdns={}\n",
+            "mode=live_installer\nversion=0.3.0\nhostname_prefix={}\nvlan_scan={}\nmdns={}\n",
             hn_prefix,
             if req.enable_vlan_scan { 1 } else { 0 },
             if req.enable_mdns { 1 } else { 0 }
@@ -652,13 +1155,16 @@ pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>)
         .as_bytes(),
     );
     tar.add_file("etc/hostname", 0o644, format!("{}\n", hn_prefix).as_bytes());
-    tar.add_file("etc/apk/world", 0o644, b"alpine-base\nopenssh\n");
+    // Always keep initramfs etc/apk/world strictly to alpine-base so initramfs-init
+    // never stalls looking for pruned/external packages before 10-linux-init-bootstrap.start runs.
+    tar.add_file("etc/apk/world", 0o644, b"alpine-base\n");
 
-    // OpenRC runlevel symlinks (minimal headless boot + sshd + local.d bootstrap)
+    // OpenRC runlevel symlinks (minimal headless boot + local.d bootstrap which starts dropbear or sshd)
     for (rl, svcs) in [
-        ("sysinit", &["devfs", "dmesg", "mdev", "hwdrivers"][..]),
+        ("sysinit", &["devfs", "dmesg", "mdev", "hwdrivers", "modloop"][..]),
         ("boot", &["modules", "sysctl", "hostname", "bootmisc", "syslog"][..]),
-        ("default", &["sshd", "local"][..]),
+        ("default", &["local"][..]),
+        ("shutdown", &["mount-ro", "killprocs", "savecache"][..]),
     ] {
         for svc in svcs {
             tar.add_symlink(
@@ -688,11 +1194,44 @@ VersionAddendum LinuxInitLive
         tar.add_file("root/.ssh/authorized_keys", 0o600, format!("{}\n", pk).as_bytes());
     }
 
+    // Layer-2 auth token store (SHA-256 salted tokens ONLY, never plaintext passwords!)
+    let mut l2_tok_lines = Vec::new();
+    if !req.root_password.is_empty() {
+        l2_tok_lines.push(format!(
+            "PW_TOKEN={}",
+            crate::ops::l2_discover::compute_l2_auth_token_from_password(&req.root_password)
+        ));
+    }
+    if let Some(pk) = resolved_pubkey.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        l2_tok_lines.push(format!(
+            "PK_TOKEN={}",
+            crate::ops::l2_discover::compute_l2_auth_token_from_pubkey(pk)
+        ));
+    }
+    if !l2_tok_lines.is_empty() {
+        tar.add_file(
+            "etc/linux-init-l2.token",
+            0o600,
+            format!("{}\n", l2_tok_lines.join("\n")).as_bytes(),
+        );
+    }
+
+    // Zero-DHCP APIPA (169.254.x.x) zcip hook
+    let zcip_hook = r#"#!/bin/sh
+case "${1:-}" in
+  config)
+    [ -n "${ip:-}" ] && [ -n "${interface:-}" ] && ip addr replace "${ip}/16" dev "$interface" 2>/dev/null || true
+    ;;
+esac
+exit 0
+"#;
+    tar.add_file("usr/local/libexec/linux-init-zcip-hook.sh", 0o755, zcip_hook.as_bytes());
+
     if req.enable_mdns {
         let avahi_conf = "\
 [server]
 use-ipv4=yes
-use-ipv6=no
+use-ipv6=yes
 enable-dbus=no
 disallow-other-stacks=no
 allow-point-to-point=yes
@@ -727,10 +1266,22 @@ publish-domain=yes
         tar.add_file("etc/avahi/services/linux-init-live.service", 0o644, avahi_svc.as_bytes());
 
         let update_mdns_sh = r#"#!/bin/sh
-# Updates Avahi service TXT metadata with discovered VLANs, MAC, and disk summary
+# Updates Avahi service TXT metadata with SMBIOS SN/UUID/model, discovered VLANs, MAC, and disk summary
 set -u
+read_dmi() {
+  VAL=$(cat "/sys/class/dmi/id/$1" 2>/dev/null | tr -d '\r\n' || true)
+  case "$VAL" in
+    ""|"To be filled by O.E.M."|"Default string"|"None"|"System Serial Number"|"Not Specified"|"N/A") echo "" ;;
+    *) echo "$VAL" ;;
+  esac
+}
 HN=$(hostname 2>/dev/null || echo linux-init-live)
 MAC=$(cat /sys/class/net/$(ls /sys/class/net | grep -Ev '^(lo|docker|veth|br-)' | head -n1)/address 2>/dev/null || echo "")
+SN=$(read_dmi product_serial)
+UUID=$(read_dmi product_uuid)
+VENDOR=$(read_dmi sys_vendor)
+PROD=$(read_dmi product_name)
+MODEL=$(printf '%s %s' "$VENDOR" "$PROD" | sed 's/^ *//;s/ *$//' | cut -c1-64)
 VLANS=""
 if [ -f /run/linux-init/vlan_report.tsv ]; then
   VLANS=$(awk -F'|' '{v=($3==""?"untag":$3); printf "%s%s:%s", (NR>1?",":""), v, $6}' /run/linux-init/vlan_report.tsv 2>/dev/null | cut -c1-120)
@@ -751,8 +1302,12 @@ if [ -d /etc/avahi/services ]; then
     <txt-record>mode=live_installer</txt-record>
     <txt-record>os=LinuxInitLive</txt-record>
     <txt-record>mac=${MAC}</txt-record>
+    <txt-record>sn=${SN}</txt-record>
+    <txt-record>uuid=${UUID}</txt-record>
+    <txt-record>model=${MODEL}</txt-record>
     <txt-record>vlans=${VLANS}</txt-record>
     <txt-record>hw=${HW}</txt-record>
+    <txt-record>sw=${SW_HINT}</txt-record>
   </service>
   <service>
     <type>_ssh._tcp</type>
@@ -765,36 +1320,99 @@ EOF
   fi
 fi
 "#;
+        let update_mdns_sh = update_mdns_sh.replace(
+            "HW=\"RAM:${MEM_MB} ${DISKS}\"",
+            "HW=\"RAM:${MEM_MB} ${DISKS}\"\nSW_HINT=\"\"\n[ -f /run/linux-init/lldp_switch.txt ] && SW_HINT=$(head -n1 /run/linux-init/lldp_switch.txt 2>/dev/null | cut -c1-64)",
+        );
         tar.add_file("usr/local/bin/linux-init-update-mdns", 0o755, update_mdns_sh.as_bytes());
 
-        // Lightweight UDP 53535 responder (works even when switch IGMP snooping blocks 224.0.0.251!)
+        // Lightweight UDP4/UDP6 53535 responder with signed LINIT2|SETIP support
         let udp_reply_sh = r#"#!/bin/sh
-# Reads one UDP datagram on stdin; if discovery probe, replies on stdout
+# Reads one UDP datagram on stdin; handles discovery probes and signed LINIT2|SETIP requests
 set -u
-REQ=$(cat 2>/dev/null || true)
+REQ=$(cat 2>/dev/null | tr -d '\0\r\n' || true)
+[ -z "$REQ" ] && exit 0
+
+primary_nic() {
+  ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1
+}
+
+read_dmi() {
+  VAL=$(cat "/sys/class/dmi/id/$1" 2>/dev/null | tr -d '\r\n' || true)
+  case "$VAL" in
+    ""|"To be filled by O.E.M."|"Default string"|"None"|"System Serial Number"|"Not Specified"|"N/A") echo "" ;;
+    *) echo "$VAL" ;;
+  esac
+}
+
+verify_and_apply_setip() {
+  _msg="$1"
+  _tmac=$(echo "$_msg" | awk -F'|' '{print tolower($3)}' | tr -d ':-')
+  _cidr=$(echo "$_msg" | awk -F'|' '{print $4}')
+  _nonce=$(echo "$_msg" | awk -F'|' '{print $5}')
+  _sig=$(echo "$_msg" | awk -F'|' '{print tolower($6)}')
+  _nic=$(primary_nic)
+  [ -z "$_nic" ] && exit 0
+  _my_mac=$(cat "/sys/class/net/${_nic}/address" 2>/dev/null | tr -d ':-' | tr 'A-Z' 'a-z')
+  [ "$_tmac" != "$_my_mac" ] && exit 0
+  echo "$_cidr" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}/([1-9]|[12][0-9]|3[0-2])$' || exit 0
+  [ ! -f /etc/linux-init-l2.token ] && exit 0
+  _ok=0
+  while IFS='=' read -r _k _tok; do
+    [ -z "$_tok" ] && continue
+    _exp=$(printf 'LINIT2-SETIP|%s|%s|%s|%s' "$_tmac" "$_cidr" "$_nonce" "$_tok" | sha256sum | awk '{print $1}')
+    if [ "$_exp" = "$_sig" ]; then
+      _ok=1
+      break
+    fi
+  done < /etc/linux-init-l2.token
+  if [ "$_ok" = "1" ]; then
+    ip addr add "$_cidr" dev "$_nic" 2>/dev/null || ip addr replace "$_cidr" dev "$_nic" 2>/dev/null || true
+    printf 'LINIT2|SETIP_OK|%s|%s' "$_my_mac" "$_cidr"
+  fi
+}
+
 case "$REQ" in
+  LINIT2\|SETIP\|*)
+    verify_and_apply_setip "$REQ"
+    exit 0
+    ;;
   *LINUX_INIT_DISCOVER*) ;;
   *) exit 0 ;;
 esac
+
 HN=$(hostname 2>/dev/null || echo linux-init-live)
-MAC=$(cat /sys/class/net/$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)/address 2>/dev/null || echo "")
+NIC=$(primary_nic)
+MAC=$(cat "/sys/class/net/${NIC}/address" 2>/dev/null || echo "")
+SN=$(read_dmi product_serial)
+UUID=$(read_dmi product_uuid)
+VENDOR=$(read_dmi sys_vendor)
+PROD=$(read_dmi product_name)
+MODEL=$(printf '%s %s' "$VENDOR" "$PROD" | sed 's/^ *//;s/ *$//' | cut -c1-64)
+SW_HINT=""
+[ -f /run/linux-init/lldp_switch.txt ] && SW_HINT=$(head -n1 /run/linux-init/lldp_switch.txt 2>/dev/null | cut -c1-64)
+FE80=$(ip -6 -o addr show dev "$NIC" scope link 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || echo "")
 VLANS=""
 if [ -f /run/linux-init/vlan_report.tsv ]; then
   VLANS=$(awk -F'|' '{v=($3==""?"untag":$3); printf "%s%s:%s", (NR>1?",":""), v, $6}' /run/linux-init/vlan_report.tsv 2>/dev/null | cut -c1-120)
 fi
 MEM_MB=$(awk '/MemTotal/ {printf "%dM", $2/1024}' /proc/meminfo 2>/dev/null || echo "")
-printf 'LINUX_INIT_ALIVE|%s|22|%s|%s|RAM:%s|LinuxInitLive' "$HN" "$MAC" "$VLANS" "$MEM_MB"
+printf 'LINUX_INIT_ALIVE|%s|22|%s|%s|RAM:%s|LinuxInitLive|%s|%s|%s|%s|%s' "$HN" "$MAC" "$VLANS" "$MEM_MB" "$SN" "$UUID" "$MODEL" "$SW_HINT" "$FE80"
 "#;
         tar.add_file("usr/local/libexec/linux-init-udp-reply.sh", 0o755, udp_reply_sh.as_bytes());
 
         let udp_resp_sh = r#"#!/bin/sh
-# Lightweight UDP 53535 responder using python3 or socat fallback (~120 KB)
+# Dual-stack UDP4 (broadcast) + UDP6 (ff02::1 link-local) 53535 responder
 set -u
-if command -v python3 >/dev/null 2>&1; then
+if command -v socat >/dev/null 2>&1; then
+  socat -T 1 UDP6-RECVFROM:53535,reuseaddr,ipv6only=1,fork EXEC:/usr/local/libexec/linux-init-udp-reply.sh >/dev/null 2>&1 &
+  exec socat -T 1 UDP4-RECVFROM:53535,broadcast,reuseaddr,fork EXEC:/usr/local/libexec/linux-init-udp-reply.sh
+elif command -v python3 >/dev/null 2>&1; then
   exec python3 - << 'PYEOF'
 import socket, subprocess, os
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 sock.bind(("0.0.0.0", 53535))
 while True:
     data, addr = sock.recvfrom(512)
@@ -810,31 +1428,168 @@ while True:
             break
     except Exception:
         pass
-    vlans = ""
+    msg = f"LINUX_INIT_ALIVE|{hn}|22|{mac}||RAM:|LinuxInitLive"
     try:
-        rows = []
-        for line in open("/run/linux-init/vlan_report.tsv"):
-            c = line.strip().split("|")
-            if len(c) >= 6:
-                rows.append(f"{c[2] or 'untag'}:{c[5]}")
-        vlans = ",".join(rows)[:120]
+        sock.sendto(msg.encode(), addr)
     except Exception:
-        pass
-    hw = ""
-    try:
-        out = subprocess.check_output(["sh", "-c", "awk '/MemTotal/ {printf \"%dM\", $2/1024}' /proc/meminfo"]).decode().strip()
-        hw = f"RAM:{out}"
-    except Exception:
-        pass
-    msg = f"LINUX_INIT_ALIVE|{hn}|22|{mac}|{vlans}|{hw}|LinuxInitLive"
-    sock.sendto(msg.encode(), addr)
+        sock.sendto(msg.encode(), ("255.255.255.255", addr[1]))
 PYEOF
-elif command -v socat >/dev/null 2>&1; then
-  exec socat -T 1 UDP4-RECVFROM:53535,broadcast,reuseaddr,fork EXEC:/usr/local/libexec/linux-init-udp-reply.sh
 fi
 exit 0
 "#;
         tar.add_file("usr/local/bin/linux-init-udp-responder", 0o755, udp_resp_sh.as_bytes());
+
+        // Pure Layer-2 passive sniffer (802.1Q VLAN tags + LLDP 0x88CC switch/port hint) via Linux AF_PACKET/socat or python3
+        let l2_sniff_sh = r#"#!/bin/sh
+# Passively sniffs 1.5s of raw L2 frames to learn active 802.1Q VLANs and LLDP switch port hint
+set -u
+mkdir -p /run/linux-init
+NIC="${1:-$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)}"
+[ -z "$NIC" ] && exit 0
+if command -v python3 >/dev/null 2>&1; then
+  timeout 2 python3 - "$NIC" << 'PYEOF' 2>/dev/null || true
+import socket, struct, sys, time
+nic = sys.argv[1]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+s.bind((nic, 0))
+s.settimeout(0.2)
+vlans = set()
+sw_name, port_id = "", ""
+end = time.time() + 1.5
+while time.time() < end:
+    try:
+        pkt = s.recv(2048)
+    except Exception:
+        continue
+    if len(pkt) < 14:
+        continue
+    off = 12
+    et = struct.unpack("!H", pkt[off:off+2])[0]
+    off += 2
+    if et in (0x8100, 0x88a8) and len(pkt) >= off + 4:
+        vid = struct.unpack("!H", pkt[off:off+2])[0] & 0x0fff
+        if 1 <= vid <= 4094:
+            vlans.add(vid)
+        et = struct.unpack("!H", pkt[off+2:off+4])[0]
+        off += 4
+    if et == 0x88cc:
+        p = off
+        while p + 2 <= len(pkt):
+            hdr = struct.unpack("!H", pkt[p:p+2])[0]
+            t, l = hdr >> 9, hdr & 0x1ff
+            p += 2
+            if t == 0 or p + l > len(pkt):
+                break
+            v = pkt[p:p+l]
+            p += l
+            if t == 2 and len(v) > 1:
+                port_id = v[1:].decode("utf-8", "ignore").strip()
+            elif t == 5:
+                sw_name = v.decode("utf-8", "ignore").strip()
+if vlans:
+    open("/run/linux-init/l2_vlans.txt", "w").write(" ".join(str(x) for x in sorted(vlans)) + "\n")
+if sw_name or port_id:
+    open("/run/linux-init/lldp_switch.txt", "w").write(f"{sw_name}:{port_id}".strip(":") + "\n")
+PYEOF
+fi
+exit 0
+"#;
+        tar.add_file("usr/local/bin/linux-init-l2-sniff", 0o755, l2_sniff_sh.as_bytes());
+
+        // Pure Layer-2 EtherType 0x88B5 responder (when python3 is present on Live media)
+        let l2_resp_sh = r#"#!/bin/sh
+set -u
+command -v python3 >/dev/null 2>&1 || exit 0
+NIC=$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)
+[ -z "$NIC" ] && exit 0
+exec python3 - "$NIC" << 'PYEOF'
+import hashlib, os, re, socket, struct, subprocess, sys
+nic = sys.argv[1]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x88B5))
+s.bind((nic, 0))
+def read_dmi(k):
+    try:
+        v = open(f"/sys/class/dmi/id/{k}").read().strip()
+        if v in ("", "To be filled by O.E.M.", "Default string", "None", "System Serial Number", "Not Specified", "N/A"):
+            return ""
+        return v
+    except Exception:
+        return ""
+def my_mac():
+    txt = open(f"/sys/class/net/{nic}/address").read().strip().lower()
+    return txt, bytes.fromhex(txt.replace(":", ""))
+def load_tokens():
+    toks = []
+    try:
+        for line in open("/etc/linux-init-l2.token"):
+            if "=" in line:
+                toks.append(line.strip().split("=", 1)[1].strip())
+    except Exception:
+        pass
+    return toks
+def send_l2(dst_mac, payload):
+    _, src_b = my_mac()
+    frame = dst_mac + src_b + b"\x88\xb5" + payload.encode("utf-8", "ignore")
+    if len(frame) < 60:
+        frame += b"\x00" * (60 - len(frame))
+    s.send(frame)
+while True:
+    try:
+        pkt = s.recv(2048)
+    except Exception:
+        continue
+    if len(pkt) < 14:
+        continue
+    src_mac = pkt[6:12]
+    data = pkt[14:].split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+    if data.startswith("LINIT2|DISCOVER"):
+        hn = socket.gethostname()
+        mac_s, _ = my_mac()
+        sn = read_dmi("product_serial")
+        uid = read_dmi("product_uuid")
+        mdl = (read_dmi("sys_vendor") + " " + read_dmi("product_name")).strip()[:64]
+        sw = open("/run/linux-init/lldp_switch.txt").read().strip()[:64] if os.path.exists("/run/linux-init/lldp_switch.txt") else ""
+        vlans = ""
+        if os.path.exists("/run/linux-init/vlan_report.tsv"):
+            rows = []
+            for ln in open("/run/linux-init/vlan_report.tsv"):
+                c = ln.strip().split("|")
+                if len(c) >= 6:
+                    rows.append(f"{c[2] or 'untag'}:{c[5]}")
+            vlans = ",".join(rows)[:100]
+        v4, v6 = "", ""
+        try:
+            o4 = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", nic]).decode()
+            m4 = re.search(r"inet ([0-9.]+)/", o4)
+            if m4: v4 = m4.group(1)
+            o6 = subprocess.check_output(["ip", "-6", "-o", "addr", "show", "dev", nic, "scope", "link"]).decode()
+            m6 = re.search(r"inet6 ([0-9a-fA-F:]+)/", o6)
+            if m6: v6 = m6.group(1)
+        except Exception:
+            pass
+        send_l2(src_mac, f"LINIT2|ALIVE|{hn}|22|{mac_s}|{vlans}||LinuxInitLive|{sn}|{uid}|{mdl}|{sw}|{v4}|{v6}")
+    elif data.startswith("LINIT2|SETIP|"):
+        cols = data.split("|")
+        if len(cols) != 6:
+            continue
+        tmac, cidr, nonce, sig = cols[2].lower().replace(":", "").replace("-", ""), cols[3].strip(), cols[4].strip(), cols[5].strip().lower()
+        mac_s, _ = my_mac()
+        if tmac != mac_s.replace(":", ""):
+            continue
+        if not re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/([1-9]|[12][0-9]|3[0-2])$", cidr):
+            continue
+        ok = False
+        for tok in load_tokens():
+            exp = hashlib.sha256(f"LINIT2-SETIP|{tmac}|{cidr}|{nonce}|{tok}".encode()).hexdigest()
+            if exp == sig:
+                ok = True
+                break
+        if ok:
+            subprocess.call(["ip", "addr", "replace", cidr, "dev", nic])
+            send_l2(src_mac, f"LINIT2|SETIP_OK|{mac_s}|{cidr}")
+PYEOF
+"#;
+        tar.add_file("usr/local/bin/linux-init-l2-responder", 0o755, l2_resp_sh.as_bytes());
     }
 
     let (dhcp_hook, vlan_scanner) = build_boot_vlan_scanner_scripts(req.vlan_scan_max);
@@ -854,7 +1609,8 @@ exit 0
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# 1. Assign unique hostname <prefix>-<last6_mac>
+# 1. Assign unique hostname <prefix>-<last6_mac> and bring up loopback
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 MAC_HEX=$(cat /sys/class/net/$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-)' | head -n1)/address 2>/dev/null | tr -d ':' | tail -c 7 | head -c 6 || echo "000000")
 [ -z "$MAC_HEX" ] && MAC_HEX="000000"
 HOST_NAME="{hn_prefix}-${{MAC_HEX}}"
@@ -864,7 +1620,7 @@ hostname "$HOST_NAME" 2>/dev/null || echo "$HOST_NAME" > /proc/sys/kernel/hostna
 # 2. Set root password (if configured during ISO build)
 {set_pwd_line}
 
-# 3. Install offline APKs from boot medium (openssh, avahi, parted, e2fsprogs, grub, kexec, etc.)
+# 3. Install offline APKs from boot medium (CD/USB) OR HTTP Netboot manifest
 MEDIA_ROOT=""
 for m in /media/*; do
   if [ -d "$m/apks" ] || [ -d "$m/linux-init-apks" ]; then
@@ -874,18 +1630,77 @@ for m in /media/*; do
 done
 if [ -n "$MEDIA_ROOT" ]; then
   if [ -d "$MEDIA_ROOT/linux-init-apks" ] && ls "$MEDIA_ROOT/linux-init-apks"/*.apk >/dev/null 2>&1; then
-    apk add --no-network --allow-untrusted "$MEDIA_ROOT/linux-init-apks"/*.apk >/dev/null 2>&1 || true
+    REPO_ARG=""
+    [ -d "$MEDIA_ROOT/apks" ] && REPO_ARG="--repository $MEDIA_ROOT/apks"
+    apk add --no-network --allow-untrusted --force-non-repository $REPO_ARG "$MEDIA_ROOT/linux-init-apks"/*.apk >/tmp/linux-init-apk.log 2>&1 || true
+    # Fallback: if any single optional APK conflicted, still install core SSH/mount/disk tools
+    if ! command -v dropbear >/dev/null 2>&1 || ! command -v wimlib-imagex >/dev/null 2>&1; then
+      for pkg_pat in 'skalibs-libs-*.apk' 'utmps-libs-*.apk' 'dropbear-*.apk' 'nbd-client-*.apk' 'sfdisk-*.apk' 'dosfstools-*.apk' 'ntfs-3g-*.apk' 'wimlib-*.apk' 'efivar-libs-*.apk' 'efibootmgr-*.apk' 'squashfs-tools-*.apk'; do
+        if ls "$MEDIA_ROOT/linux-init-apks"/$pkg_pat >/dev/null 2>&1; then
+          apk add --no-network --allow-untrusted --force-non-repository $REPO_ARG "$MEDIA_ROOT/linux-init-apks"/$pkg_pat >>/tmp/linux-init-apk.log 2>&1 || true
+        fi
+      done
+    fi
   fi
   if [ -d "$MEDIA_ROOT/apks" ]; then
-    apk add --no-network --repository "$MEDIA_ROOT/apks" openssh-server openssh-sftp-server iproute2 nbd-client >/dev/null 2>&1 || true
+    apk add --no-network --repository "$MEDIA_ROOT/apks" sfdisk e2fsprogs partx >>/tmp/linux-init-apk.log 2>&1 || true
+    if ! command -v dropbear >/dev/null 2>&1 && ! command -v sshd >/dev/null 2>&1; then
+      apk add --no-network --repository "$MEDIA_ROOT/apks" dropbear openssh-server openssh-sftp-server >>/tmp/linux-init-apk.log 2>&1 \
+        || apk add --no-network --allow-untrusted --force-non-repository "$MEDIA_ROOT"/apks/*/*.apk >>/tmp/linux-init-apk.log 2>&1 \
+        || true
+    fi
+  fi
+else
+  # Diskless UEFI HTTP Boot / iPXE RAMOS mode: fetch extra APKs via HTTP manifest
+  APKOVL_URL=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | awk -F= '$1=="apkovl"{{print substr($0,8); exit}}')
+  if [ -n "$APKOVL_URL" ]; then
+    BASE_HTTP="${{APKOVL_URL%/*}}"
+    mkdir -p /tmp/netboot-apks
+    if wget -q -T 5 -O /tmp/netboot-apks/manifest.txt "${{BASE_HTTP}}/apk-manifest.txt" 2>/dev/null; then
+      while read -r rel_apk; do
+        [ -z "$rel_apk" ] && continue
+        bn=$(basename "$rel_apk")
+        wget -q -T 15 -O "/tmp/netboot-apks/${{bn}}" "${{BASE_HTTP}}/${{rel_apk}}" 2>/dev/null || true
+      done < /tmp/netboot-apks/manifest.txt
+      if ls /tmp/netboot-apks/*.apk >/dev/null 2>&1; then
+        apk add --no-network --allow-untrusted --force-non-repository /tmp/netboot-apks/*.apk >/dev/null 2>&1 || true
+      fi
+    fi
   fi
 fi
 
-# 4. Ensure SSH host keys & start sshd immediately
-ssh-keygen -A >/dev/null 2>&1 || true
+# 3b. Fast synchronous untagged DHCP so VM/server gets reachable within ~3s
+if [ -x /usr/local/libexec/linux-init-dhcp-probe.sh ]; then
+  for p in /sys/class/net/*; do
+    [ -d "$p" ] || continue
+    dev=$(basename "$p")
+    case "$dev" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    if [ -e "$p/device" ]; then
+      ip link set "$dev" up 2>/dev/null || true
+      if ! ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
+        udhcpc -i "$dev" -n -q -t 3 -T 1 -s /usr/local/libexec/linux-init-dhcp-probe.sh >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+fi
+
+# 4. Strict permissions for Dropbear & OpenSSH, then start SSH server (reverse tunnel -R enabled!)
+chmod 700 /root 2>/dev/null || true
 chmod 700 /root/.ssh 2>/dev/null || true
 chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
-/etc/init.d/sshd start >/dev/null 2>&1 || /usr/sbin/sshd >/dev/null 2>&1 || true
+mkdir -p /etc/dropbear
+chmod 700 /etc/dropbear
+if command -v dropbear >/dev/null 2>&1; then
+  # Note: Dropbear -R auto-creates host keys; TCP port forwarding (-R reverse tunnel) is enabled
+  # as long as -j and -k are NOT passed.
+  dropbear -R -W 4194304 -p 22 >/dev/null 2>&1 || true
+else
+  ssh-keygen -A >/dev/null 2>&1 || true
+  /etc/init.d/sshd start >/dev/null 2>&1 || /usr/sbin/sshd >/dev/null 2>&1 || true
+fi
 
 # 5. Start VLAN 1..{vlan_max} DHCP + connectivity scanner
 if [ "{enable_vlan}" = "1" ] && [ -x /usr/local/bin/linux-init-vlan-scan ]; then
@@ -903,6 +1718,9 @@ if [ "{enable_mdns}" = "1" ]; then
   fi
   if [ -x /usr/local/bin/linux-init-udp-responder ]; then
     nohup /usr/local/bin/linux-init-udp-responder >/dev/null 2>&1 &
+  fi
+  if [ -x /usr/local/bin/linux-init-l2-responder ]; then
+    nohup /usr/local/bin/linux-init-l2-responder >/dev/null 2>&1 &
   fi
 fi
 "#,
@@ -1004,14 +1822,56 @@ fn build_rr_nm_field(name: &str) -> Vec<u8> {
     su
 }
 
-fn build_dir_record(
+/// SUSP SP (Sharing Protocol indicator) + RRIP ER (Rock Ridge 1.12 Extension Reference)
+/// Required on the root directory's "." entry so GRUB 2 & Linux kernel enable Rock Ridge NM decoding!
+fn build_susp_root_fields() -> Vec<u8> {
+    let mut su = Vec::new();
+    // SP entry: "SP", len=7, ver=1, check bytes 0xBE 0xEF, len_skp=0
+    su.extend_from_slice(&[b'S', b'P', 7, 1, 0xBE, 0xEF, 0]);
+    // ER entry advertising RRIP_1991A
+    let ext_id = b"RRIP_1991A";
+    let ext_des = b"THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS";
+    let ext_src = b"PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE.";
+    let er_len = 8 + ext_id.len() + ext_des.len() + ext_src.len();
+    su.extend_from_slice(&[
+        b'E',
+        b'R',
+        er_len as u8,
+        1,
+        ext_id.len() as u8,
+        ext_des.len() as u8,
+        ext_src.len() as u8,
+        1,
+    ]);
+    su.extend_from_slice(ext_id);
+    su.extend_from_slice(ext_des);
+    su.extend_from_slice(ext_src);
+    su
+}
+
+/// Rock Ridge PX (POSIX file attributes, 44 bytes)
+fn build_rr_px_field(is_dir: bool) -> Vec<u8> {
+    let mut px = vec![0u8; 44];
+    px[0] = b'P';
+    px[1] = b'X';
+    px[2] = 44;
+    px[3] = 1;
+    let mode: u32 = if is_dir { 0o040755 } else { 0o100644 };
+    write_both_endian_u32(&mut px, 4, mode);
+    write_both_endian_u32(&mut px, 12, if is_dir { 2 } else { 1 }); // nlink
+    write_both_endian_u32(&mut px, 20, 0); // uid
+    write_both_endian_u32(&mut px, 28, 0); // gid
+    write_both_endian_u32(&mut px, 36, 0); // ino
+    px
+}
+
+fn build_dir_record_with_su(
     lba: u32,
     size: u32,
     flags: u8,
     id: &[u8],
-    rr_name: Option<&str>,
+    su: &[u8],
 ) -> Vec<u8> {
-    let su = rr_name.map(build_rr_nm_field).unwrap_or_default();
     let pad_after_id = if id.len() % 2 == 0 { 1 } else { 0 };
     let mut rec_len = 33 + id.len() + pad_after_id + su.len();
     if rec_len % 2 != 0 {
@@ -1031,8 +1891,22 @@ fn build_dir_record(
     rec[32] = id.len() as u8;
     rec[33..33 + id.len()].copy_from_slice(id);
     let su_off = 33 + id.len() + pad_after_id;
-    rec[su_off..su_off + su.len()].copy_from_slice(&su);
+    rec[su_off..su_off + su.len()].copy_from_slice(su);
     rec
+}
+
+fn build_dir_record(
+    lba: u32,
+    size: u32,
+    flags: u8,
+    id: &[u8],
+    rr_name: Option<&str>,
+) -> Vec<u8> {
+    let mut su = build_rr_px_field((flags & 0x02) != 0);
+    if let Some(name) = rr_name {
+        su.extend_from_slice(&build_rr_nm_field(name));
+    }
+    build_dir_record_with_su(lba, size, flags, id, &su)
 }
 
 fn pack_dir_records(records: &[Vec<u8>]) -> Vec<u8> {
@@ -1078,18 +1952,34 @@ fn patch_grub_cfg(raw: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let mut lines = Vec::new();
     let mut has_timeout = false;
+    let mut has_default = false;
     for line in text.lines() {
-        if line.trim_start().starts_with("set timeout=") {
-            lines.push("set timeout=2".to_string());
+        let ts = line.trim_start();
+        if ts.starts_with("set timeout=") {
+            lines.push("set timeout=1".to_string());
             has_timeout = true;
+        } else if ts.starts_with("set default=") {
+            lines.push(line.to_string());
+            has_default = true;
+        } else if ts.starts_with("linux\t") || ts.starts_with("linux ") {
+            let mut l = line.replace(" quiet", "");
+            if !l.contains("console=tty0") {
+                l.push_str(" console=tty0");
+            }
+            lines.push(l);
         } else {
             lines.push(line.to_string());
         }
     }
-    if !has_timeout {
-        lines.insert(0, "set timeout=2".to_string());
+    if !has_default {
+        lines.insert(0, "set default=0".to_string());
     }
-    lines.join("\n").into_bytes()
+    if !has_timeout {
+        lines.insert(0, "set timeout=1".to_string());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out.into_bytes()
 }
 
 fn update_isolinux_boot_info_table(isolinux_bytes: &mut [u8], new_lba_2048: u32) {
@@ -1196,15 +2086,62 @@ fn stream_copy_slice<W: Write>(
     Ok(())
 }
 
-/// 纯 Rust 流式重打包 Minimal Bootable Live ISO（保留 BIOS/UEFI El Torito 与 Syslinux Hybrid MBR）
-pub fn repack_minimal_live_iso(
+/// 判断基础 Alpine ISO 中某个文件在无损极致瘦身模式下是否可安全剔除
+fn should_prune_in_slim_mode(entry_path: &str, has_bundled_dropbear: bool) -> bool {
+    let lc = entry_path.to_lowercase();
+    // 1. Strip kernel symbol debug tables (~5 MB)
+    if lc.starts_with("/boot/system.map") {
+        return true;
+    }
+    // 2. Whitelist-prune bloated/duplicate APKs inside /apks/
+    if lc.starts_with("/apks/") && lc.ends_with(".apk") {
+        let fname = lc.rsplit('/').next().unwrap_or(&lc);
+        let drop_prefixes = [
+            "linux-virt-",
+            "linux-lts-",
+            "linux-edge-",
+            "linux-firmware",
+            "xtables-addons-",
+            "dahdi-",
+            "zfs-",
+            "wpa_supplicant-",
+            "wireless-tools-",
+            "wireless-regdb-",
+            "iw-",
+            "ppp-",
+            "usb-modeswitch-",
+            "chrony-",
+            "syslinux-",
+            "xen-",
+            "man-pages-",
+            "docs-",
+            "vim-",
+            "nano-",
+        ];
+        if drop_prefixes.iter().any(|p| fname.starts_with(p)) {
+            return true;
+        }
+        // Only drop openssh (~3.5 MB) when lightweight dropbear (~180 KB) is bundled!
+        if has_bundled_dropbear && fname.starts_with("openssh") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 纯 Rust 流式重打包 Minimal Bootable Live ISO（保留 BIOS/UEFI El Torito 与 Syslinux Hybrid MBR，可选无损瘦身）
+pub fn repack_minimal_live_iso_with_opts(
     base_iso_path: &Path,
     output_iso_path: &Path,
     apkovl_gz: Vec<u8>,
     extra_apks: &[(String, Vec<u8>)],
     payload_isos: &[PathBuf],
     volume_label: &str,
+    slim_image: bool,
 ) -> Result<(u64, String), String> {
+    let has_bundled_dropbear = extra_apks
+        .iter()
+        .any(|(name, _)| name.to_lowercase().starts_with("dropbear-"));
     let parsed = parse_iso_structure(base_iso_path)?;
     let mut base_file = File::open(base_iso_path).map_err(|e| format!("打开基础 ISO 失败: {}", e))?;
 
@@ -1216,6 +2153,8 @@ pub fn repack_minimal_live_iso(
     base_file
         .read_exact(&mut sys_area)
         .map_err(|e| format!("读取 system area 失败: {}", e))?;
+    // Clear stale GPT headers/entries from sectors 1..15 while keeping sector 0 Hybrid MBR (isohdpfx.bin)
+    sys_area[512..].fill(0);
 
     let mut root = DirNode::new("");
     let mut bios_boot_rel_path: Option<String> = None;
@@ -1223,6 +2162,9 @@ pub fn repack_minimal_live_iso(
 
     for e in &parsed.entries {
         if e.is_dir {
+            continue;
+        }
+        if slim_image && should_prune_in_slim_mode(&e.path, has_bundled_dropbear) {
             continue;
         }
         let lc = e.path.to_lowercase();
@@ -1359,9 +2301,18 @@ pub fn repack_minimal_live_iso(
 
     // Pass 1: estimate directory sizes (exact since record lengths don't depend on LBA!)
     let mut cur_lba = 22u32;
+    let root_susp = {
+        let mut s = build_susp_root_fields();
+        s.extend_from_slice(&build_rr_px_field(true));
+        s
+    };
     for i in 0..dirs.len() {
         let mut recs = Vec::new();
-        recs.push(build_dir_record(0, 0, 0x02, &[0x00], None));
+        if i == 0 {
+            recs.push(build_dir_record_with_su(0, 0, 0x02, &[0x00], &root_susp));
+        } else {
+            recs.push(build_dir_record(0, 0, 0x02, &[0x00], None));
+        }
         recs.push(build_dir_record(0, 0, 0x02, &[0x01], None));
         for &ci in &dirs[i].child_dir_indices {
             let cname = dirs[ci].path.rsplit('/').next().unwrap_or("");
@@ -1490,7 +2441,15 @@ pub fn repack_minimal_live_iso(
     pvd[8..40].fill(b' ');
     pvd[8..13].copy_from_slice(b"LINUX");
     pvd[40..72].fill(b' ');
-    let vl_bytes = volume_label.as_bytes();
+    let effective_volume_label = if volume_label == "LINUX_INIT_LIVE"
+        && payload_isos.is_empty()
+        && !parsed.volume_id.trim().is_empty()
+    {
+        parsed.volume_id.trim()
+    } else {
+        volume_label
+    };
+    let vl_bytes = effective_volume_label.as_bytes();
     let vl_len = vl_bytes.len().min(32);
     pvd[40..40 + vl_len].copy_from_slice(&vl_bytes[..vl_len]);
     write_both_endian_u32(&mut pvd, 80, total_sectors);
@@ -1500,7 +2459,7 @@ pub fn repack_minimal_live_iso(
     write_both_endian_u32(&mut pvd, 132, pt_size);
     pvd[140..144].copy_from_slice(&l_path_lba.to_le_bytes());
     pvd[148..152].copy_from_slice(&m_path_lba.to_be_bytes());
-    let root_rec = build_dir_record(dirs[0].lba, dirs[0].dir_size, 0x02, &[0x00], None);
+    let root_rec = build_dir_record_with_su(dirs[0].lba, dirs[0].dir_size, 0x02, &[0x00], &[]);
     pvd[156..156 + root_rec.len().min(34)].copy_from_slice(&root_rec[..root_rec.len().min(34)]);
     pvd[190..813].fill(b' ');
     pvd[881] = 1;
@@ -1583,7 +2542,17 @@ pub fn repack_minimal_live_iso(
         let par_idx = dirs[di].parent_idx;
         let par_lba = dirs[par_idx].lba;
         let par_sz = dirs[par_idx].dir_size;
-        recs.push(build_dir_record(self_lba, self_sz, 0x02, &[0x00], None));
+        if di == 0 {
+            recs.push(build_dir_record_with_su(
+                self_lba,
+                self_sz,
+                0x02,
+                &[0x00],
+                &root_susp,
+            ));
+        } else {
+            recs.push(build_dir_record(self_lba, self_sz, 0x02, &[0x00], None));
+        }
         recs.push(build_dir_record(par_lba, par_sz, 0x02, &[0x01], None));
         for &ci in &dirs[di].child_dir_indices {
             let cname = dirs[ci].path.rsplit('/').next().unwrap_or("");
@@ -1653,6 +2622,26 @@ pub fn repack_minimal_live_iso(
     Ok((total_bytes, sha256_hex))
 }
 
+/// 向后兼容 6 参数重打包入口（默认关闭瘦身过滤）
+pub fn repack_minimal_live_iso(
+    base_iso_path: &Path,
+    output_iso_path: &Path,
+    apkovl_gz: Vec<u8>,
+    extra_apks: &[(String, Vec<u8>)],
+    payload_isos: &[PathBuf],
+    volume_label: &str,
+) -> Result<(u64, String), String> {
+    repack_minimal_live_iso_with_opts(
+        base_iso_path,
+        output_iso_path,
+        apkovl_gz,
+        extra_apks,
+        payload_isos,
+        volume_label,
+        false,
+    )
+}
+
 // ==================== Mirror Download & Offline APK Resolution ====================
 
 fn mirror_base_url(mirror_id: &str) -> &'static str {
@@ -1662,6 +2651,23 @@ fn mirror_base_url(mirror_id: &str) -> &'static str {
         "huawei" => "https://repo.huaweicloud.com/alpine",
         _ => "https://mirrors.tuna.tsinghua.edu.cn/alpine",
     }
+}
+
+fn mirror_candidate_urls(primary_id: &str) -> Vec<&'static str> {
+    let mut list = vec![
+        mirror_base_url(primary_id),
+        "https://mirrors.ustc.edu.cn/alpine",
+        "https://mirrors.aliyun.com/alpine",
+        "https://mirrors.tuna.tsinghua.edu.cn/alpine",
+        "https://repo.huaweicloud.com/alpine",
+    ];
+    let mut out = Vec::new();
+    for u in list.drain(..) {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
 }
 
 fn emit_build_progress(
@@ -1725,7 +2731,7 @@ fn curl_fetch_text(url: &str) -> Result<String, String> {
     let curl_bin = "curl";
 
     let out = std::process::Command::new(curl_bin)
-        .args(["-fL", "--connect-timeout", "10", "--max-time", "30", "-sS", url])
+        .args(["-fL", "--connect-timeout", "5", "--max-time", "15", "-sS", url])
         .output()
         .map_err(|e| format!("调用 curl 获取 {} 失败: {}", url, e))?;
 
@@ -1782,7 +2788,7 @@ fn download_or_get_cached_alpine_iso(
     mirror_id: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<PathBuf, String> {
-    let base_url = mirror_base_url(mirror_id);
+    let candidates = mirror_candidate_urls(mirror_id);
     let flavor = if base_source == "mirror_standard" {
         "alpine-standard"
     } else {
@@ -1793,16 +2799,31 @@ fn download_or_get_cached_alpine_iso(
         .join("iso_cache");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("创建 iso_cache 目录失败: {}", e))?;
 
-    emit_build_progress(
-        app,
-        "fetch_meta",
-        5,
-        0,
-        0,
-        format!("正在从镜像站 {} 查询最新 Alpine {} 版本...", base_url, flavor),
-    );
-    let yaml_url = format!("{}/latest-stable/releases/x86_64/latest-releases.yaml", base_url);
-    let yaml = curl_fetch_text(&yaml_url)?;
+    let mut active_base_url = candidates[0];
+    let mut yaml_opt = None;
+    let mut last_err = String::new();
+    for url in &candidates {
+        emit_build_progress(
+            app,
+            "fetch_meta",
+            5,
+            0,
+            0,
+            format!("正在从镜像站 {} 查询最新 Alpine {} 版本...", url, flavor),
+        );
+        let yaml_url = format!("{}/latest-stable/releases/x86_64/latest-releases.yaml", url);
+        match curl_fetch_text(&yaml_url) {
+            Ok(txt) => {
+                active_base_url = *url;
+                yaml_opt = Some(txt);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    let yaml = yaml_opt.ok_or_else(|| format!("所有 Alpine 镜像站均不可达，最后错误: {}", last_err))?;
     let (iso_filename, expected_sha256) = parse_alpine_latest_release(&yaml, flavor)
         .ok_or_else(|| format!("未能从 latest-releases.yaml 解析到 {} ISO 信息", flavor))?;
 
@@ -1823,16 +2844,38 @@ fn download_or_get_cached_alpine_iso(
         }
     }
 
-    let iso_url = format!("{}/latest-stable/releases/x86_64/{}", base_url, iso_filename);
-    emit_build_progress(
-        app,
-        "downloading",
-        15,
-        0,
-        0,
-        format!("正在高速下载基础镜像 {} ...", iso_filename),
-    );
-    curl_download_file(&iso_url, &cached_path)?;
+    // Try active_base_url first, then fail over across remaining mirrors if ISO download returns 403/404/timeout
+    let mut dl_order = vec![active_base_url];
+    for c in &candidates {
+        if *c != active_base_url {
+            dl_order.push(*c);
+        }
+    }
+    let mut dl_ok = false;
+    let mut dl_err = String::new();
+    for base in dl_order {
+        let iso_url = format!("{}/latest-stable/releases/x86_64/{}", base, iso_filename);
+        emit_build_progress(
+            app,
+            "downloading",
+            15,
+            0,
+            0,
+            format!("正在高速下载基础镜像 {} ({})...", iso_filename, base),
+        );
+        match curl_download_file(&iso_url, &cached_path) {
+            Ok(()) => {
+                dl_ok = true;
+                break;
+            }
+            Err(e) => {
+                dl_err = e;
+            }
+        }
+    }
+    if !dl_ok {
+        return Err(dl_err);
+    }
 
     let actual_sha = file_sha256_hex(&cached_path)?;
     if !actual_sha.eq_ignore_ascii_case(&expected_sha256) {
@@ -1863,7 +2906,7 @@ struct ApkEntry {
 }
 
 fn extract_apkindex_text(tar_gz: &[u8]) -> Result<String, String> {
-    let mut gz = GzDecoder::new(tar_gz);
+    let mut gz = MultiGzDecoder::new(tar_gz);
     let mut tar_bytes = Vec::new();
     gz.read_to_end(&mut tar_bytes)
         .map_err(|e| format!("解压 APKINDEX.tar.gz 失败: {}", e))?;
@@ -1925,6 +2968,8 @@ fn parse_apkindex(text: &str, repo: &str, pkgs: &mut HashMap<String, ApkEntry>, 
 fn try_bundle_offline_apks(
     base_iso_path: &Path,
     mirror_id: &str,
+    slim_image: bool,
+    include_fallback_grub: bool,
     app: Option<&tauri::AppHandle>,
 ) -> Vec<(String, Vec<u8>)> {
     let mut collected = Vec::new();
@@ -1937,7 +2982,7 @@ fn try_bundle_offline_apks(
         Err(_) => return collected,
     };
 
-    // Detect Alpine branch (e.g., 3.21.0 -> v3.21)
+    // Detect Alpine branch from /.alpine-release (handles both "3.21.0" and "alpine-virt-3.25.1 261215")
     let branch = parsed
         .entries
         .iter()
@@ -1945,10 +2990,24 @@ fn try_bundle_offline_apks(
         .and_then(|e| read_iso_file_bytes(&mut f, e, 256).ok())
         .and_then(|b| {
             let s = String::from_utf8_lossy(&b);
-            let mut parts = s.trim().split('.');
-            let maj = parts.next()?;
-            let min = parts.next()?;
-            Some(format!("v{}.{}", maj, min))
+            let first_tok = s.split_whitespace().next().unwrap_or("");
+            // Extract trailing numeric version like "3.25.1" from "alpine-virt-3.25.1"
+            let ver_tok = first_tok
+                .rsplit('-')
+                .find(|seg| seg.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+                .unwrap_or(first_tok);
+            let mut parts = ver_tok.split('.');
+            let maj = parts.next()?.trim();
+            let min = parts.next()?.trim();
+            if maj.chars().all(|c| c.is_ascii_digit())
+                && !maj.is_empty()
+                && min.chars().all(|c| c.is_ascii_digit())
+                && !min.is_empty()
+            {
+                Some(format!("v{}.{}", maj, min))
+            } else {
+                None
+            }
         })
         .unwrap_or_else(|| "latest-stable".to_string());
 
@@ -1959,49 +3018,102 @@ fn try_bundle_offline_apks(
         .filter_map(|e| e.path.rsplit('/').next().map(|s| s.to_lowercase()))
         .collect();
 
+    // Extract base package names already present on the base ISO (e.g. "busybox-1.38.0-r9.apk" -> "busybox")
+    // so we never bundle conflicting newer versions (like busybox-r13 breaking busybox-openrc=r9!).
+    let existing_pkg_names: HashSet<String> = existing_apks
+        .iter()
+        .filter_map(|fname| {
+            let stem = fname.strip_suffix(".apk")?;
+            let bytes = stem.as_bytes();
+            for i in 1..bytes.len().saturating_sub(1) {
+                if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+                    return Some(stem[..i].to_string());
+                }
+            }
+            None
+        })
+        .collect();
+
     let cache_dir = match crate::storage::app_data_dir() {
         Ok(d) => d.join("iso_cache").join(format!("apks_{}", branch)),
         Err(_) => return collected,
     };
     let _ = fs::create_dir_all(&cache_dir);
 
-    let base_url = mirror_base_url(mirror_id);
+    let candidates = mirror_candidate_urls(mirror_id);
+    let mut base_url = candidates[0];
     let mut pkgs: HashMap<String, ApkEntry> = HashMap::new();
     let mut provides: HashMap<String, String> = HashMap::new();
 
-    for repo in ["main", "community"] {
-        let idx_path = cache_dir.join(format!("APKINDEX_{}.tar.gz", repo));
-        if !idx_path.exists() {
-            let url = format!("{}/{}/{}/x86_64/APKINDEX.tar.gz", base_url, branch, repo);
-            let _ = curl_download_file(&url, &idx_path);
-        }
-        if let Ok(bytes) = fs::read(&idx_path) {
-            if let Ok(text) = extract_apkindex_text(&bytes) {
-                parse_apkindex(&text, repo, &mut pkgs, &mut provides);
+    for (attempt, cand) in candidates.iter().enumerate() {
+        pkgs.clear();
+        provides.clear();
+        let mut ok_main = false;
+        for repo in ["main", "community"] {
+            let idx_path = cache_dir.join(format!("APKINDEX_{}.tar.gz", repo));
+            if attempt > 0 || !idx_path.exists() {
+                let url = format!("{}/{}/{}/x86_64/APKINDEX.tar.gz", cand, branch, repo);
+                let _ = curl_download_file(&url, &idx_path);
             }
+            if let Ok(bytes) = fs::read(&idx_path) {
+                if let Ok(text) = extract_apkindex_text(&bytes) {
+                    parse_apkindex(&text, repo, &mut pkgs, &mut provides);
+                    if repo == "main" {
+                        ok_main = true;
+                    }
+                }
+            }
+        }
+        if ok_main && !pkgs.is_empty() {
+            base_url = *cand;
+            break;
         }
     }
     if pkgs.is_empty() {
         return collected;
     }
 
-    let wanted_roots = [
-        "avahi",
-        "parted",
-        "e2fsprogs",
-        "dosfstools",
-        "xfsprogs",
-        "grub",
-        "grub-bios",
-        "grub-efi",
-        "efibootmgr",
-        "squashfs-tools",
-        "kexec-tools",
-        "lsblk",
-        "nbd-client",
-        "socat",
-        "cpio",
-    ];
+    let mut wanted_roots: Vec<&str> = if slim_image {
+        vec![
+            "dropbear",
+            "sfdisk",
+            "avahi",
+            "e2fsprogs",
+            "dosfstools",
+            "xfsprogs",
+            "ntfs-3g-progs",
+            "wimlib",
+            "efibootmgr",
+            "squashfs-tools",
+            "kexec-tools",
+            "lsblk",
+            "nbd-client",
+            "socat",
+            "cpio",
+        ]
+    } else {
+        vec![
+            "openssh",
+            "avahi",
+            "parted",
+            "sfdisk",
+            "e2fsprogs",
+            "dosfstools",
+            "xfsprogs",
+            "ntfs-3g-progs",
+            "wimlib",
+            "efibootmgr",
+            "squashfs-tools",
+            "kexec-tools",
+            "lsblk",
+            "nbd-client",
+            "socat",
+            "cpio",
+        ]
+    };
+    if include_fallback_grub || !slim_image {
+        wanted_roots.extend(["grub", "grub-bios", "grub-efi"]);
+    }
     let mut queue: VecDeque<String> = wanted_roots.iter().map(|s| (*s).to_string()).collect();
     let mut resolved: HashSet<String> = HashSet::new();
 
@@ -2014,7 +3126,7 @@ fn try_bundle_offline_apks(
             .next()
             .unwrap_or(&dep_raw)
             .trim();
-        if dep.is_empty() {
+        if dep.is_empty() || dep == "/bin/sh" || dep == "sh" || dep == "busybox" || dep == "busybox-binsh" || dep == "bash-binsh" {
             continue;
         }
         let pkg_name = if pkgs.contains_key(dep) {
@@ -2024,6 +3136,13 @@ fn try_bundle_offline_apks(
         } else {
             continue;
         };
+        let pkg_lc = pkg_name.to_lowercase();
+        if pkg_lc == "busybox" || pkg_lc == "busybox-binsh" || pkg_lc == "bash-binsh" || pkg_lc == "bash" {
+            continue;
+        }
+        if existing_pkg_names.contains(&pkg_lc) && !wanted_roots.contains(&pkg_name.as_str()) {
+            continue;
+        }
         if !resolved.insert(pkg_name.clone()) {
             continue;
         }
@@ -2049,7 +3168,20 @@ fn try_bundle_offline_apks(
                 "{}/{}/{}/x86_64/{}",
                 base_url, branch, entry.repo, fname
             );
-            let _ = curl_download_file(&url, &dest);
+            if curl_download_file(&url, &dest).is_err() {
+                for fallback in &candidates {
+                    if *fallback == base_url {
+                        continue;
+                    }
+                    let fb_url = format!(
+                        "{}/{}/{}/x86_64/{}",
+                        fallback, branch, entry.repo, fname
+                    );
+                    if curl_download_file(&fb_url, &dest).is_ok() {
+                        break;
+                    }
+                }
+            }
         }
         if let Ok(bytes) = fs::read(&dest) {
             collected.push((fname, bytes));
@@ -2123,9 +3255,15 @@ fn build_minimal_live_iso_blocking(
         download_or_get_cached_alpine_iso(&req.base_source, &req.mirror_id, app)?
     };
 
-    // 3. Optionally download & bundle offline APKs (avahi, parted, grub, e2fsprogs, kexec, etc.)
+    // 3. Optionally download & bundle offline APKs (slim: dropbear + sfdisk + ntfs-3g + wimlib + efibootmgr; optional fallback GRUB)
     let extra_apks = if req.bundle_offline_apks {
-        try_bundle_offline_apks(&base_iso_path, &req.mirror_id, app)
+        try_bundle_offline_apks(
+            &base_iso_path,
+            &req.mirror_id,
+            req.slim_image,
+            req.include_fallback_grub,
+            app,
+        )
     } else {
         Vec::new()
     };
@@ -2163,19 +3301,25 @@ fn build_minimal_live_iso_blocking(
         ),
     );
     let out_path = PathBuf::from(req.output_iso_path.trim());
-    let (size_bytes, sha256) = repack_minimal_live_iso(
+    let (size_bytes, sha256) = repack_minimal_live_iso_with_opts(
         &base_iso_path,
         &out_path,
         apkovl_gz,
         &extra_apks,
         &payload_paths,
         "LINUX_INIT_LIVE",
+        req.slim_image,
     )?;
 
     let summary = format!(
-        "引导镜像已生成：{}（{:.1} MB，离线包 {} 个，内嵌系统 ISO {} 个）",
+        "引导镜像已生成：{}（{:.1} MB，{}，离线包 {} 个，内嵌系统 ISO {} 个）",
         out_path.display(),
         size_bytes as f64 / (1024.0 * 1024.0),
+        if req.slim_image {
+            "无损瘦身 Dropbear+sfdisk"
+        } else {
+            "完整标准包"
+        },
         extra_apks.len(),
         payload_paths.len()
     );

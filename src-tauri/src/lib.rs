@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 pub struct AppState {
     pub tabs: Arc<Mutex<HashMap<String, TabSessionEntry>>>,
     pub tunnels: Arc<Mutex<HashMap<String, ssh::tunnel_iso::ActiveTunnelMount>>>,
+    pub netboot: Arc<ops::netboot::NetbootManager>,
     pub batch_cancel: Arc<AtomicBool>,
 }
 
@@ -24,6 +25,7 @@ impl Default for AppState {
         Self {
             tabs: Arc::new(Mutex::new(HashMap::new())),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
+            netboot: Arc::new(ops::netboot::NetbootManager::default()),
             batch_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -568,6 +570,18 @@ async fn discover_lan_mdns_hosts(
 }
 
 #[tauri::command]
+async fn discover_l2_hosts(timeout_ms: Option<u64>) -> Result<L2DiscoveryReport, String> {
+    ops::mdns_discover::discover_l2_and_lan_hosts(timeout_ms.unwrap_or(2200)).await
+}
+
+#[tauri::command]
+async fn assign_l2_temp_ip(req: L2TempIpReq) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || ops::l2_discover::assign_l2_temp_ip(&req))
+        .await
+        .map_err(|e| format!("二层临时设 IP 线程异常: {}", e))?
+}
+
+#[tauri::command]
 async fn scan_tab_vlans(
     tab_id: String,
     nic_name: String,
@@ -767,6 +781,14 @@ async fn execute_tab_bare_metal_install(
             boot_bios: true,
             boot_uefi: true,
             detail: "内嵌 ISO".into(),
+            os_family: if emb_path.to_lowercase().contains("win") {
+                "windows".into()
+            } else if emb_path.to_lowercase().contains("esxi") {
+                "esxi".into()
+            } else {
+                "linux".into()
+            },
+            editions: Vec::new(),
         };
         (info, "/mnt/linux-init-iso".to_string())
     } else {
@@ -786,7 +808,7 @@ async fn execute_tab_bare_metal_install(
         app: app.clone(),
         tab_id: tab_id.clone(),
     };
-    TAB_LOG_CTX
+    let res = TAB_LOG_CTX
         .scope(ctx, async {
             ops::os_install::execute_bare_metal_install(
                 &entry.session,
@@ -799,7 +821,87 @@ async fn execute_tab_bare_metal_install(
             .await
             .map_err(|e| format!("{:#}", e))
         })
+        .await?;
+    // Auto-register provisioned UUID / primary MAC to prevent PXE/HTTP Boot infinite reinstall loop
+    if !entry.probe.system_uuid.is_empty() {
+        state.netboot.mark_provisioned(&entry.probe.system_uuid).await;
+    }
+    if let Some(mac) = entry.probe.nics.iter().find(|n| n.is_primary).map(|n| n.mac.as_str()).filter(|s| !s.is_empty()) {
+        state.netboot.mark_provisioned(mac).await;
+    }
+    Ok(res)
+}
+
+// ==================== Phase 2: ProxyDHCP + UEFI HTTP Boot / iPXE Netboot Commands ====================
+
+#[tauri::command]
+fn list_netboot_nics() -> Vec<LocalNicCandidate> {
+    ops::netboot::list_local_netboot_nics()
+}
+
+#[tauri::command]
+async fn get_netboot_status(state: tauri::State<'_, AppState>) -> Result<NetbootStatus, String> {
+    Ok(state.netboot.status().await)
+}
+
+#[tauri::command]
+async fn start_netboot_server(
+    req: NetbootStartReq,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetbootStatus, String> {
+    state.netboot.start(req, Some(app)).await
+}
+
+#[tauri::command]
+async fn stop_netboot_server(state: tauri::State<'_, AppState>) -> Result<NetbootStatus, String> {
+    Ok(state.netboot.stop().await)
+}
+
+#[tauri::command]
+async fn download_netboot_chainloaders(
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let dir = state.netboot.inner.read().await.tftp_root.clone();
+    tokio::task::spawn_blocking(move || ops::netboot::download_ipxe_chainloaders(&dir))
         .await
+        .map_err(|e| format!("下载引导链线程异常: {}", e))?
+}
+
+#[tauri::command]
+async fn register_netboot_iso_share(
+    iso_path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetbootShareEntry, String> {
+    let (entry, _) = state.netboot.register_iso_share(&iso_path, HashMap::new()).await?;
+    Ok(entry)
+}
+
+#[tauri::command]
+async fn remove_netboot_iso_share(
+    token: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetbootStatus, String> {
+    state.netboot.remove_iso_share(&token).await;
+    Ok(state.netboot.status().await)
+}
+
+#[tauri::command]
+async fn mark_netboot_host_provisioned(
+    host_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetbootStatus, String> {
+    state.netboot.mark_provisioned(&host_id).await;
+    Ok(state.netboot.status().await)
+}
+
+#[tauri::command]
+async fn unmark_netboot_host_provisioned(
+    host_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetbootStatus, String> {
+    state.netboot.unmark_provisioned(&host_id).await;
+    Ok(state.netboot.status().await)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -842,6 +944,8 @@ pub fn run() {
             cancel_multi_host_batch,
             export_batch_report_csv,
             discover_lan_mdns_hosts,
+            discover_l2_hosts,
+            assign_l2_temp_ip,
             scan_tab_vlans,
             inspect_local_iso_file,
             build_minimal_live_iso,
@@ -849,6 +953,15 @@ pub fn run() {
             unmount_tab_tunnel_iso,
             get_tab_tunnel_iso_status,
             execute_tab_bare_metal_install,
+            list_netboot_nics,
+            get_netboot_status,
+            start_netboot_server,
+            stop_netboot_server,
+            download_netboot_chainloaders,
+            register_netboot_iso_share,
+            remove_netboot_iso_share,
+            mark_netboot_host_provisioned,
+            unmark_netboot_host_provisioned,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -2298,6 +2411,8 @@ WICKED_ACTIVE=active
             enable_mdns: true,
             bundle_offline_apks: false,
             embedded_payload_isos: vec![],
+            slim_image: false,
+            include_fallback_grub: false,
         };
         let apkovl =
             ops::live_iso_builder::build_apkovl_tar_gz(&build_req, build_req.inject_ssh_public_key.as_deref()).unwrap();
@@ -2372,7 +2487,7 @@ WICKED_ACTIVE=active
         assert_eq!(client.read_u32().await.unwrap(), 12);
         assert_eq!(client.read_u16().await.unwrap(), 0); // INFO_EXPORT
         assert_eq!(client.read_u64().await.unwrap(), 4096);
-        assert_eq!(client.read_u16().await.unwrap(), 0x0003); // HAS_FLAGS | READ_ONLY
+        assert_eq!(client.read_u16().await.unwrap(), 0x0103); // HAS_FLAGS | READ_ONLY | CAN_MULTI_CONN
 
         assert_eq!(client.read_u64().await.unwrap(), 0x0003_e889_0455_65a9);
         assert_eq!(client.read_u32().await.unwrap(), 7);
@@ -2459,6 +2574,8 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             boot_bios: true,
             boot_uefi: true,
             detail: String::new(),
+            os_family: "linux".into(),
+            editions: Vec::new(),
         };
         let req = BareMetalInstallReq {
             iso_source: "tunnel".into(),
@@ -2474,6 +2591,19 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             apply_init_plan: false,
             init_plan: None,
             auto_reboot: true,
+            use_kexec: false,
+            windows_edition_index: None,
+            admin_password: None,
+            target_hostname: None,
+            enable_rdp: false,
+            enable_ssh_on_target: false,
+            inject_ssh_pubkey: None,
+            virtio_driver_dir: None,
+            bypass_win11_checks: false,
+            static_ip_cidr: None,
+            static_gateway: None,
+            static_dns: Vec::new(),
+            transport_prefer_http: false,
         };
         let bundle = ops::os_install::build_chroot_init_bundle(&inspected, &probe, None, Some(105), None).unwrap();
         assert!(bundle.contains("8021q"));
@@ -2487,5 +2617,979 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
         assert!(script.contains("grub-install --target=x86_64-efi"));
         assert!(script.contains("unsquashfs"));
         assert!(script.contains("chroot /mnt/os_target"));
+    }
+
+    // ==================== Phase 1 Simulated Acceptance Test Suite ====================
+
+    #[test]
+    fn test_phase1_iso_lossless_slimming_and_dropbear_smbios_apkovl() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let tmp_dir = std::env::temp_dir().join(format!("linit_p1_slim_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let base_iso = tmp_dir.join("alpine-base.iso");
+        let full_iso = tmp_dir.join("full.iso");
+        let slim_iso = tmp_dir.join("slim.iso");
+
+        // Helper to write a minimal valid ISO9660 with Rock Ridge entries across nested dirs
+        let mk_rec = |lba: u32, sz: u32, is_dir: bool, id: &[u8], rr: &str| -> Vec<u8> {
+            let mut su = Vec::new();
+            if !rr.is_empty() {
+                su.push(b'N');
+                su.push(b'M');
+                su.push((5 + rr.len()) as u8);
+                su.push(1);
+                su.push(0);
+                su.extend_from_slice(rr.as_bytes());
+            }
+            let pad = if id.len() % 2 == 0 { 1 } else { 0 };
+            let mut rlen = 33 + id.len() + pad + su.len();
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            let mut b = vec![0u8; rlen];
+            b[0] = rlen as u8;
+            b[2..6].copy_from_slice(&lba.to_le_bytes());
+            b[10..14].copy_from_slice(&sz.to_le_bytes());
+            if is_dir {
+                b[25] = 0x02;
+            }
+            b[32] = id.len() as u8;
+            b[33..33 + id.len()].copy_from_slice(id);
+            let so = 33 + id.len() + pad;
+            b[so..so + su.len()].copy_from_slice(&su);
+            b
+        };
+
+        // Reserve:
+        // 16: PVD, 17: Boot rec, 18: VDST, 19: Boot cat
+        // 20: root dir, 21: /boot dir, 22: /apks dir, 23: /apks/x86_64 dir
+        let mut cur_lba = 24u32;
+        let mut alloc = |sz: usize| -> u32 {
+            let lba = cur_lba;
+            let secs = ((sz + 2047) / 2048).max(1) as u32;
+            cur_lba += secs;
+            lba
+        };
+
+        let rel_lba = alloc(6);
+        let iso_bin_lba = alloc(128);
+        let vmlinuz_lba = alloc(4096);
+        let modloop_lba = alloc(4096);
+        let sysmap_sz = 5 * 1024 * 1024;
+        let sysmap_lba = alloc(sysmap_sz);
+        let lvirt_sz = 14 * 1024 * 1024;
+        let lvirt_lba = alloc(lvirt_sz);
+        let wpa_sz = 2 * 1024 * 1024;
+        let wpa_lba = alloc(wpa_sz);
+        let ossh_sz = 2 * 1024 * 1024;
+        let ossh_lba = alloc(ossh_sz);
+        let abase_lba = alloc(4096);
+
+        let mut img = vec![0u8; cur_lba as usize * 2048];
+        // PVD
+        img[16 * 2048] = 1;
+        img[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        img[16 * 2048 + 40..16 * 2048 + 51].copy_from_slice(b"ALPINE_VIRT");
+        img[16 * 2048 + 156 + 2..16 * 2048 + 156 + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        // Boot record & VDST & Boot catalog
+        img[17 * 2048 + 1..17 * 2048 + 6].copy_from_slice(b"CD001");
+        img[17 * 2048 + 7..17 * 2048 + 30].copy_from_slice(b"EL TORITO SPECIFICATION");
+        img[17 * 2048 + 71..17 * 2048 + 75].copy_from_slice(&19u32.to_le_bytes());
+        img[18 * 2048] = 255;
+        img[18 * 2048 + 1..18 * 2048 + 6].copy_from_slice(b"CD001");
+        img[19 * 2048] = 1;
+        img[19 * 2048 + 30] = 0x55;
+        img[19 * 2048 + 31] = 0xAA;
+        img[19 * 2048 + 32] = 0x88;
+        img[19 * 2048 + 38..19 * 2048 + 40].copy_from_slice(&4u16.to_le_bytes());
+        img[19 * 2048 + 40..19 * 2048 + 44].copy_from_slice(&iso_bin_lba.to_le_bytes());
+
+        let write_dir = |buf: &mut [u8], sector: u32, recs: Vec<Vec<u8>>| {
+            let mut pos = sector as usize * 2048;
+            for r in recs {
+                buf[pos..pos + r.len()].copy_from_slice(&r);
+                pos += r.len();
+            }
+        };
+
+        write_dir(
+            &mut img,
+            20,
+            vec![
+                mk_rec(rel_lba, 6, false, b"ALPINE.;1", ".alpine-release"),
+                mk_rec(iso_bin_lba, 128, false, b"ISOLINUX.BIN;1", "isolinux.bin"),
+                mk_rec(21, 2048, true, b"BOOT", "boot"),
+                mk_rec(22, 2048, true, b"APKS", "apks"),
+            ],
+        );
+        write_dir(
+            &mut img,
+            21,
+            vec![
+                mk_rec(vmlinuz_lba, 4096, false, b"VMLINUZ_VIRT;1", "vmlinuz-virt"),
+                mk_rec(modloop_lba, 4096, false, b"MODLOOP_VIRT;1", "modloop-virt"),
+                mk_rec(sysmap_lba, sysmap_sz as u32, false, b"SYSTEM_MAP;1", "System.map-virt"),
+            ],
+        );
+        write_dir(&mut img, 22, vec![mk_rec(23, 2048, true, b"X86_64", "x86_64")]);
+        write_dir(
+            &mut img,
+            23,
+            vec![
+                mk_rec(lvirt_lba, lvirt_sz as u32, false, b"LINUX_VIRT.APK;1", "linux-virt-6.12.1.apk"),
+                mk_rec(wpa_lba, wpa_sz as u32, false, b"WPA.APK;1", "wpa_supplicant-2.10.apk"),
+                mk_rec(ossh_lba, ossh_sz as u32, false, b"OPENSSH.APK;1", "openssh-server-9.9.apk"),
+                mk_rec(abase_lba, 4096, false, b"ALPINE_BASE.APK;1", "alpine-base-3.21.apk"),
+            ],
+        );
+        img[rel_lba as usize * 2048..rel_lba as usize * 2048 + 6].copy_from_slice(b"3.21.0");
+        std::fs::write(&base_iso, &img).unwrap();
+
+        let build_req = LiveIsoBuildReq {
+            base_source: "local_file".into(),
+            mirror_id: "tuna".into(),
+            local_base_iso_path: Some(base_iso.to_string_lossy().to_string()),
+            output_iso_path: slim_iso.to_string_lossy().to_string(),
+            root_password: "test".into(),
+            inject_ssh_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISlim test@win".into()),
+            private_key_path_for_pub: None,
+            passphrase: None,
+            hostname_prefix: "live-slim".into(),
+            enable_vlan_scan: true,
+            vlan_scan_max: 4094,
+            enable_mdns: true,
+            bundle_offline_apks: false,
+            embedded_payload_isos: vec![],
+            slim_image: true,
+            include_fallback_grub: false,
+        };
+        let apkovl =
+            ops::live_iso_builder::build_apkovl_tar_gz(&build_req, build_req.inject_ssh_public_key.as_deref()).unwrap();
+
+        // Check Dropbear + SMBIOS SN/UUID + diskless HTTP manifest support inside apkovl
+        let mut gz = GzDecoder::new(&apkovl[..]);
+        let mut tar_raw = Vec::new();
+        gz.read_to_end(&mut tar_raw).unwrap();
+        let tar_str = String::from_utf8_lossy(&tar_raw);
+        assert!(tar_str.contains("dropbear -R -W 4194304 -p 22"));
+        assert!(tar_str.contains("product_serial"));
+        assert!(tar_str.contains("product_uuid"));
+        assert!(tar_str.contains("apk-manifest.txt"));
+        assert!(tar_str.contains("etc/dropbear/"));
+
+        let fake_dropbear = vec![("dropbear-2024.86-r0.apk".to_string(), vec![1u8; 4096])];
+        let (full_sz, _) = ops::live_iso_builder::repack_minimal_live_iso_with_opts(
+            &base_iso,
+            &full_iso,
+            apkovl.clone(),
+            &fake_dropbear,
+            &[],
+            "LINUX_INIT_LIVE",
+            false,
+        )
+        .unwrap();
+        let (slim_sz, _) = ops::live_iso_builder::repack_minimal_live_iso_with_opts(
+            &base_iso,
+            &slim_iso,
+            apkovl,
+            &fake_dropbear,
+            &[],
+            "LINUX_INIT_LIVE",
+            true,
+        )
+        .unwrap();
+
+        // Must save > 20 MB by dropping System.map + linux-virt APK + wpa_supplicant + openssh!
+        assert!(full_sz > slim_sz + 20 * 1024 * 1024);
+
+        let parsed = ops::live_iso_builder::parse_iso_structure(&slim_iso).unwrap();
+        assert!(!parsed.entries.iter().any(|e| e.path.contains("System.map")));
+        assert!(!parsed.entries.iter().any(|e| e.path.contains("linux-virt-")));
+        assert!(!parsed.entries.iter().any(|e| e.path.contains("wpa_supplicant")));
+        assert!(!parsed.entries.iter().any(|e| e.path.contains("openssh-server")));
+        assert!(parsed.entries.iter().any(|e| e.path == "/boot/vmlinuz-virt"));
+        assert!(parsed.entries.iter().any(|e| e.path == "/boot/modloop-virt"));
+        assert!(parsed.entries.iter().any(|e| e.path.contains("dropbear-2024.86")));
+        assert!(parsed.entries.iter().any(|e| e.path.contains("alpine-base-3.21")));
+        assert!(parsed.bios_boot_lba.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_phase1_pure_rust_wim_xml_parser_and_windows_autounattend() {
+        let tmp_dir = std::env::temp_dir().join(format!("linit_p1_win_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let win_iso = tmp_dir.join("win-server-2022.iso");
+
+        // Build synthetic MSWIM binary header + UTF-16LE BOM XML
+        let xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows Server 2022 SERVERSTANDARD</NAME><DISPLAYNAME>Windows Server 2022 Standard</DISPLAYNAME><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></IMAGE><IMAGE INDEX="2"><NAME>Windows Server 2022 SERVERDATACENTER</NAME><DISPLAYNAME>Windows Server 2022 Datacenter</DISPLAYNAME><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></IMAGE></WIM>"#;
+        let mut xml_u16 = vec![0xFFu8, 0xFEu8];
+        for cu in xml.encode_utf16() {
+            xml_u16.extend_from_slice(&cu.to_le_bytes());
+        }
+        let mut wim = vec![0u8; 256 + xml_u16.len()];
+        wim[0..8].copy_from_slice(b"MSWIM\0\0\0");
+        wim[44..48].copy_from_slice(&2u32.to_le_bytes());
+        let xml_sz_field = (xml_u16.len() as u64) | (0x02u64 << 56);
+        wim[72..80].copy_from_slice(&xml_sz_field.to_le_bytes());
+        wim[80..88].copy_from_slice(&256u64.to_le_bytes());
+        wim[256..].copy_from_slice(&xml_u16);
+
+        let mk_rec = |lba: u32, sz: u32, is_dir: bool, id: &[u8], rr: &str| -> Vec<u8> {
+            let mut su = vec![b'N', b'M', (5 + rr.len()) as u8, 1, 0];
+            su.extend_from_slice(rr.as_bytes());
+            let pad = if id.len() % 2 == 0 { 1 } else { 0 };
+            let mut rlen = 33 + id.len() + pad + su.len();
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            let mut b = vec![0u8; rlen];
+            b[0] = rlen as u8;
+            b[2..6].copy_from_slice(&lba.to_le_bytes());
+            b[10..14].copy_from_slice(&sz.to_le_bytes());
+            if is_dir {
+                b[25] = 0x02;
+            }
+            b[32] = id.len() as u8;
+            b[33..33 + id.len()].copy_from_slice(id);
+            let so = 33 + id.len() + pad;
+            b[so..so + su.len()].copy_from_slice(&su);
+            b
+        };
+
+        let mut img = vec![0u8; 25 * 2048];
+        img[16 * 2048] = 1;
+        img[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        img[16 * 2048 + 40..16 * 2048 + 56].copy_from_slice(b"WIN_SERVER_2022 ");
+        img[16 * 2048 + 156 + 2..16 * 2048 + 156 + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        img[18 * 2048] = 255;
+        img[18 * 2048 + 1..18 * 2048 + 6].copy_from_slice(b"CD001");
+
+        let r_src = mk_rec(21, 2048, true, b"SOURCES", "sources");
+        img[20 * 2048..20 * 2048 + r_src.len()].copy_from_slice(&r_src);
+        let r_wim = mk_rec(22, wim.len() as u32, false, b"INSTALL.WIM;1", "install.wim");
+        img[21 * 2048..21 * 2048 + r_wim.len()].copy_from_slice(&r_wim);
+        img[22 * 2048..22 * 2048 + wim.len()].copy_from_slice(&wim);
+        std::fs::write(&win_iso, &img).unwrap();
+
+        let inspected = ops::live_iso_builder::inspect_local_iso(&win_iso).unwrap();
+        assert_eq!(inspected.os_family, "windows");
+        assert_eq!(inspected.installer_engine, "windows_unattend");
+        assert_eq!(inspected.editions.len(), 2);
+        assert_eq!(inspected.editions[0].display_name, "Windows Server 2022 Standard");
+        assert_eq!(inspected.editions[1].index, 2);
+
+        let req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: Some("win.iso".into()),
+            embedded_iso_path: None,
+            target_disk: "/dev/nvme0n1".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 0,
+            root_size_percent: 100,
+            data_mountpoint: "/data".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: Some(120),
+            apply_init_plan: false,
+            init_plan: None,
+            auto_reboot: true,
+            use_kexec: false,
+            windows_edition_index: Some(2),
+            admin_password: Some("WinTest@2026!".into()),
+            target_hostname: Some("WIN-NODE-01".into()),
+            enable_rdp: true,
+            enable_ssh_on_target: true,
+            inject_ssh_pubkey: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWin win@admin".into()),
+            virtio_driver_dir: Some("C:\\virtio".into()),
+            bypass_win11_checks: true,
+            static_ip_cidr: Some("10.10.120.15/24".into()),
+            static_gateway: Some("10.10.120.1".into()),
+            static_dns: vec!["223.5.5.5".into()],
+            transport_prefer_http: true,
+        };
+        let (unattend, ps1) = ops::os_install::build_windows_autounattend_xml(
+            &req,
+            &inspected,
+            0,
+            req.inject_ssh_pubkey.as_deref(),
+            Some("http://10.10.120.2:18080/api/complete?uuid=u1"),
+        )
+        .unwrap();
+        assert!(unattend.contains("<Value>2</Value>"));
+        assert!(unattend.contains("BypassTPMCheck"));
+        assert!(unattend.contains("$WinPE$Driver$"));
+        assert!(unattend.contains("<ComputerName>WIN-NODE-01</ComputerName>"));
+        assert!(ps1.contains("VlanID"));
+        assert!(ps1.contains("120"));
+        assert!(ps1.contains("fDenyTSConnections"));
+        assert!(ps1.contains("3389"));
+        assert!(ps1.contains("administrators_authorized_keys"));
+        assert!(ps1.contains("*S-1-5-32-544:(F)"));
+        assert!(ps1.contains("Resize-Partition"));
+        assert!(ps1.contains("WIN_STAGE"));
+        assert!(ps1.contains("/api/complete?uuid=u1"));
+
+        let probe = mock_ubuntu_arm_probe();
+        let script = ops::os_install::build_windows_install_script(
+            &probe,
+            &req,
+            "/mnt/linux-init-iso",
+            &unattend,
+            &ps1,
+            Some("/tmp/winpe-drivers.tar.gz"),
+        )
+        .unwrap();
+        assert!(script.contains("wimlib-imagex split"));
+        assert!(script.contains("mkfs.ntfs"));
+        assert!(script.contains("efibootmgr -n"));
+        assert!(script.contains("$WinPE$Driver$"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_phase1_esxi_iso_detect_boot_cfg_and_single_disk_ks() {
+        let tmp_dir = std::env::temp_dir().join(format!("linit_p1_esxi_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let esxi_iso = tmp_dir.join("VMware-ESXi-8.0.iso");
+
+        let boot_cfg = "bootstate=0\ntitle=Loading ESXi 8.0 U3 Installer\nkernel=/b.b00\nkernelopt=runweasel cdromBoot\nmodules=/jumpstrt.gz --- /useropts.gz --- /s.vgz\nbuild=8.0.3\n";
+        let mk_rec = |lba: u32, sz: u32, id: &[u8], rr: &str| -> Vec<u8> {
+            let mut su = vec![b'N', b'M', (5 + rr.len()) as u8, 1, 0];
+            su.extend_from_slice(rr.as_bytes());
+            let pad = if id.len() % 2 == 0 { 1 } else { 0 };
+            let mut rlen = 33 + id.len() + pad + su.len();
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            let mut b = vec![0u8; rlen];
+            b[0] = rlen as u8;
+            b[2..6].copy_from_slice(&lba.to_le_bytes());
+            b[10..14].copy_from_slice(&sz.to_le_bytes());
+            b[32] = id.len() as u8;
+            b[33..33 + id.len()].copy_from_slice(id);
+            let so = 33 + id.len() + pad;
+            b[so..so + su.len()].copy_from_slice(&su);
+            b
+        };
+        let mut img = vec![0u8; 24 * 2048];
+        img[16 * 2048] = 1;
+        img[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        img[16 * 2048 + 40..16 * 2048 + 48].copy_from_slice(b"ESXI-8.0");
+        img[16 * 2048 + 156 + 2..16 * 2048 + 156 + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        img[18 * 2048] = 255;
+        img[18 * 2048 + 1..18 * 2048 + 6].copy_from_slice(b"CD001");
+        let mut pos = 20 * 2048;
+        let r1 = mk_rec(21, boot_cfg.len() as u32, b"BOOT.CFG;1", "boot.cfg");
+        img[pos..pos + r1.len()].copy_from_slice(&r1);
+        pos += r1.len();
+        let r2 = mk_rec(22, 32, b"B.B00;1", "b.b00");
+        img[pos..pos + r2.len()].copy_from_slice(&r2);
+        img[21 * 2048..21 * 2048 + boot_cfg.len()].copy_from_slice(boot_cfg.as_bytes());
+        std::fs::write(&esxi_iso, &img).unwrap();
+
+        let inspected = ops::live_iso_builder::inspect_local_iso(&esxi_iso).unwrap();
+        assert_eq!(inspected.os_family, "esxi");
+        assert_eq!(inspected.installer_engine, "esxi_kickstart");
+        assert!(inspected.distro_pretty_name.contains("ESXi 8.0"));
+
+        let rewritten = ops::os_install::build_esxi_boot_cfg(
+            boot_cfg,
+            Some("http://192.168.10.2:18080/iso/tok1"),
+            "ks=http://192.168.10.2:18080/iso/tok1/ks.cfg",
+            true,
+        );
+        assert!(rewritten.contains("kernel=b.b00"));
+        assert!(!rewritten.contains("kernel=/"));
+        assert!(!rewritten.contains(" --- /"));
+        assert!(rewritten.contains("prefix=http://192.168.10.2:18080/iso/tok1"));
+        assert!(rewritten.contains("ks_init.tgz"));
+
+        let req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: Some("esxi.iso".into()),
+            embedded_iso_path: None,
+            target_disk: "/dev/sda".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 0,
+            root_size_percent: 100,
+            data_mountpoint: "/data".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: Some(305),
+            apply_init_plan: false,
+            init_plan: None,
+            auto_reboot: true,
+            use_kexec: false,
+            windows_edition_index: None,
+            admin_password: Some("EsxiRoot@2026!".into()),
+            target_hostname: Some("esxi-01.lab".into()),
+            enable_rdp: false,
+            enable_ssh_on_target: true,
+            inject_ssh_pubkey: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEsxi esxi@ops".into()),
+            virtio_driver_dir: None,
+            bypass_win11_checks: false,
+            static_ip_cidr: Some("10.0.30.10/24".into()),
+            static_gateway: Some("10.0.30.1".into()),
+            static_dns: vec!["223.5.5.5".into()],
+            transport_prefer_http: true,
+        };
+        let ks = ops::os_install::build_esxi_ks_cfg(&req, req.inject_ssh_pubkey.as_deref(), true, None);
+        assert!(ks.contains("%pre --interpreter=busybox"));
+        assert!(ks.contains("partedUtil mklabel"));
+        assert!(ks.contains("--vlanid=305"));
+        assert!(ks.contains("vim-cmd hostsvc/enable_ssh"));
+        assert!(ks.contains("/etc/ssh/keys-root/authorized_keys"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_phase1_linux_sfdisk_kexec_efibootmgr_and_smbios_probe() {
+        let raw = r#"===SECTION:OS===
+ID=ubuntu
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+===SECTION:BASIC===
+ARCH=x86_64
+HOSTNAME=srv-01
+PRODUCT_SERIAL=DELL-SN-998877
+SYSTEM_UUID=11223344-5566-7788-99aa-bbccddeeff00
+HW_MODEL=Dell Inc. PowerEdge R750
+BOOT_MODE=UEFI
+PRIMARY_NIC_SPEED=10000
+===SECTION:NICS===
+NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
+"#;
+        let p = probe::parse_probe_output(raw, "10.0.0.2", 22, "root", true, true).unwrap();
+        assert_eq!(p.product_serial, "DELL-SN-998877");
+        assert_eq!(p.system_uuid, "11223344-5566-7788-99aa-bbccddeeff00");
+        assert_eq!(p.hardware_model, "Dell Inc. PowerEdge R750");
+        assert_eq!(p.boot_firmware, "UEFI");
+        assert_eq!(p.primary_nic_speed_mbps, Some(10000));
+
+        let inspected = IsoInspectResult {
+            file_path: "ubuntu.iso".into(),
+            file_name: "ubuntu.iso".into(),
+            size_bytes: 2_000_000_000,
+            volume_id: "Ubuntu".into(),
+            distro_id: "ubuntu".into(),
+            distro_pretty_name: "Ubuntu 24.04".into(),
+            arch: "x86_64".into(),
+            installer_engine: "squashfs_direct".into(),
+            squashfs_paths: vec!["/casper/filesystem.squashfs".into()],
+            kernel_path: "/casper/vmlinuz".into(),
+            initrd_path: "/casper/initrd".into(),
+            boot_bios: true,
+            boot_uefi: true,
+            detail: String::new(),
+            os_family: "linux".into(),
+            editions: Vec::new(),
+        };
+        let req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: Some("ubuntu.iso".into()),
+            embedded_iso_path: None,
+            target_disk: "/dev/nvme0n1".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 0,
+            root_size_percent: 100,
+            data_mountpoint: "/data".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: None,
+            apply_init_plan: false,
+            init_plan: None,
+            auto_reboot: true,
+            use_kexec: true,
+            windows_edition_index: None,
+            admin_password: None,
+            target_hostname: None,
+            enable_rdp: false,
+            enable_ssh_on_target: false,
+            inject_ssh_pubkey: None,
+            virtio_driver_dir: None,
+            bypass_win11_checks: false,
+            static_ip_cidr: None,
+            static_gateway: None,
+            static_dns: Vec::new(),
+            transport_prefer_http: false,
+        };
+        let script = ops::os_install::build_squashfs_install_script(
+            &p,
+            &inspected,
+            &req,
+            "/mnt/linux-init-iso",
+            "#!/bin/sh\necho ok",
+        )
+        .unwrap();
+        assert!(script.contains("elif command -v sfdisk"));
+        assert!(script.contains("efibootmgr -c"));
+        assert!(script.contains("kexec -l /tmp/kexec-next/vmlinuz"));
+    }
+
+    // ==================== Phase 2 Simulated Acceptance Test Suite ====================
+
+    #[test]
+    fn test_phase2_proxydhcp_zero_ip_intrusion_and_arch_routing() {
+        let server_ip = std::net::Ipv4Addr::new(192, 168, 10, 2);
+        let mk_dhcp = |opt60: Option<&str>, arch: Option<u16>, is_ipxe: bool| -> Vec<u8> {
+            let mut pkt = vec![0u8; 240];
+            pkt[0] = 1; // BOOTREQUEST
+            pkt[1] = 1; // Ethernet
+            pkt[2] = 6; // MAC len
+            pkt[4..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]); // xid
+            pkt[28..34].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33]);
+            pkt[236..240].copy_from_slice(&[99, 130, 83, 99]); // magic cookie
+            // Option 53: DHCPDISCOVER (1)
+            pkt.extend_from_slice(&[53, 1, 1]);
+            if let Some(vc) = opt60 {
+                pkt.push(60);
+                pkt.push(vc.len() as u8);
+                pkt.extend_from_slice(vc.as_bytes());
+            }
+            if let Some(a) = arch {
+                pkt.extend_from_slice(&[93, 2]);
+                pkt.extend_from_slice(&a.to_be_bytes());
+            }
+            if is_ipxe {
+                pkt.extend_from_slice(&[175, 2, 1, 1]);
+            }
+            pkt.push(255);
+            pkt
+        };
+
+        // (a) Regular laptop DHCP request MUST be silently ignored (0% router conflict!)
+        let laptop = mk_dhcp(Some("MSFT 5.0"), None, false);
+        assert!(ops::netboot::parse_and_build_proxydhcp_reply(&laptop, server_ip, 18080).is_none());
+
+        // (b) UEFI HTTP Boot client -> yiaddr == 0.0.0.0, Option 60 == HTTPClient, HTTP bootfile
+        let uefi_http = mk_dhcp(Some("HTTPClient:Arch:00016:UNDI:003001"), Some(16), false);
+        let (resp_http, ev_http) =
+            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_http, server_ip, 18080).unwrap();
+        assert_eq!(&resp_http[16..20], &[0, 0, 0, 0]);
+        assert_eq!(ev_http.arch, "UEFI HTTP");
+        assert!(String::from_utf8_lossy(&resp_http[108..236]).contains("http://192.168.10.2:18080/boot/efi/ipxe.efi"));
+
+        // (c) UEFI PXE & Legacy BIOS PXE -> yiaddr == 0.0.0.0, Mini-TFTP chainloader
+        let uefi_pxe = mk_dhcp(Some("PXEClient:Arch:00007:UNDI:003016"), Some(7), false);
+        let (resp_uefi, _) =
+            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_pxe, server_ip, 18080).unwrap();
+        assert_eq!(&resp_uefi[16..20], &[0, 0, 0, 0]);
+        assert!(String::from_utf8_lossy(&resp_uefi[108..236]).starts_with("ipxe.efi"));
+
+        let bios_pxe = mk_dhcp(Some("PXEClient:Arch:00000:UNDI:002001"), Some(0), false);
+        let (resp_bios, _) =
+            ops::netboot::parse_and_build_proxydhcp_reply(&bios_pxe, server_ip, 18080).unwrap();
+        assert_eq!(&resp_bios[16..20], &[0, 0, 0, 0]);
+        assert!(String::from_utf8_lossy(&resp_bios[108..236]).starts_with("undionly.kpxe"));
+
+        // (d) iPXE Option 175 -> yiaddr == 0.0.0.0, dynamic.ipxe URL
+        let ipxe = mk_dhcp(Some("PXEClient:Arch:00007:UNDI:003016"), Some(7), true);
+        let (resp_ipxe, ev_ipxe) =
+            ops::netboot::parse_and_build_proxydhcp_reply(&ipxe, server_ip, 18080).unwrap();
+        assert_eq!(&resp_ipxe[16..20], &[0, 0, 0, 0]);
+        assert_eq!(ev_ipxe.arch, "iPXE");
+        assert!(String::from_utf8_lossy(&resp_ipxe[108..236]).contains("/boot/dynamic.ipxe?mac=aa:bb:cc:11:22:33"));
+    }
+
+    #[test]
+    fn test_phase2_mini_tftp_rfc1350_and_blksize_oack_transfer() {
+        let tmp_dir = std::env::temp_dir().join(format!("linit_p2_tftp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let payload: Vec<u8> = (0..2500u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(tmp_dir.join("ipxe.efi"), &payload).unwrap();
+
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // 1. Path traversal MUST be rejected with TFTP ERROR (5)
+        let srv_err_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bad_rrq = b"\x00\x01../secret\0octet\0";
+        assert!(ops::netboot::serve_tftp_rrq(srv_err_sock, client_addr, bad_rrq, &tmp_dir).is_err());
+        let mut ebuf = [0u8; 256];
+        let (en, _) = client_sock.recv_from(&mut ebuf).unwrap();
+        assert!(en >= 4 && u16::from_be_bytes([ebuf[0], ebuf[1]]) == 5);
+
+        // 2. Valid RRQ with blksize=1024 & tsize=0
+        let root_c = tmp_dir.clone();
+        let srv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rrq = b"\x00\x01ipxe.efi\0octet\0blksize\01024\0tsize\00\0";
+        let handle = std::thread::spawn(move || {
+            ops::netboot::serve_tftp_rrq(srv_sock, client_addr, rrq, &root_c)
+        });
+
+        let mut recv_buf = [0u8; 2048];
+        // Expect OACK (opcode 6)
+        let (n, peer) = client_sock.recv_from(&mut recv_buf).unwrap();
+        assert_eq!(u16::from_be_bytes([recv_buf[0], recv_buf[1]]), 6);
+        assert!(String::from_utf8_lossy(&recv_buf[..n]).contains("1024"));
+        // Reply ACK 0
+        client_sock.send_to(&[0, 4, 0, 0], peer).unwrap();
+
+        let mut downloaded = Vec::new();
+        loop {
+            let (dn, dpeer) = client_sock.recv_from(&mut recv_buf).unwrap();
+            assert_eq!(u16::from_be_bytes([recv_buf[0], recv_buf[1]]), 3); // DATA
+            let blk = &recv_buf[2..4];
+            downloaded.extend_from_slice(&recv_buf[4..dn]);
+            let ack = [0, 4, blk[0], blk[1]];
+            client_sock.send_to(&ack, dpeer).unwrap();
+            if dn - 4 < 1024 {
+                break;
+            }
+        }
+        assert_eq!(handle.join().unwrap().unwrap().1, payload.len() as u64);
+        assert_eq!(downloaded, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_phase2_http_dynamic_ipxe_anti_loop_and_token_virtual_iso_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp_dir = std::env::temp_dir().join(format!("linit_p2_http_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let live_iso = tmp_dir.join("live.iso");
+
+        // Build synthetic Live ISO containing /headless.apkovl.tar.gz & /boot/vmlinuz-virt
+        let mk_rec = |lba: u32, sz: u32, is_dir: bool, id: &[u8], rr: &str| -> Vec<u8> {
+            let mut su = vec![b'N', b'M', (5 + rr.len()) as u8, 1, 0];
+            su.extend_from_slice(rr.as_bytes());
+            let pad = if id.len() % 2 == 0 { 1 } else { 0 };
+            let mut rlen = 33 + id.len() + pad + su.len();
+            if rlen % 2 != 0 {
+                rlen += 1;
+            }
+            let mut b = vec![0u8; rlen];
+            b[0] = rlen as u8;
+            b[2..6].copy_from_slice(&lba.to_le_bytes());
+            b[10..14].copy_from_slice(&sz.to_le_bytes());
+            if is_dir {
+                b[25] = 0x02;
+            }
+            b[32] = id.len() as u8;
+            b[33..33 + id.len()].copy_from_slice(id);
+            let so = 33 + id.len() + pad;
+            b[so..so + su.len()].copy_from_slice(&su);
+            b
+        };
+        let mut img = vec![0u8; 24 * 2048];
+        img[16 * 2048] = 1;
+        img[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        img[16 * 2048 + 40..16 * 2048 + 48].copy_from_slice(b"LIVE_ISO");
+        img[16 * 2048 + 156 + 2..16 * 2048 + 156 + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        img[18 * 2048] = 255;
+        img[18 * 2048 + 1..18 * 2048 + 6].copy_from_slice(b"CD001");
+        let ovl = b"FAKE_APKOVL_PAYLOAD_DATA";
+        let r1 = mk_rec(21, ovl.len() as u32, false, b"APKOVL.GZ;1", "headless.apkovl.tar.gz");
+        img[20 * 2048..20 * 2048 + r1.len()].copy_from_slice(&r1);
+        img[21 * 2048..21 * 2048 + ovl.len()].copy_from_slice(ovl);
+        std::fs::write(&live_iso, &img).unwrap();
+
+        let mgr = ops::netboot::NetbootManager::with_tftp_root(tmp_dir.join("tftp"));
+        let status = mgr
+            .start(
+                NetbootStartReq {
+                    bind_ip: "127.0.0.1".into(),
+                    http_port: 0,
+                    enable_proxy_dhcp: false,
+                    enable_mini_tftp: false,
+                    live_iso_path: Some(live_iso.to_string_lossy().to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let port = status.http_port;
+
+        let mut vfiles = HashMap::new();
+        vfiles.insert("boot.cfg".to_string(), b"kernel=b.b00\nkernelopt=runweasel ks=http://ok/ks.cfg\n".to_vec());
+        let (share, _) = mgr
+            .register_iso_share(&live_iso.to_string_lossy(), vfiles)
+            .await
+            .unwrap();
+
+        let http_get = |req_raw: String| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            out
+        };
+
+        // 1. Unprovisioned host gets Minimal Live HTTP boot script
+        let r_ipxe1 = String::from_utf8_lossy(
+            &http_get("GET /boot/dynamic.ipxe?mac=aa:bb:cc:11:22:33&uuid=test-uuid-1 HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await,
+        ).to_string();
+        assert!(r_ipxe1.contains("200 OK"));
+        assert!(r_ipxe1.contains("kernel ${base}/vmlinuz"));
+
+        // 2. Zero-extract Live ISO overlay streams exact bytes
+        let r_ovl = http_get("GET /boot/live/headless.apkovl.tar.gz HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await;
+        assert!(r_ovl.ends_with(ovl));
+
+        // 3. Complete callback flips anti-loop state -> next boot skips reinstall
+        let r_done = String::from_utf8_lossy(
+            &http_get("GET /api/complete?uuid=test-uuid-1&mac=aa:bb:cc:11:22:33 HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await,
+        ).to_string();
+        assert!(r_done.contains("200 OK"));
+        let r_ipxe2 = String::from_utf8_lossy(
+            &http_get("GET /boot/dynamic.ipxe?mac=aa:bb:cc:11:22:33&uuid=test-uuid-1 HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await,
+        ).to_string();
+        assert!(r_ipxe2.contains("sanboot"));
+
+        // 4. Wrong token MUST be 403 Forbidden
+        let r_forbid = String::from_utf8_lossy(
+            &http_get("GET /iso/wrong-token/boot.cfg HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await,
+        ).to_string();
+        assert!(r_forbid.contains("403 Forbidden"));
+
+        // 5. Valid token serves dynamic virtual boot.cfg AND 206 Partial Content byte range
+        let r_cfg = String::from_utf8_lossy(
+            &http_get(format!("GET /iso/{}/boot.cfg HTTP/1.1\r\nHost: localhost\r\n\r\n", share.token)).await,
+        ).to_string();
+        assert!(r_cfg.contains("kernel=b.b00"));
+        let r_range = http_get(format!(
+            "GET /iso/{}/raw.iso HTTP/1.1\r\nHost: localhost\r\nRange: bytes=32768-32774\r\n\r\n",
+            share.token
+        )).await;
+        let r_range_str = String::from_utf8_lossy(&r_range);
+        assert!(r_range_str.contains("206 Partial Content"));
+        assert!(r_range_str.contains("CD001"));
+
+        let _ = mgr.stop().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_l2_scoped_ipv6_socket_addr_parser() {
+        let sa1 = ssh::parse_host_port_fixed_addr("fe80::1234:5678%12", 22).unwrap();
+        assert_eq!(sa1.port(), 22);
+        match sa1 {
+            std::net::SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 12),
+            _ => panic!("expected V6"),
+        }
+        let sa2 = ssh::parse_host_port_fixed_addr("[fe80::abcd:1%7]", 2222).unwrap();
+        match sa2 {
+            std::net::SocketAddr::V6(v6) => {
+                assert_eq!(v6.scope_id(), 7);
+                assert_eq!(v6.port(), 2222);
+            }
+            _ => panic!("expected V6"),
+        }
+        let sa3 = ssh::parse_host_port_fixed_addr("192.168.10.20", 22).unwrap();
+        assert!(sa3.is_ipv4());
+        assert!(ssh::parse_host_port_fixed_addr("node01.local", 22).is_none());
+    }
+
+    #[test]
+    fn test_l2_ethertype_88b5_discover_announce_and_signed_setip() {
+        use ops::l2_discover::*;
+
+        let src = [0x00, 0x15, 0x5d, 0x01, 0x02, 0x03];
+        let disc = build_l2_88b5_discover_frame(src, "deadbeef1234");
+        assert!(disc.len() >= 60);
+        assert_eq!(&disc[0..6], &[0xff; 6]);
+        assert_eq!(&disc[6..12], &src);
+        assert_eq!(u16::from_be_bytes([disc[12], disc[13]]), ETHERTYPE_LINUX_INIT);
+
+        // Wrap an 802.1Q VLAN 105 tagged 0x88B5 ALIVE frame
+        let mut alive = Vec::new();
+        alive.extend_from_slice(&[0xff; 6]);
+        alive.extend_from_slice(&[0xdc, 0xa6, 0x32, 0x11, 0x22, 0x33]);
+        alive.extend_from_slice(&ETHERTYPE_VLAN_8021Q.to_be_bytes());
+        alive.extend_from_slice(&105u16.to_be_bytes());
+        alive.extend_from_slice(&ETHERTYPE_LINUX_INIT.to_be_bytes());
+        alive.extend_from_slice(
+            b"LINIT2|ALIVE|live-112233|22|dc:a6:32:11:22:33|105:10.0.105.9||LinuxInitLive|SN-001|UUID-001|RPi 5|SW-Core:Gi1/0/8|10.0.105.9|fe80::dea6:32ff:fe11:2233",
+        );
+        match parse_l2_ethernet_frame(&alive).unwrap() {
+            ParsedL2Frame::LinuxInitAlive {
+                vlan_id,
+                hostname,
+                product_serial,
+                switch_port_hint,
+                ipv6_fe80,
+                ..
+            } => {
+                assert_eq!(vlan_id, Some(105));
+                assert_eq!(hostname, "live-112233");
+                assert_eq!(product_serial, "SN-001");
+                assert_eq!(switch_port_hint, "SW-Core:Gi1/0/8");
+                assert_eq!(ipv6_fe80, "fe80::dea6:32ff:fe11:2233");
+            }
+            _ => panic!("expected LinuxInitAlive"),
+        }
+
+        // Verify SHA-256 signed SETIP payload accepts valid token and rejects tampered CIDR
+        let tok_pw = compute_l2_auth_token_from_password("s3cr3t");
+        let tok_pk = compute_l2_auth_token_from_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host");
+        let signed = sign_l2_setip_payload("dc:a6:32:11:22:33", "192.168.1.250/24", "n123", &tok_pw);
+        assert_eq!(
+            verify_l2_setip_payload(&signed, &[tok_pk.clone(), tok_pw.clone()]),
+            Some(("dca632112233".into(), "192.168.1.250/24".into()))
+        );
+        let tampered = signed.replace("192.168.1.250/24", "192.168.1.251/24");
+        assert!(verify_l2_setip_payload(&tampered, &[tok_pk, tok_pw]).is_none());
+    }
+
+    #[test]
+    fn test_l2_passive_arp_8021q_and_lldp_blindbox_parser() {
+        use ops::l2_discover::*;
+
+        // 1. VLAN 105 tagged Gratuitous ARP from a foreign-subnet Raspberry Pi (192.168.250.88)
+        let mut arp = Vec::new();
+        arp.extend_from_slice(&[0xff; 6]);
+        arp.extend_from_slice(&[0xdc, 0xa6, 0x32, 0xaa, 0xbb, 0xcc]);
+        arp.extend_from_slice(&ETHERTYPE_VLAN_8021Q.to_be_bytes());
+        arp.extend_from_slice(&105u16.to_be_bytes());
+        arp.extend_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+        arp.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
+        arp.extend_from_slice(&[0xdc, 0xa6, 0x32, 0xaa, 0xbb, 0xcc]); // sender MAC
+        arp.extend_from_slice(&[192, 168, 250, 88]); // sender IP
+        arp.extend_from_slice(&[0x00; 6]);
+        arp.extend_from_slice(&[192, 168, 250, 88]); // target IP (gARP)
+        match parse_l2_ethernet_frame(&arp).unwrap() {
+            ParsedL2Frame::ArpObservation {
+                vlan_id,
+                sender_mac,
+                sender_ipv4,
+                is_announcement,
+                ..
+            } => {
+                assert_eq!(vlan_id, Some(105));
+                assert_eq!(sender_ipv4, std::net::Ipv4Addr::new(192, 168, 250, 88));
+                assert!(is_announcement);
+                assert_eq!(lookup_mac_vendor(&format_mac(sender_mac)), "Raspberry Pi");
+            }
+            _ => panic!("expected ArpObservation"),
+        }
+
+        // 2. IEEE 802.1AB LLDP frame with Chassis MAC, Port ID, System Name, and IEEE 802.1 PVID
+        let push_tlv = |buf: &mut Vec<u8>, t: u16, val: &[u8]| {
+            let hdr = (t << 9) | (val.len() as u16 & 0x01ff);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            buf.extend_from_slice(val);
+        };
+        let mut lldp = Vec::new();
+        lldp.extend_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e]);
+        lldp.extend_from_slice(&[0x00, 0xe0, 0xfc, 0x12, 0x34, 0x56]);
+        lldp.extend_from_slice(&ETHERTYPE_LLDP.to_be_bytes());
+        push_tlv(&mut lldp, 1, &[4, 0x00, 0xe0, 0xfc, 0x12, 0x34, 0x56]);
+        push_tlv(&mut lldp, 2, b"\x05Gi1/0/24");
+        push_tlv(&mut lldp, 5, b"SW-Access-01");
+        push_tlv(&mut lldp, 127, &[0x00, 0x80, 0xc2, 0x01, 0x00, 105]);
+        push_tlv(&mut lldp, 0, &[]);
+        match parse_l2_ethernet_frame(&lldp).unwrap() {
+            ParsedL2Frame::LldpObservation {
+                chassis_mac,
+                port_id,
+                system_name,
+                pvid,
+                ..
+            } => {
+                assert_eq!(chassis_mac.as_deref(), Some("00:e0:fc:12:34:56"));
+                assert_eq!(port_id, "Gi1/0/24");
+                assert_eq!(system_name, "SW-Access-01");
+                assert_eq!(pvid, Some(105));
+            }
+            _ => panic!("expected LldpObservation"),
+        }
+    }
+
+    #[test]
+    fn test_l2_windows_adapter_neighbor_abi_and_live_probe() {
+        use ops::l2_discover::*;
+
+        // Win64 ABI assertions against Windows SDK 10.0.26100.0
+        assert_eq!(std::mem::size_of::<SockAddrInet>(), 28);
+        assert_eq!(std::mem::size_of::<MibIpNetRow2>(), 88);
+        assert_eq!(std::mem::size_of::<PcapPkthdrWin>(), 16);
+        let dummy = MibIpNetTable2 {
+            num_entries: 0,
+            _pad: 0,
+            table: [MibIpNetRow2 {
+                address: SockAddrInet { family: 0, port: 0, data: [0; 24] },
+                interface_index: 0,
+                interface_luid: 0,
+                physical_address: [0; 32],
+                physical_address_length: 0,
+                state: 0,
+                flags: 0,
+                _pad_flags: [0; 3],
+                reachability_time: 0,
+            }],
+        };
+        let table_off = (dummy.table.as_ptr() as usize) - (&dummy as *const _ as usize);
+        assert_eq!(table_off, 8);
+
+        // Live safe read-only probes (must not panic whether Npcap is installed or not)
+        let nics = enumerate_local_l2_nics();
+        let _neighbors = read_os_l2_neighbors();
+        let _npcap = probe_npcap_runtime();
+
+        // Multi-channel merge: foreign-subnet ARP + IPv6 link-local SSH must promote fe80::...%if_idx
+        let fake_nic = LocalL2Nic {
+            if_index: 12,
+            ipv4_if_index: 12,
+            guid_name: "{test}".into(),
+            npf_device: String::new(),
+            friendly_name: "Ethernet".into(),
+            mac: [0x00, 0x15, 0x5d, 0x00, 0x00, 0x01],
+            mac_str: "00:15:5d:00:00:01".into(),
+            ipv4_subnets: vec![(std::net::Ipv4Addr::new(10, 0, 0, 5), 24)],
+            ipv6_link_local: Some("fe80::1".parse().unwrap()),
+        };
+        let merged = ops::mdns_discover::merge_discovered_hosts(
+            vec![
+                DiscoveredMdnsHost {
+                    id: "arp".into(),
+                    hostname: "192.168.250.88".into(),
+                    ip: "192.168.250.88".into(),
+                    ipv4_addr: "192.168.250.88".into(),
+                    ssh_port: 22,
+                    mac: "dc:a6:32:aa:bb:cc".into(),
+                    discovery_via: "arp_sniff".into(),
+                    scope_id: 12,
+                    is_foreign_subnet: true,
+                    foreign_subnet_ipv4: "192.168.250.88".into(),
+                    vlan_tag_hint: Some(105),
+                    l2_channels: vec!["arp_sniff".into()],
+                    ..Default::default()
+                },
+                DiscoveredMdnsHost {
+                    id: "v6".into(),
+                    hostname: "rpi-box".into(),
+                    ip: "fe80::dea6:32ff:feaa:bbcc%12".into(),
+                    ipv6_link_local: "fe80::dea6:32ff:feaa:bbcc%12".into(),
+                    ssh_port: 22,
+                    mac: "DC-A6-32-AA-BB-CC".into(),
+                    ssh_banner: "SSH-2.0-OpenSSH_9.6p1".into(),
+                    discovery_via: "ipv6_l2".into(),
+                    scope_id: 12,
+                    l2_channels: vec!["ipv6_ll".into()],
+                    ..Default::default()
+                },
+            ],
+            &[fake_nic],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].ip, "fe80::dea6:32ff:feaa:bbcc%12");
+        assert!(merged[0].is_foreign_subnet);
+        assert_eq!(merged[0].foreign_subnet_ipv4, "192.168.250.88");
+        assert_eq!(merged[0].mac_vendor, "Raspberry Pi");
+        assert_eq!(merged[0].vlan_tag_hint, Some(105));
+        assert_eq!(merged[0].ssh_banner, "SSH-2.0-OpenSSH_9.6p1");
+        assert_eq!(merged[0].l2_channels.len(), 2);
+        let _ = nics;
     }
 }

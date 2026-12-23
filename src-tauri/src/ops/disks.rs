@@ -575,7 +575,7 @@ fn push_fstab_upsert_and_mount(
         lines.push(format!("swapon {} || true", dev_expr));
         if persist_fstab {
             lines.push(format!(
-                "PART_UUID=$(blkid -s UUID -o value {dev} 2>/dev/null || true)\n\
+                "PART_UUID=$(blkid {dev} 2>/dev/null | tr ' ' '\\n' | awk -F'\"' '/^UUID=/{{print $2; exit}}')\n\
 SPEC=\"${{PART_UUID:+UUID=$PART_UUID}}\"\n\
 [ -z \"$SPEC\" ] && SPEC={dev}\n\
 if [ -f /etc/fstab ]; then\n\
@@ -592,9 +592,10 @@ fi",
     let opts_q = sh_quote(mount_options);
     lines.push(format!(
         "mkdir -p {mp}\n\
-PART_UUID=$(blkid -s UUID -o value {dev} 2>/dev/null || true)\n\
+PART_UUID=$(blkid {dev} 2>/dev/null | tr ' ' '\\n' | awk -F'\"' '/^UUID=/{{print $2; exit}}')\n\
 FS_REAL={fs}\n\
-[ -z \"$FS_REAL\" ] || [ \"$FS_REAL\" = \"auto\" ] && FS_REAL=$(blkid -s TYPE -o value {dev} 2>/dev/null || echo auto)\n\
+[ -z \"$FS_REAL\" ] || [ \"$FS_REAL\" = \"auto\" ] && FS_REAL=$(blkid {dev} 2>/dev/null | tr ' ' '\\n' | awk -F'\"' '/^TYPE=/{{print $2; exit}}')\n\
+[ -z \"$FS_REAL\" ] && FS_REAL=auto\n\
 SPEC=\"${{PART_UUID:+UUID=$PART_UUID}}\"\n\
 [ -z \"$SPEC\" ] && SPEC={dev}",
         mp = mp_q,
@@ -886,7 +887,7 @@ swapoff {dq} 2>/dev/null || true\n\
                     ));
                 } else {
                     lines.push(format!(
-                        "if ! blkid -s TYPE -o value {dq} >/dev/null 2>&1; then\n\
+                        "if [ -z \"$(blkid {dq} 2>/dev/null | tr ' ' '\\n' | awk -F'\"' '/^TYPE=/{{print $2; exit}}')\" ]; then\n\
   echo 'ERROR: 分区 {d} 尚未格式化（无文件系统签名）！为保护数据不会自动格盘，请先勾选“格式化后再挂载”。' >&2\n\
   exit 1\n\
 fi",
@@ -912,7 +913,7 @@ fi",
 
             "unmount_part" => {
                 lines.push(format!(
-                    "PART_UUID=$(blkid -s UUID -o value {dq} 2>/dev/null || true)\n\
+                    "PART_UUID=$(blkid {dq} 2>/dev/null | tr ' ' '\\n' | awk -F'\"' '/^UUID=/{{print $2; exit}}')\n\
 CURR_MP=$(awk -v d={dq} '$1==d {{print $2; exit}}' /proc/mounts 2>/dev/null || true)\n\
 swapoff {dq} 2>/dev/null || true\n\
 if [ -n \"$CURR_MP\" ]; then umount {dq} 2>/dev/null || umount \"$CURR_MP\" || true; fi",

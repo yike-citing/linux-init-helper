@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
 
 #[derive(Clone)]
@@ -38,9 +37,12 @@ pub async fn ping_hosts_concurrent(
         let permit_sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
-            let addr = format!("{}:{}", item.host.trim(), item.port);
             let started = Instant::now();
-            match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(&addr)).await
+            match tokio::time::timeout(
+                Duration::from_millis(2500),
+                crate::ssh::connect_tcp_host_port(&item.host, item.port),
+            )
+            .await
             {
                 Ok(Ok(mut stream)) => {
                     let ms = started.elapsed().as_millis() as u64;

@@ -352,6 +352,52 @@ impl ActiveSshSession {
     }
 }
 
+/// 解析 IPv4、IPv6 或带作用域的链路本地地址（如 `fe80::1%12` / `[fe80::1%12]`）为 `SocketAddr`
+pub fn parse_host_port_fixed_addr(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    let mut clean = host.trim();
+    if let Some(inner) = clean.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        clean = inner.trim();
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((v6_part, scope_part)) = clean.split_once('%') {
+        let v6: std::net::Ipv6Addr = v6_part.trim().parse().ok()?;
+        let scope_id = scope_part
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .or_else(|| crate::ops::l2_discover::resolve_scope_id_by_name(scope_part.trim()))
+            .unwrap_or(0);
+        return Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            v6, port, 0, scope_id,
+        )));
+    }
+    if let Ok(v6) = clean.parse::<std::net::Ipv6Addr>() {
+        return Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            v6, port, 0, 0,
+        )));
+    }
+    if let Ok(v4) = clean.parse::<std::net::Ipv4Addr>() {
+        return Some(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+            v4, port,
+        )));
+    }
+    None
+}
+
+/// 连接目标主机端口（原生支持 `fe80::xxxx%if_index` 链路本地直连及 `.local`/DNS 域名）
+pub async fn connect_tcp_host_port(
+    host: &str,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpStream> {
+    if let Some(sa) = parse_host_port_fixed_addr(host, port) {
+        tokio::net::TcpStream::connect(sa).await
+    } else {
+        tokio::net::TcpStream::connect((host.trim(), port)).await
+    }
+}
+
 async fn establish_raw_handle(
     config: &SshConnectionConfig,
     forwards: tunnel_iso::TunnelForwardRegistry,
@@ -360,14 +406,21 @@ async fn establish_raw_handle(
         inactivity_timeout: Some(Duration::from_secs(1800)),
         keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 5,
+        window_size: 8 * 1024 * 1024,
+        maximum_packet_size: 65536,
         ..Default::default()
     });
 
-    let addr = format!("{}:{}", config.host.trim(), config.port);
-    let mut session = tokio::time::timeout(
-        Duration::from_secs(12),
-        client::connect(client_cfg, addr.as_str(), SshClientHandler { forwards }),
-    )
+    let addr = if config.host.trim().contains(':') && !config.host.trim().starts_with('[') {
+        format!("[{}]:{}", config.host.trim(), config.port)
+    } else {
+        format!("{}:{}", config.host.trim(), config.port)
+    };
+    let mut session = tokio::time::timeout(Duration::from_secs(12), async {
+        let tcp = connect_tcp_host_port(&config.host, config.port).await?;
+        let _ = tcp.set_nodelay(true);
+        client::connect_stream(client_cfg, tcp, SshClientHandler { forwards }).await
+    })
     .await
     .map_err(|_| anyhow::anyhow!("连接 {} 超时（12秒），请检查 IP、端口及网络连通性", addr))?
     .with_context(|| format!("无法建立到 {} 的 TCP/SSH 握手", addr))?;

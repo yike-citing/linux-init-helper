@@ -77,6 +77,8 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
   const [vlanScanMax, setVlanScanMax] = useState<number>(4094);
   const [enableMdns, setEnableMdns] = useState<boolean>(true);
   const [bundleApks, setBundleApks] = useState<boolean>(true);
+  const [slimImage, setSlimImage] = useState<boolean>(true);
+  const [includeFallbackGrub, setIncludeFallbackGrub] = useState<boolean>(false);
 
   const [payloadIsos, setPayloadIsos] = useState<IsoInspectResult[]>([]);
 
@@ -173,6 +175,8 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
         enable_mdns: enableMdns,
         bundle_offline_apks: bundleApks,
         embedded_payload_isos: payloadIsos.map((i) => i.file_path),
+        slim_image: slimImage,
+        include_fallback_grub: includeFallbackGrub,
       });
       setResult(res);
       message.success("Minimal Live 装机引导 ISO 生成成功！");
@@ -217,8 +221,8 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
         <Alert
           type="info"
           showIcon
-          message="通用轻量装机引导盘（约 65~130 MB，支持 VMware / PVE / KVM / IPMI 虚拟光驱及 Rufus 写入 U 盘）"
-          description="启动后自动并发扫描 Untagged 与 VLAN 1~4094 DHCP，为每个连通 VLAN 配置源策略路由防回包丢失，并通过内嵌 mDNS (_linux-init._tcp.local) 与 UDP 广播自动向本控制台暴露自己。目标 OS 安装镜像可在连接后通过 SSH 内置加密隧道直接挂载，也支持在下方可选内嵌。"
+          message="通用跨生态轻量装机引导盘（无损瘦身版实测约 62 MB，支持 Linux / Windows / VMware ESXi 裸机装机与二层零 IP 直连）"
+          description="启动后自动并发扫描 Untagged 与 VLAN 1~4094 DHCP，为每个连通 VLAN 配置源策略路由防回包丢失，并支持 IPv6 Link-Local (fe80::) 与二层 0x88B5 零 DHCP 直连，通过内嵌 mDNS (_linux-init._tcp.local) 与 UDP 广播暴露 SMBIOS SN/UUID 硬件身份。内置 ntfs-3g、wimlib、efibootmgr 与 Dropbear SSH，支持 Linux / Windows / ESXi 统一装机。"
         />
 
         <div>
@@ -230,7 +234,7 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
             >
               <Space direction="vertical" size={4}>
                 <Radio value="mirror_virt">
-                  轻量虚拟机极速版 (Alpine Virt ~68 MB，推荐 VMware / PVE / KVM)
+                  轻量虚拟机极速版 (Alpine Virt 基础盘，合成无损瘦身版约 62 MB，推荐 Hyper-V / VMware / PVE / KVM)
                 </Radio>
                 <Radio value="mirror_standard">
                   物理服务器全驱版 (Alpine Standard ~210 MB，含完整网卡/NVMe/RAID驱动)
@@ -379,7 +383,19 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
               checked={bundleApks}
               onChange={(e) => setBundleApks(e.target.checked)}
             >
-              自动缓存并离线打包常用装机组件 (`avahi` / `parted` / `e2fsprogs` / `xfsprogs` / `grub` / `squashfs-tools` / `kexec` / `nbd-client`)
+              自动缓存并离线打包装机组件（`dropbear`/`avahi`/`sfdisk`/`e2fsprogs`/`xfsprogs`/`ntfs-3g`/`wimlib`/`efibootmgr`/`kexec`/`nbd-client`）
+            </Checkbox>
+            <Checkbox
+              checked={slimImage}
+              onChange={(e) => setSlimImage(e.target.checked)}
+            >
+              启用无损极致瘦身（实测 ~62 MB：剥离 `System.map` 调试表与重复内核包，启用轻量 Dropbear SSH + `sfdisk`，保留 100% 驱动、双引导与多系统装机工具链）
+            </Checkbox>
+            <Checkbox
+              checked={includeFallbackGrub}
+              onChange={(e) => setIncludeFallbackGrub(e.target.checked)}
+            >
+              额外打包宿主离线兜底 GRUB（+9 MB，仅极简无内置 GRUB 的自定义 Linux 镜像需要）
             </Checkbox>
           </Space>
         </div>

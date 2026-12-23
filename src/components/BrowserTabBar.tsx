@@ -3,6 +3,7 @@ import { Button, Space, Tooltip } from "antd";
 import {
   ApartmentOutlined,
   CloseOutlined,
+  GlobalOutlined,
   PlusOutlined,
   RocketOutlined,
 } from "@ant-design/icons";
@@ -11,21 +12,25 @@ import type { HostTabState } from "../utils/planMapper";
 interface Props {
   tabs: HostTabState[];
   activeTabId: string;
+  netbootRunning?: boolean;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onAddNewTab: () => void;
   onOpenBatchAddModal: () => void;
   onOpenLiveIsoBuilder: () => void;
+  onOpenNetbootServer: () => void;
 }
 
 export const BrowserTabBar: React.FC<Props> = ({
   tabs,
   activeTabId,
+  netbootRunning,
   onSelectTab,
   onCloseTab,
   onAddNewTab,
   onOpenBatchAddModal,
   onOpenLiveIsoBuilder,
+  onOpenNetbootServer,
 }) => {
   const renderDotClass = (tab: HostTabState) => {
     if (tab.connecting || tab.execStatus === "running") {
@@ -102,7 +107,18 @@ export const BrowserTabBar: React.FC<Props> = ({
       </div>
 
       <Space size={6} style={{ flexShrink: 0, paddingLeft: 8 }}>
-        <Tooltip title="生成内嵌 mDNS + VLAN 1~4094 自动扫描的 Minimal Live 裸机装机引导 ISO">
+        <Tooltip title="启动内置零侵入 ProxyDHCP + UEFI HTTP Boot / iPXE 网络装机与免解压 Token-HTTP 镜像直出引擎">
+          <Button
+            size="small"
+            type={netbootRunning ? "primary" : "default"}
+            ghost={netbootRunning}
+            icon={<GlobalOutlined />}
+            onClick={onOpenNetbootServer}
+          >
+            {netbootRunning ? "HTTP 网络引导 (运行中)" : "HTTP 网络引导"}
+          </Button>
+        </Tooltip>
+        <Tooltip title="生成内嵌 mDNS + VLAN 1~4094 自动扫描的无损瘦身 Minimal Live 引导 ISO (~42 MB)">
           <Button
             size="small"
             icon={<RocketOutlined />}

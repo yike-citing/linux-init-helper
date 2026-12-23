@@ -8,6 +8,7 @@ import {
   Divider,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Row,
   Select,
@@ -32,6 +33,7 @@ import {
 import { api } from "../api/tauri";
 import type {
   DiscoveredMdnsHost,
+  L2DiscoveryReport,
   LocalKeyFileCandidate,
   SavedHostProfile,
   SshConnectionConfig,
@@ -73,31 +75,84 @@ export const NewTabConnectView: React.FC<Props> = ({
   const [rememberSecret, setRememberSecret] = useState(true);
   const [mdnsScanning, setMdnsScanning] = useState(false);
   const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredMdnsHost[]>([]);
+  const [l2Report, setL2Report] = useState<L2DiscoveryReport | null>(null);
   const [mdnsScannedOnce, setMdnsScannedOnce] = useState(false);
+  const [tempIpHost, setTempIpHost] = useState<DiscoveredMdnsHost | null>(null);
+  const [tempIpCidr, setTempIpCidr] = useState("192.168.1.250/24");
+  const [tempIpBusy, setTempIpBusy] = useState(false);
 
   const handleScanMdns = async () => {
     setMdnsScanning(true);
     setMdnsScannedOnce(true);
     try {
-      const list = await api.discoverLanMdnsHosts(1800);
-      setDiscoveredHosts(list);
-      if (list.length === 0) {
-        message.info("局域网内暂未发现广播 mDNS (_linux-init._tcp / _ssh._tcp) 的主机");
+      const report = await api.discoverL2Hosts(2200);
+      setL2Report(report);
+      setDiscoveredHosts(report.hosts);
+      if (report.hosts.length === 0) {
+        message.info("二层链路域与局域网内暂未发现活跃主机");
       } else {
-        message.success(`扫描完成：发现 ${list.length} 台局域网主机`);
+        message.success(
+          `扫描完成：发现 ${report.hosts.length} 台主机${
+            report.npcap_available ? "（已启用 Npcap 纯二层 0x88B5 加速）" : "（零驱动二层模式）"
+          }`
+        );
       }
     } catch (e) {
-      message.error(`mDNS 扫描失败: ${String(e)}`);
+      message.error(`二层/局域网扫描失败: ${String(e)}`);
     } finally {
       setMdnsScanning(false);
     }
   };
 
+  const handleApplyL2TempIp = async () => {
+    if (!tempIpHost) return;
+    if (!tempIpHost.mac) {
+      message.warning("该设备缺少 MAC 地址，无法下发二层临时 IP 指令");
+      return;
+    }
+    setTempIpBusy(true);
+    try {
+      const msg = await api.assignL2TempIp({
+        target_mac: tempIpHost.mac,
+        target_ipv4_cidr: tempIpCidr.trim(),
+        scope_id: tempIpHost.scope_id || undefined,
+        auth_password: conn.auth_method === "password" ? conn.password || undefined : undefined,
+        private_key_path:
+          conn.auth_method === "private_key"
+            ? conn.private_key_path || localKeys[0]?.path
+            : undefined,
+        passphrase: conn.passphrase || undefined,
+      });
+      message.success(msg);
+      setTempIpHost(null);
+    } catch (e) {
+      message.error(`下发二层临时 IP 失败: ${String(e)}`);
+    } finally {
+      setTempIpBusy(false);
+    }
+  };
+
+  const formatChannelTag = (h: DiscoveredMdnsHost) => {
+    if (h.is_live_installer && h.l2_channels?.includes("l2_raw_88b5")) {
+      return { label: "0x88B5 纯二层", color: "geekblue" };
+    }
+    if (h.is_live_installer) {
+      return { label: "Live装机", color: "processing" };
+    }
+    if (h.discovery_via === "l2_raw_88b5") return { label: "0x88B5", color: "geekblue" };
+    if (h.discovery_via === "ipv6_l2") return { label: "IPv6二层", color: "cyan" };
+    if (h.discovery_via === "arp_sniff") return { label: "盲盒ARP", color: "orange" };
+    if (h.discovery_via === "lldp_sniff") return { label: "LLDP", color: "purple" };
+    if (h.discovery_via === "udp_broadcast") return { label: "广播", color: "blue" };
+    return { label: "mDNS", color: "default" };
+  };
+
   const handleSelectDiscoveredHost = (h: DiscoveredMdnsHost) => {
     const useKey = h.is_live_installer && localKeys.length > 0 && conn.auth_method === "private_key";
+    const connectHost = h.is_foreign_subnet && h.ipv6_link_local ? h.ipv6_link_local : h.ip;
     const nextCfg: SshConnectionConfig = {
       ...conn,
-      host: h.ip,
+      host: connectHost,
       port: h.ssh_port || 22,
       username: h.is_live_installer ? "root" : conn.username || "root",
       ...(useKey ? { private_key_path: conn.private_key_path || localKeys[0].path } : {}),
@@ -106,31 +161,56 @@ export const NewTabConnectView: React.FC<Props> = ({
     if (h.is_live_installer && (conn.password || useKey)) {
       onConnect(false, false, nextCfg);
     } else {
-      message.info(`已填入 ${h.hostname} (${h.ip}:${h.ssh_port})，请确认认证凭据后点击连接`);
+      message.info(
+        `已填入 ${h.hostname} (${connectHost}:${h.ssh_port})${
+          h.is_foreign_subnet && h.ipv6_link_local ? " [已自动走 IPv6 链路本地免改网段]" : ""
+        }，请确认认证凭据后点击连接`
+      );
     }
   };
 
   const handleAddressInput = (raw: string) => {
     const val = raw.trim();
-    // 支持智能粘贴解析 user@host:port
-    const m = val.match(/^([a-zA-Z0-9_.-]+)@([^\s:]+)(?::(\d+))?$/);
-    if (m) {
+    // 支持智能粘贴：user@[fe80::1%12]:22 / user@fe80::1%12 / user@192.168.1.1:22 / [fe80::1%12]:22 / fe80::1%12
+    const uBracket = val.match(/^([a-zA-Z0-9_.-]+)@\[([^\]]+)\](?::(\d+))?$/);
+    if (uBracket) {
       onChangeConn({
         ...conn,
-        username: m[1],
-        host: m[2],
-        port: m[3] ? Number(m[3]) : conn.port,
+        username: uBracket[1],
+        host: uBracket[2],
+        port: uBracket[3] ? Number(uBracket[3]) : conn.port,
       });
       return;
     }
-    const hp = val.match(/^([^\s:]+):(\d+)$/);
-    if (hp) {
+    const bracketOnly = val.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (bracketOnly) {
       onChangeConn({
         ...conn,
-        host: hp[1],
-        port: Number(hp[2]),
+        host: bracketOnly[1],
+        port: bracketOnly[2] ? Number(bracketOnly[2]) : conn.port,
       });
       return;
+    }
+    if (val.includes("@")) {
+      const [u, rest] = val.split("@", 2);
+      const colonCount = (rest.match(/:/g) || []).length;
+      if (colonCount === 1) {
+        const [hpHost, hpPort] = rest.split(":");
+        if (/^\d+$/.test(hpPort)) {
+          onChangeConn({ ...conn, username: u, host: hpHost, port: Number(hpPort) });
+          return;
+        }
+      }
+      onChangeConn({ ...conn, username: u, host: rest });
+      return;
+    }
+    const colonCount = (val.match(/:/g) || []).length;
+    if (colonCount === 1) {
+      const [hpHost, hpPort] = val.split(":");
+      if (/^\d+$/.test(hpPort)) {
+        onChangeConn({ ...conn, host: hpHost, port: Number(hpPort) });
+        return;
+      }
     }
     onChangeConn({ ...conn, host: raw });
   };
@@ -403,7 +483,7 @@ export const NewTabConnectView: React.FC<Props> = ({
           />
         )}
 
-        {/* mDNS 局域网自动发现面板 */}
+        {/* 二层 / 局域网全栈自动发现面板 */}
         <div style={{ marginTop: 18 }}>
           <div
             style={{
@@ -411,12 +491,24 @@ export const NewTabConnectView: React.FC<Props> = ({
               alignItems: "center",
               justifyContent: "space-between",
               marginBottom: 8,
+              flexWrap: "wrap",
+              gap: 6,
             }}
           >
-            <Space size={8}>
+            <Space size={6} wrap>
               <Typography.Text strong style={{ color: "#475569" }}>
-                局域网 mDNS 自动发现（待装机 Live 主机 / 开启 Avahi 的 Linux）
+                二层 / 局域网全栈发现（无 DHCP / 跨网段 / IPv6 链路本地直连）
               </Typography.Text>
+              {l2Report && (
+                <Tag
+                  color={l2Report.npcap_available ? "geekblue" : "default"}
+                  style={{ margin: 0, fontSize: 11 }}
+                >
+                  {l2Report.npcap_available
+                    ? "Npcap 0x88B5 纯裸帧已启用"
+                    : "未检测到 Npcap · 零驱动二层模式"}
+                </Tag>
+              )}
               {discoveredHosts.length > 0 && (
                 <Tag color="blue" style={{ margin: 0 }}>
                   发现 {discoveredHosts.length} 台
@@ -429,62 +521,131 @@ export const NewTabConnectView: React.FC<Props> = ({
               loading={mdnsScanning}
               onClick={handleScanMdns}
             >
-              {mdnsScanning ? "正在扫描局域网..." : "扫描局域网主机"}
+              {mdnsScanning ? "正在二层/局域网扫描..." : "二层 / 局域网扫描"}
             </Button>
           </div>
           {discoveredHosts.length > 0 ? (
             <Row gutter={[10, 10]}>
-              {discoveredHosts.map((h) => (
-                <Col span={8} key={h.id}>
-                  <div
-                    className="speed-dial-card"
-                    style={{
-                      borderColor: h.is_live_installer ? "#91caff" : undefined,
-                      background: h.is_live_installer ? "#f0f9ff" : undefined,
-                    }}
-                    onClick={() => handleSelectDiscoveredHost(h)}
-                  >
+              {discoveredHosts.map((h) => {
+                const badge = formatChannelTag(h);
+                return (
+                  <Col span={8} key={h.id}>
                     <div
+                      className="speed-dial-card"
                       style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        marginBottom: 4,
+                        borderColor: h.is_live_installer
+                          ? "#91caff"
+                          : h.is_foreign_subnet
+                          ? "#ffd591"
+                          : undefined,
+                        background: h.is_live_installer
+                          ? "#f0f9ff"
+                          : h.is_foreign_subnet
+                          ? "#fffbe6"
+                          : undefined,
                       }}
+                      onClick={() => handleSelectDiscoveredHost(h)}
                     >
-                      <Typography.Text strong ellipsis style={{ maxWidth: 130, fontSize: 13 }}>
-                        {h.hostname}
-                      </Typography.Text>
-                      <Tag
-                        color={h.is_live_installer ? "processing" : "default"}
-                        style={{ margin: 0, fontSize: 10 }}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          marginBottom: 4,
+                        }}
                       >
-                        {h.is_live_installer ? "Live装机" : "mDNS"}
-                      </Tag>
+                        <Typography.Text strong ellipsis style={{ maxWidth: 135, fontSize: 13 }}>
+                          {h.hostname}
+                        </Typography.Text>
+                        <Tag color={badge.color} style={{ margin: 0, fontSize: 10 }}>
+                          {badge.label}
+                        </Tag>
+                      </div>
+                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11.5, display: "block" }}>
+                        {h.ip}:{h.ssh_port}
+                      </Typography.Text>
+                      {(h.mac || h.mac_vendor) && (
+                        <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, display: "block" }}>
+                          {h.mac_vendor ? `${h.mac_vendor} · ` : ""}
+                          {h.mac}
+                        </Typography.Text>
+                      )}
+                      {h.is_foreign_subnet && h.foreign_subnet_ipv4 && (
+                        <Tag color="orange" style={{ margin: "4px 0 0", fontSize: 10 }}>
+                          异网段IP: {h.foreign_subnet_ipv4}
+                          {h.ipv6_link_local ? " → 已走 fe80:: 直连" : ""}
+                        </Tag>
+                      )}
+                      {h.ssh_banner && (
+                        <Typography.Text type="secondary" ellipsis style={{ fontSize: 10.5, display: "block", marginTop: 2 }}>
+                          {h.ssh_banner}
+                        </Typography.Text>
+                      )}
+                      {(h.switch_port_hint || h.vlan_tag_hint) && (
+                        <Typography.Text type="secondary" ellipsis style={{ fontSize: 10.5, display: "block" }}>
+                          {h.switch_port_hint ? `交换机口: ${h.switch_port_hint}` : ""}
+                          {h.switch_port_hint && h.vlan_tag_hint ? " · " : ""}
+                          {h.vlan_tag_hint ? `VLAN ${h.vlan_tag_hint}` : ""}
+                        </Typography.Text>
+                      )}
+                      {h.vlans_summary && (
+                        <Typography.Text type="secondary" ellipsis style={{ fontSize: 10.5, display: "block" }}>
+                          VLAN: {h.vlans_summary}
+                        </Typography.Text>
+                      )}
+                      {h.is_live_installer && h.mac && (
+                        <div style={{ marginTop: 6 }}>
+                          <Button
+                            size="small"
+                            style={{ fontSize: 11, padding: "0 6px", height: 22 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setTempIpHost(h);
+                            }}
+                          >
+                            二层设临时IP
+                          </Button>
+                        </div>
+                      )}
                     </div>
-                    <Typography.Text type="secondary" style={{ fontSize: 12, display: "block" }}>
-                      {h.ip}:{h.ssh_port}
-                    </Typography.Text>
-                    {h.vlans_summary && (
-                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, display: "block" }}>
-                        VLAN: {h.vlans_summary}
-                      </Typography.Text>
-                    )}
-                    {h.hardware_summary && (
-                      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, display: "block" }}>
-                        {h.hardware_summary}
-                      </Typography.Text>
-                    )}
-                  </div>
-                </Col>
-              ))}
+                  </Col>
+                );
+              })}
             </Row>
           ) : mdnsScannedOnce && !mdnsScanning ? (
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              暂未发现活跃的 mDNS 广播主机；若使用最小装机引导盘，请等待其启动完成 VLAN 扫描约 15~30 秒后重试。
+              暂未发现活跃的二层/局域网主机；若目标机刚上电，请等待网卡 Link Up 及 VLAN 探测约 10~20 秒后重试。
             </Typography.Text>
           ) : null}
         </div>
+
+        <Modal
+          open={!!tempIpHost}
+          title={`二层签名临时设 IP (${tempIpHost?.hostname || tempIpHost?.mac || ""})`}
+          okText="下发签名二层指令"
+          confirmLoading={tempIpBusy}
+          onCancel={() => setTempIpHost(null)}
+          onOk={handleApplyL2TempIp}
+        >
+          <Space direction="vertical" style={{ width: "100%" }} size={10}>
+            <Alert
+              type="info"
+              showIcon
+              message="指令通过 SHA-256 签名校验（复用上方所选预置私钥或 Root 密码），支持 Npcap 0x88B5 纯裸帧及零驱动 ff02::1/255.255.255.255 下发。"
+            />
+            <Input
+              addonBefore="目标 MAC"
+              value={tempIpHost?.mac || ""}
+              disabled
+            />
+            <Input
+              addonBefore="临时 IPv4/掩码"
+              placeholder="例如 192.168.1.250/24"
+              value={tempIpCidr}
+              onChange={(e) => setTempIpCidr(e.target.value)}
+            />
+          </Space>
+        </Modal>
 
         {/* 下方常用主机快捷拨号卡片区 (Speed Dial) */}
         {savedHosts.length > 0 && (

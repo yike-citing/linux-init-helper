@@ -200,6 +200,16 @@ pub struct HostProbeInfo {
     pub embedded_isos: Vec<EmbeddedIsoEntry>,
     #[serde(default)]
     pub mounted_iso: Option<IsoInspectResult>,
+    #[serde(default)]
+    pub product_serial: String,
+    #[serde(default)]
+    pub system_uuid: String,
+    #[serde(default)]
+    pub hardware_model: String,
+    #[serde(default)]
+    pub boot_firmware: String,
+    #[serde(default)]
+    pub primary_nic_speed_mbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1050,7 +1060,7 @@ pub struct VlanScanEntry {
     pub latency_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiscoveredMdnsHost {
     pub id: String,
     pub instance_name: String,
@@ -1066,7 +1076,63 @@ pub struct DiscoveredMdnsHost {
     pub vlans_summary: String,
     #[serde(default)]
     pub hardware_summary: String,
-    pub discovery_via: String, // "mdns" | "udp_broadcast"
+    pub discovery_via: String, // "mdns" | "udp_broadcast" | "ipv6_l2" | "l2_raw_88b5" | "arp_sniff" | "lldp_sniff"
+    #[serde(default)]
+    pub product_serial: String,
+    #[serde(default)]
+    pub system_uuid: String,
+    #[serde(default)]
+    pub hardware_model: String,
+    #[serde(default)]
+    pub ipv6_link_local: String,
+    #[serde(default)]
+    pub ipv4_addr: String,
+    #[serde(default)]
+    pub scope_id: u32,
+    #[serde(default)]
+    pub local_nic_name: String,
+    #[serde(default)]
+    pub mac_vendor: String,
+    #[serde(default)]
+    pub ssh_banner: String,
+    #[serde(default)]
+    pub switch_port_hint: String,
+    #[serde(default)]
+    pub is_foreign_subnet: bool,
+    #[serde(default)]
+    pub foreign_subnet_ipv4: String,
+    #[serde(default)]
+    pub vlan_tag_hint: Option<u16>,
+    #[serde(default)]
+    pub l2_channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct L2DiscoveryReport {
+    #[serde(default)]
+    pub hosts: Vec<DiscoveredMdnsHost>,
+    #[serde(default)]
+    pub npcap_available: bool,
+    #[serde(default)]
+    pub npcap_version: String,
+    #[serde(default)]
+    pub scanned_nics: Vec<String>,
+    #[serde(default)]
+    pub active_engines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct L2TempIpReq {
+    pub target_mac: String,
+    pub target_ipv4_cidr: String,
+    #[serde(default)]
+    pub scope_id: Option<u32>,
+    #[serde(default)]
+    pub auth_password: Option<String>,
+    #[serde(default)]
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1074,6 +1140,19 @@ pub struct EmbeddedIsoEntry {
     pub name: String,
     pub remote_path: String,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsEditionEntry {
+    pub index: u32,
+    pub name: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub default_lang: String,
+}
+
+fn default_linux_family() -> String {
+    "linux".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1085,7 +1164,7 @@ pub struct IsoInspectResult {
     pub distro_id: String,
     pub distro_pretty_name: String,
     pub arch: String,
-    pub installer_engine: String, // "squashfs_direct" | "alpine_sys" | "kickstart_kexec" | "preseed_kexec" | "unknown"
+    pub installer_engine: String, // "squashfs_direct" | "alpine_sys" | "kickstart_kexec" | "preseed_kexec" | "windows_unattend" | "esxi_kickstart" | "unknown"
     #[serde(default)]
     pub squashfs_paths: Vec<String>,
     #[serde(default)]
@@ -1096,6 +1175,10 @@ pub struct IsoInspectResult {
     pub boot_uefi: bool,
     #[serde(default)]
     pub detail: String,
+    #[serde(default = "default_linux_family")]
+    pub os_family: String, // "linux" | "windows" | "esxi" | "unknown"
+    #[serde(default)]
+    pub editions: Vec<OsEditionEntry>,
 }
 
 fn default_live_hostname_prefix() -> String {
@@ -1144,6 +1227,10 @@ pub struct LiveIsoBuildReq {
     pub bundle_offline_apks: bool,
     #[serde(default)]
     pub embedded_payload_isos: Vec<String>,
+    #[serde(default = "default_true")]
+    pub slim_image: bool,
+    #[serde(default)]
+    pub include_fallback_grub: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1210,6 +1297,32 @@ pub struct BareMetalInstallReq {
     pub init_plan: Option<BatchInitPlan>,
     #[serde(default)]
     pub auto_reboot: bool,
+    #[serde(default)]
+    pub use_kexec: bool,
+    #[serde(default)]
+    pub windows_edition_index: Option<u32>,
+    #[serde(default)]
+    pub admin_password: Option<String>,
+    #[serde(default)]
+    pub target_hostname: Option<String>,
+    #[serde(default)]
+    pub enable_rdp: bool,
+    #[serde(default)]
+    pub enable_ssh_on_target: bool,
+    #[serde(default)]
+    pub inject_ssh_pubkey: Option<String>,
+    #[serde(default)]
+    pub virtio_driver_dir: Option<String>,
+    #[serde(default)]
+    pub bypass_win11_checks: bool,
+    #[serde(default)]
+    pub static_ip_cidr: Option<String>,
+    #[serde(default)]
+    pub static_gateway: Option<String>,
+    #[serde(default)]
+    pub static_dns: Vec<String>,
+    #[serde(default)]
+    pub transport_prefer_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1218,4 +1331,80 @@ pub struct BareMetalInstallResult {
     pub target_disk: String,
     pub reboot_triggered: bool,
     pub summary: String,
+}
+
+// ==================== Phase 2: ProxyDHCP + UEFI HTTP Boot / iPXE Netboot Engine ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalNicCandidate {
+    pub ip: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetbootStartReq {
+    pub bind_ip: String,
+    pub http_port: u16,
+    #[serde(default = "default_true")]
+    pub enable_proxy_dhcp: bool,
+    #[serde(default = "default_true")]
+    pub enable_mini_tftp: bool,
+    #[serde(default)]
+    pub live_iso_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetbootShareEntry {
+    pub token: String,
+    pub iso_path: String,
+    pub file_name: String,
+    pub os_family: String,
+    pub distro_pretty_name: String,
+    pub size_bytes: u64,
+    pub base_url: String,
+    pub requests_served: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetbootClientEvent {
+    pub timestamp: String,
+    pub client_ip: String,
+    pub mac: String,
+    pub uuid: String,
+    pub arch: String,
+    pub stage: String,
+    pub action_taken: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetbootStatus {
+    pub running: bool,
+    #[serde(default)]
+    pub bind_ip: String,
+    #[serde(default)]
+    pub http_port: u16,
+    #[serde(default)]
+    pub proxy_dhcp_active: bool,
+    #[serde(default)]
+    pub proxy_dhcp_port67: bool,
+    #[serde(default)]
+    pub proxy_dhcp_port4011: bool,
+    #[serde(default)]
+    pub tftp_active: bool,
+    #[serde(default)]
+    pub has_ipxe_efi: bool,
+    #[serde(default)]
+    pub has_undionly_kpxe: bool,
+    #[serde(default)]
+    pub live_iso_path: Option<String>,
+    #[serde(default)]
+    pub boot_script_url: String,
+    #[serde(default)]
+    pub active_shares: Vec<NetbootShareEntry>,
+    #[serde(default)]
+    pub provisioned_hosts: Vec<String>,
+    #[serde(default)]
+    pub recent_events: Vec<NetbootClientEvent>,
+    #[serde(default)]
+    pub warning: Option<String>,
 }

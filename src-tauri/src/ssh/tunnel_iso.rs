@@ -18,6 +18,7 @@ const NBD_FLAG_NO_ZEROES: u16 = 1 << 1;
 
 const NBD_FLAG_HAS_FLAGS: u16 = 1 << 0;
 const NBD_FLAG_READ_ONLY: u16 = 1 << 1;
+const NBD_FLAG_CAN_MULTI_CONN: u16 = 1 << 8;
 
 const NBD_OPT_EXPORT_NAME: u32 = 1;
 const NBD_OPT_ABORT: u32 = 2;
@@ -44,7 +45,7 @@ const NBD_EINVAL: u32 = 22;
 const NBD_EIO: u32 = 5;
 
 const MAX_NBD_CHUNK_LEN: usize = 32 * 1024 * 1024;
-const STREAM_BUF_LEN: usize = 64 * 1024;
+const STREAM_BUF_LEN: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub enum TunnelPortHandler {
@@ -112,7 +113,7 @@ pub async fn serve_nbd_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tx_flags: u16 = NBD_FLAG_HAS_FLAGS | NBD_FLAG_READ_ONLY;
+    let tx_flags: u16 = NBD_FLAG_HAS_FLAGS | NBD_FLAG_READ_ONLY | NBD_FLAG_CAN_MULTI_CONN;
 
     // 1. Handshake phase
     stream.write_u64(NBD_MAGIC).await?;
@@ -233,9 +234,10 @@ where
                     stream.flush().await?;
                     continue;
                 }
-                stream.write_u32(NBD_SIMPLE_REPLY_MAGIC).await?;
-                stream.write_u32(0).await?;
-                stream.write_all(handle).await?;
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&NBD_SIMPLE_REPLY_MAGIC.to_be_bytes());
+                hdr[8..16].copy_from_slice(handle);
+                stream.write_all(&hdr).await?;
 
                 let mut rem = length;
                 while rem > 0 {
@@ -260,9 +262,10 @@ where
                 stream.flush().await?;
             }
             NBD_CMD_FLUSH | NBD_CMD_TRIM => {
-                stream.write_u32(NBD_SIMPLE_REPLY_MAGIC).await?;
-                stream.write_u32(0).await?;
-                stream.write_all(handle).await?;
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&NBD_SIMPLE_REPLY_MAGIC.to_be_bytes());
+                hdr[8..16].copy_from_slice(handle);
+                stream.write_all(&hdr).await?;
                 stream.flush().await?;
             }
             NBD_CMD_DISC => {
@@ -490,6 +493,7 @@ MNT="{mnt}"
 mkdir -p "$MNT"
 umount "$MNT" 2>/dev/null || true
 modprobe nbd nbds_max=4 2>/dev/null || true
+modprobe udf 2>/dev/null || true
 if [ ! -e /dev/nbd0 ]; then
   echo "NO_NBD_DEVICE"
   exit 0
@@ -500,8 +504,14 @@ if ! command -v nbd-client >/dev/null 2>&1; then
 fi
 nbd-client -d /dev/nbd0 >/dev/null 2>&1 || true
 sleep 1
-if nbd-client 127.0.0.1 {nbd_port} /dev/nbd0 -N default -b 2048 >/dev/null 2>&1 || nbd-client 127.0.0.1 {nbd_port} /dev/nbd0 >/dev/null 2>&1; then
+if nbd-client 127.0.0.1 {nbd_port} /dev/nbd0 -N default -b 2048 -c 4 >/dev/null 2>&1 || nbd-client 127.0.0.1 {nbd_port} /dev/nbd0 -N default -b 2048 >/dev/null 2>&1 || nbd-client 127.0.0.1 {nbd_port} /dev/nbd0 >/dev/null 2>&1; then
+  blockdev --setra 8192 /dev/nbd0 2>/dev/null || true
   sleep 1
+  if mount -o ro -t udf /dev/nbd0 "$MNT" 2>/dev/null && {{ [ -d "$MNT/sources" ] || [ -d "$MNT/SOURCES" ] || [ -d "$MNT/Sources" ]; }}; then
+    echo "MOUNT_NBD_OK"
+    exit 0
+  fi
+  umount "$MNT" 2>/dev/null || true
   if mount -o ro -t iso9660 /dev/nbd0 "$MNT" 2>/dev/null || mount -o ro /dev/nbd0 "$MNT" 2>/dev/null; then
     echo "MOUNT_NBD_OK"
     exit 0

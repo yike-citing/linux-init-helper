@@ -18,17 +18,24 @@ import type {
   HostProbeInfo,
   InitTemplate,
   IsoInspectResult,
+  L2DiscoveryReport,
+  L2TempIpReq,
   LiveIsoBuildProgressEvent,
   LiveIsoBuildReq,
   LiveIsoBuildResult,
   LocalKeyFileCandidate,
   LocalKeyInspectResult,
+  LocalNicCandidate,
   LocalScriptReadResult,
   LogEventPayload,
   MirrorCandidate,
   MirrorLatencyResult,
   MultiHostBatchSummary,
   MultiTabBatchReq,
+  NetbootClientEvent,
+  NetbootShareEntry,
+  NetbootStartReq,
+  NetbootStatus,
   RemotePackageEntry,
   SavedHostProfile,
   SshConnectionConfig,
@@ -138,6 +145,12 @@ export const api = {
     invoke<DiscoveredMdnsHost[]>("discover_lan_mdns_hosts", {
       timeoutMs: timeoutMs ?? 1800,
     }),
+  discoverL2Hosts: (timeoutMs?: number) =>
+    invoke<L2DiscoveryReport>("discover_l2_hosts", {
+      timeoutMs: timeoutMs ?? 2200,
+    }),
+  assignL2TempIp: (req: L2TempIpReq) =>
+    invoke<string>("assign_l2_temp_ip", { req }),
   scanTabVlans: (
     tabId: string,
     nicName: string,
@@ -168,6 +181,23 @@ export const api = {
       tabId,
       req,
     }),
+
+  // Phase 2: Built-In ProxyDHCP + UEFI HTTP Boot / iPXE Netboot Engine
+  listNetbootNics: () => invoke<LocalNicCandidate[]>("list_netboot_nics"),
+  getNetbootStatus: () => invoke<NetbootStatus>("get_netboot_status"),
+  startNetbootServer: (req: NetbootStartReq) =>
+    invoke<NetbootStatus>("start_netboot_server", { req }),
+  stopNetbootServer: () => invoke<NetbootStatus>("stop_netboot_server"),
+  downloadNetbootChainloaders: () =>
+    invoke<string>("download_netboot_chainloaders"),
+  registerNetbootIsoShare: (isoPath: string) =>
+    invoke<NetbootShareEntry>("register_netboot_iso_share", { isoPath }),
+  removeNetbootIsoShare: (token: string) =>
+    invoke<NetbootStatus>("remove_netboot_iso_share", { token }),
+  markNetbootHostProvisioned: (hostId: string) =>
+    invoke<NetbootStatus>("mark_netboot_host_provisioned", { hostId }),
+  unmarkNetbootHostProvisioned: (hostId: string) =>
+    invoke<NetbootStatus>("unmark_netboot_host_provisioned", { hostId }),
 
   // Native File Dialogs
   pickPrivateKeyFile: async (defaultDir?: string): Promise<string | null> => {
@@ -239,6 +269,14 @@ export const api = {
       filters: [{ name: "ISO 光盘镜像", extensions: ["iso"] }],
     });
   },
+  pickDirectory: async (title?: string): Promise<string | null> => {
+    const selected = await open({
+      title: title || "选择本地驱动目录",
+      multiple: false,
+      directory: true,
+    });
+    return typeof selected === "string" ? selected : null;
+  },
 
   // Event Streams
   onTabLog: (cb: (payload: TabLogEventPayload) => void): Promise<UnlistenFn> =>
@@ -267,4 +305,8 @@ export const api = {
     listen<LiveIsoBuildProgressEvent>("live-iso-progress", (e) =>
       cb(e.payload)
     ),
+  onNetbootEvent: (
+    cb: (payload: NetbootClientEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<NetbootClientEvent>("netboot-event", (e) => cb(e.payload)),
 };

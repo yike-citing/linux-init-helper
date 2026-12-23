@@ -11,6 +11,7 @@ import {
 import { MultiTabExecModal } from "./components/MultiTabExecModal";
 import { CommandPreviewModal } from "./components/CommandPreviewModal";
 import { LiveIsoBuilderModal } from "./components/LiveIsoBuilderModal";
+import { NetbootServerModal } from "./components/NetbootServerModal";
 import { LiveConsole } from "./components/LiveConsole";
 import {
   applyProbeDefaultsToForm,
@@ -25,6 +26,7 @@ import type {
   InitTemplate,
   LocalKeyFileCandidate,
   MirrorCandidate,
+  NetbootStatus,
   SavedHostProfile,
   SshConnectionConfig,
 } from "./types";
@@ -70,6 +72,8 @@ export const App: React.FC = () => {
   const [consoleTall, setConsoleTall] = useState<boolean>(false);
   const [batchAddOpen, setBatchAddOpen] = useState<boolean>(false);
   const [liveIsoOpen, setLiveIsoOpen] = useState<boolean>(false);
+  const [netbootOpen, setNetbootOpen] = useState<boolean>(false);
+  const [netbootStatus, setNetbootStatus] = useState<NetbootStatus | null>(null);
   const [multiExecOpen, setMultiExecOpen] = useState<boolean>(false);
   const [batchStatuses, setBatchStatuses] = useState<
     Record<string, BatchHostStatusEvent>
@@ -120,6 +124,7 @@ export const App: React.FC = () => {
     loadSavedHosts();
     api.getInitTemplates().then(setTemplates).catch(() => {});
     api.getMirrorCandidates().then(setMirrors).catch(() => {});
+    api.getNetbootStatus().then(setNetbootStatus).catch(() => {});
 
     let unLog: (() => void) | undefined;
     let unProg: (() => void) | undefined;
@@ -479,11 +484,13 @@ export const App: React.FC = () => {
       <BrowserTabBar
         tabs={tabs}
         activeTabId={effectiveActiveId}
+        netbootRunning={Boolean(netbootStatus?.running)}
         onSelectTab={setActiveTabId}
         onCloseTab={handleCloseTab}
         onAddNewTab={handleAddNewTab}
         onOpenBatchAddModal={() => setBatchAddOpen(true)}
         onOpenLiveIsoBuilder={() => setLiveIsoOpen(true)}
+        onOpenNetbootServer={() => setNetbootOpen(true)}
       />
 
       <div className="main-workspace-single">
@@ -594,6 +601,13 @@ export const App: React.FC = () => {
         localKeys={localKeys}
         localSshDir={localSshDir}
         onClose={() => setLiveIsoOpen(false)}
+      />
+
+      <NetbootServerModal
+        open={netbootOpen}
+        status={netbootStatus}
+        onStatusChange={setNetbootStatus}
+        onClose={() => setNetbootOpen(false)}
       />
 
       <Modal

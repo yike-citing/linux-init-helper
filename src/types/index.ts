@@ -147,6 +147,11 @@ export interface HostProbeInfo {
   discovered_vlans?: VlanScanEntry[];
   embedded_isos?: EmbeddedIsoEntry[];
   mounted_iso?: IsoInspectResult;
+  product_serial?: string;
+  system_uuid?: string;
+  hardware_model?: string;
+  boot_firmware?: string;
+  primary_nic_speed_mbps?: number;
 }
 
 export interface BootUnitItem {
@@ -666,7 +671,52 @@ export interface DiscoveredMdnsHost {
   os_hint: string;
   vlans_summary: string;
   hardware_summary: string;
-  discovery_via: "mdns" | "udp_broadcast" | string;
+  discovery_via:
+    | "mdns"
+    | "udp_broadcast"
+    | "ipv6_l2"
+    | "l2_raw_88b5"
+    | "arp_sniff"
+    | "lldp_sniff"
+    | string;
+  product_serial?: string;
+  system_uuid?: string;
+  hardware_model?: string;
+  ipv6_link_local?: string;
+  ipv4_addr?: string;
+  scope_id?: number;
+  local_nic_name?: string;
+  mac_vendor?: string;
+  ssh_banner?: string;
+  switch_port_hint?: string;
+  is_foreign_subnet?: boolean;
+  foreign_subnet_ipv4?: string;
+  vlan_tag_hint?: number;
+  l2_channels?: string[];
+}
+
+export interface L2DiscoveryReport {
+  hosts: DiscoveredMdnsHost[];
+  npcap_available: boolean;
+  npcap_version: string;
+  scanned_nics: string[];
+  active_engines: string[];
+}
+
+export interface L2TempIpReq {
+  target_mac: string;
+  target_ipv4_cidr: string;
+  scope_id?: number;
+  auth_password?: string;
+  private_key_path?: string;
+  passphrase?: string;
+}
+
+export interface OsEditionEntry {
+  index: number;
+  name: string;
+  display_name: string;
+  default_lang?: string;
 }
 
 export interface EmbeddedIsoEntry {
@@ -683,13 +733,23 @@ export interface IsoInspectResult {
   distro_id: string;
   distro_pretty_name: string;
   arch: string;
-  installer_engine: "squashfs_direct" | "alpine_sys" | "kickstart_kexec" | "preseed_kexec" | "unknown" | string;
+  installer_engine:
+    | "squashfs_direct"
+    | "alpine_sys"
+    | "kickstart_kexec"
+    | "preseed_kexec"
+    | "windows_unattend"
+    | "esxi_kickstart"
+    | "unknown"
+    | string;
   squashfs_paths: string[];
   kernel_path: string;
   initrd_path: string;
   boot_bios: boolean;
   boot_uefi: boolean;
   detail: string;
+  os_family?: "linux" | "windows" | "esxi" | "unknown" | string;
+  editions?: OsEditionEntry[];
 }
 
 export interface LiveIsoBuildReq {
@@ -707,6 +767,8 @@ export interface LiveIsoBuildReq {
   enable_mdns: boolean;
   bundle_offline_apks: boolean;
   embedded_payload_isos: string[];
+  slim_image?: boolean;
+  include_fallback_grub?: boolean;
 }
 
 export interface LiveIsoBuildProgressEvent {
@@ -751,6 +813,19 @@ export interface BareMetalInstallReq {
   apply_init_plan: boolean;
   init_plan?: BatchInitPlan;
   auto_reboot: boolean;
+  use_kexec?: boolean;
+  windows_edition_index?: number;
+  admin_password?: string;
+  target_hostname?: string;
+  enable_rdp?: boolean;
+  enable_ssh_on_target?: boolean;
+  inject_ssh_pubkey?: string;
+  virtio_driver_dir?: string;
+  bypass_win11_checks?: boolean;
+  static_ip_cidr?: string;
+  static_gateway?: string;
+  static_dns?: string[];
+  transport_prefer_http?: boolean;
 }
 
 export interface BareMetalInstallResult {
@@ -758,4 +833,56 @@ export interface BareMetalInstallResult {
   target_disk: string;
   reboot_triggered: boolean;
   summary: string;
+}
+
+export interface LocalNicCandidate {
+  ip: string;
+  label: string;
+}
+
+export interface NetbootStartReq {
+  bind_ip: string;
+  http_port: number;
+  enable_proxy_dhcp: boolean;
+  enable_mini_tftp: boolean;
+  live_iso_path?: string;
+}
+
+export interface NetbootShareEntry {
+  token: string;
+  iso_path: string;
+  file_name: string;
+  os_family: string;
+  distro_pretty_name: string;
+  size_bytes: number;
+  base_url: string;
+  requests_served: number;
+}
+
+export interface NetbootClientEvent {
+  timestamp: string;
+  client_ip: string;
+  mac: string;
+  uuid: string;
+  arch: string;
+  stage: string;
+  action_taken: string;
+}
+
+export interface NetbootStatus {
+  running: boolean;
+  bind_ip: string;
+  http_port: number;
+  proxy_dhcp_active: boolean;
+  proxy_dhcp_port67: boolean;
+  proxy_dhcp_port4011: boolean;
+  tftp_active: boolean;
+  has_ipxe_efi: boolean;
+  has_undionly_kpxe: boolean;
+  live_iso_path?: string;
+  boot_script_url: string;
+  active_shares: NetbootShareEntry[];
+  provisioned_hosts: string[];
+  recent_events: NetbootClientEvent[];
+  warning?: string;
 }

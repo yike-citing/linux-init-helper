@@ -153,13 +153,20 @@ if [ "$MAX_VLAN" -ge 2 ]; then
     [ "$CARRIER" = "0" ] && continue
 
     echo "[VLAN-SCAN] Stage 2: 并发探测 $nic 上 VLAN 1..${{MAX_VLAN}} DHCP..." > /dev/tty1 2>/dev/null || true
+    # Pure L2 passive sniff (802.1Q VLAN tags + LLDP switch port hint) before active sweep
+    if [ -x /usr/local/bin/linux-init-l2-sniff ]; then
+      /usr/local/bin/linux-init-l2-sniff "$nic" >/dev/null 2>&1 || true
+    fi
+    SNIFFED_VLANS=""
+    [ -f /run/linux-init/l2_vlans.txt ] && SNIFFED_VLANS=$(cat /run/linux-init/l2_vlans.txt 2>/dev/null || true)
     SEEN_FILE="$STATE_DIR/seen_${{nic}}.tmp"
     : > "$SEEN_FILE"
 
     BATCH=""
     CNT=0
-    for vid in $PRIORITY_LIST; do
+    for vid in $SNIFFED_VLANS $PRIORITY_LIST; do
       [ "$vid" -gt "$MAX_VLAN" ] && continue
+      grep -qx "$vid" "$SEEN_FILE" 2>/dev/null && continue
       echo "$vid" >> "$SEEN_FILE"
       BATCH="${{BATCH}}${{BATCH:+ }}$vid"
       CNT=$((CNT + 1))
@@ -243,6 +250,15 @@ if [ -n "$BEST_NET_IF" ] && [ -n "$BEST_NET_GW" ]; then
 fi
 
 echo "[${{JSON_ITEMS}}]" > "$REPORT_JSON"
+
+# Zero-DHCP fallback: start BusyBox zcip (169.254.x.x APIPA) so L2 direct-cable peers stay reachable
+if [ ! -s "$REPORT_TSV" ] && command -v zcip >/dev/null 2>&1 && [ -x /usr/local/libexec/linux-init-zcip-hook.sh ]; then
+  for nic in $PHYS_NICS; do
+    CARRIER=$(cat "/sys/class/net/${{nic}}/carrier" 2>/dev/null || echo 1)
+    [ "$CARRIER" = "0" ] && continue
+    zcip -q "$nic" /usr/local/libexec/linux-init-zcip-hook.sh >/dev/null 2>&1 &
+  done
+fi
 
 # Trigger Avahi/mDNS metadata refresh if helper exists
 if [ -x /usr/local/bin/linux-init-update-mdns ]; then

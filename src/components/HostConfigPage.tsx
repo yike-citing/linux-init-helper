@@ -238,6 +238,18 @@ export const HostConfigPage: React.FC<Props> = ({
   });
   const [installApplyInit, setInstallApplyInit] = useState<boolean>(true);
   const [installAutoReboot, setInstallAutoReboot] = useState<boolean>(true);
+  const [installUseKexec, setInstallUseKexec] = useState<boolean>(false);
+  const [installWinEditionIdx, setInstallWinEditionIdx] = useState<number>(1);
+  const [installAdminPwd, setInstallAdminPwd] = useState<string>("Admin@123456!");
+  const [installTargetHn, setInstallTargetHn] = useState<string>("");
+  const [installEnableRdp, setInstallEnableRdp] = useState<boolean>(true);
+  const [installEnableTargetSsh, setInstallEnableTargetSsh] = useState<boolean>(true);
+  const [installBypassWin11, setInstallBypassWin11] = useState<boolean>(false);
+  const [installVirtioDir, setInstallVirtioDir] = useState<string>("");
+  const [installStaticCidr, setInstallStaticCidr] = useState<string>("");
+  const [installStaticGw, setInstallStaticGw] = useState<string>("");
+  const [installStaticDns, setInstallStaticDns] = useState<string>("223.5.5.5");
+  const [installPreferHttp, setInstallPreferHttp] = useState<boolean>(true);
   const [installingOs, setInstallingOs] = useState<boolean>(false);
 
   useEffect(() => {
@@ -285,6 +297,9 @@ export const HostConfigPage: React.FC<Props> = ({
     try {
       const st = await api.mountTabIsoViaTunnel(tab.id, target);
       setTunnelStatus(st);
+      if (st.inspected?.editions?.length) {
+        setInstallWinEditionIdx(st.inspected.editions[0].index);
+      }
       message.success(
         `隧道挂载成功（${st.transport_mode === "nbd" ? "/dev/nbd0 直挂" : "HTTP Range 隧道"}）：${st.inspected?.distro_pretty_name || target}`
       );
@@ -338,6 +353,21 @@ export const HostConfigPage: React.FC<Props> = ({
         apply_init_plan: installApplyInit,
         init_plan: installApplyInit ? formStateToBatchPlan(f) : undefined,
         auto_reboot: installAutoReboot,
+        use_kexec: installUseKexec,
+        windows_edition_index: installWinEditionIdx,
+        admin_password: installAdminPwd || undefined,
+        target_hostname: installTargetHn.trim() || undefined,
+        enable_rdp: installEnableRdp,
+        enable_ssh_on_target: installEnableTargetSsh,
+        virtio_driver_dir: installVirtioDir.trim() || undefined,
+        bypass_win11_checks: installBypassWin11,
+        static_ip_cidr: installStaticCidr.trim() || undefined,
+        static_gateway: installStaticGw.trim() || undefined,
+        static_dns: installStaticDns
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        transport_prefer_http: installPreferHttp,
       });
       message.success(res.summary);
     } catch (e) {
@@ -1213,6 +1243,19 @@ export const HostConfigPage: React.FC<Props> = ({
             <Tag color={probe.is_root ? "green" : probe.can_sudo ? "blue" : "warning"}>
               {probe.is_root ? "root" : probe.can_sudo ? `${probe.privilege_tool || "sudo"}就绪` : "无sudo"}
             </Tag>
+            {probe.product_serial && (
+              <Tag color="geekblue">SN: {probe.product_serial}</Tag>
+            )}
+            {probe.boot_firmware && (
+              <Tag color="cyan">{probe.boot_firmware}</Tag>
+            )}
+            {probe.primary_nic_speed_mbps !== undefined && probe.primary_nic_speed_mbps !== null && (
+              <Tag color={probe.primary_nic_speed_mbps < 1000 ? "warning" : "green"}>
+                {probe.primary_nic_speed_mbps >= 1000
+                  ? `${(probe.primary_nic_speed_mbps / 1000).toFixed(0)}GbE`
+                  : `${probe.primary_nic_speed_mbps}Mb/s`}
+              </Tag>
+            )}
           </Space>
 
           <Space size={6}>
@@ -1347,7 +1390,7 @@ export const HostConfigPage: React.FC<Props> = ({
               title={
                 <Space>
                   <RocketOutlined style={{ color: "#1677ff" }} />
-                  <span>0. 裸机系统安装、SSH 加密隧道挂载 ISO 与 VLAN 1~4094 选路中心</span>
+                  <span>0. 跨生态裸机系统安装（Linux / Windows / ESXi）、高速 HTTP / SSH 隧道挂载与全 VLAN 选路中心</span>
                   {probe.is_live_installer && (
                     <Tag color="processing" style={{ margin: 0 }}>
                       已识别为 Live 装机引导环境
@@ -1472,7 +1515,7 @@ export const HostConfigPage: React.FC<Props> = ({
                       <Space.Compact style={{ width: "100%" }}>
                         <Input
                           size="small"
-                          placeholder="选择本机 Windows 系统安装 .iso（Ubuntu/Debian/Rocky/openEuler/Arch/Alpine）"
+                          placeholder="选择本机 OS 安装 .iso（Linux / Windows 10/11/Server / VMware ESXi 7/8）"
                           value={localIsoPath}
                           onChange={(e) => setLocalIsoPath(e.target.value)}
                         />
@@ -1563,52 +1606,195 @@ export const HostConfigPage: React.FC<Props> = ({
                           }))}
                         />
                       </Col>
-                      <Col span={4}>
-                        <Select
-                          size="small"
-                          style={{ width: "100%" }}
-                          value={installRootFs}
-                          onChange={setInstallRootFs}
-                          options={[
-                            { value: "ext4", label: "ext4" },
-                            { value: "xfs", label: "xfs" },
-                          ]}
-                        />
-                      </Col>
-                      <Col span={4}>
-                        <InputNumber
-                          size="small"
-                          addonBefore="Swap"
-                          min={0}
-                          max={32768}
-                          style={{ width: "100%" }}
-                          value={installSwapMb}
-                          onChange={(v) => setInstallSwapMb(Number(v ?? 2048))}
-                        />
-                      </Col>
-                      <Col span={4}>
-                        <InputNumber
-                          size="small"
-                          addonBefore="根%"
-                          min={50}
-                          max={100}
-                          style={{ width: "100%" }}
-                          value={installRootPct}
-                          onChange={(v) => setInstallRootPct(Number(v ?? 100))}
-                        />
-                      </Col>
-                      {installRootPct < 100 && (
-                        <Col span={8}>
-                          <Input
-                            size="small"
-                            addonBefore="数据盘挂载"
-                            value={installDataMp}
-                            onChange={(e) => setInstallDataMp(e.target.value)}
-                          />
-                        </Col>
+
+                      {tunnelStatus?.inspected?.os_family === "windows" ? (
+                        <>
+                          <Col span={12}>
+                            <Select
+                              size="small"
+                              style={{ width: "100%" }}
+                              placeholder="选择 Windows 版本 (WIM Index)"
+                              value={installWinEditionIdx}
+                              onChange={setInstallWinEditionIdx}
+                              options={(tunnelStatus.inspected.editions?.length
+                                ? tunnelStatus.inspected.editions
+                                : [{ index: 1, name: "Default", display_name: "Index 1 (默认版本)" }]
+                              ).map((ed) => ({
+                                value: ed.index,
+                                label: `Index ${ed.index}: ${ed.display_name}`,
+                              }))}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input.Password
+                              size="small"
+                              addonBefore="Admin密码"
+                              value={installAdminPwd}
+                              onChange={(e) => setInstallAdminPwd(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="计算机名"
+                              placeholder="WIN-NODE-01"
+                              value={installTargetHn}
+                              onChange={(e) => setInstallTargetHn(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="静态IP"
+                              placeholder="留空DHCP，如 10.0.1.10/24"
+                              value={installStaticCidr}
+                              onChange={(e) => setInstallStaticCidr(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="网关"
+                              placeholder="10.0.1.1"
+                              value={installStaticGw}
+                              onChange={(e) => setInstallStaticGw(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={6}>
+                            <Input
+                              size="small"
+                              addonBefore="DNS"
+                              value={installStaticDns}
+                              onChange={(e) => setInstallStaticDns(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={10}>
+                            <Space.Compact style={{ width: "100%" }}>
+                              <Input
+                                size="small"
+                                placeholder="可选 VirtIO/RAID 驱动目录 ($WinPE$Driver$)"
+                                value={installVirtioDir}
+                                onChange={(e) => setInstallVirtioDir(e.target.value)}
+                              />
+                              <Button
+                                size="small"
+                                icon={<FolderOpenOutlined />}
+                                onClick={async () => {
+                                  const d = await api.pickDirectory("选择 VirtIO / RAID 驱动目录");
+                                  if (d) setInstallVirtioDir(d);
+                                }}
+                              />
+                            </Space.Compact>
+                          </Col>
+                          <Col span={24}>
+                            <Space wrap size={10}>
+                              <Checkbox checked={installEnableRdp} onChange={(e) => setInstallEnableRdp(e.target.checked)}>
+                                开启远程桌面 (RDP 3389)
+                              </Checkbox>
+                              <Checkbox checked={installEnableTargetSsh} onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}>
+                                开启 Windows OpenSSH 并注入公钥
+                              </Checkbox>
+                              <Checkbox checked={installBypassWin11} onChange={(e) => setInstallBypassWin11(e.target.checked)}>
+                                绕过 Win11 TPM/SecureBoot
+                              </Checkbox>
+                            </Space>
+                          </Col>
+                        </>
+                      ) : tunnelStatus?.inspected?.os_family === "esxi" ? (
+                        <>
+                          <Col span={12}>
+                            <Input.Password
+                              size="small"
+                              addonBefore="root密码"
+                              placeholder="需符合 ESXi 复杂度"
+                              value={installAdminPwd}
+                              onChange={(e) => setInstallAdminPwd(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="主机名"
+                              placeholder="esxi-01.lab"
+                              value={installTargetHn}
+                              onChange={(e) => setInstallTargetHn(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="管理IP"
+                              placeholder="留空DHCP，如 10.0.1.20/24"
+                              value={installStaticCidr}
+                              onChange={(e) => setInstallStaticCidr(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              addonBefore="网关"
+                              placeholder="10.0.1.1"
+                              value={installStaticGw}
+                              onChange={(e) => setInstallStaticGw(e.target.value)}
+                            />
+                          </Col>
+                          <Col span={24}>
+                            <Checkbox checked={installEnableTargetSsh} onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}>
+                              首启自动开启 ESXi SSH / Shell 并写入 root 公钥（单盘自动执行 RAM 预加载 + %pre 清理）
+                            </Checkbox>
+                          </Col>
+                        </>
+                      ) : (
+                        <>
+                          <Col span={4}>
+                            <Select
+                              size="small"
+                              style={{ width: "100%" }}
+                              value={installRootFs}
+                              onChange={setInstallRootFs}
+                              options={[
+                                { value: "ext4", label: "ext4" },
+                                { value: "xfs", label: "xfs" },
+                              ]}
+                            />
+                          </Col>
+                          <Col span={4}>
+                            <InputNumber
+                              size="small"
+                              addonBefore="Swap"
+                              min={0}
+                              max={32768}
+                              style={{ width: "100%" }}
+                              value={installSwapMb}
+                              onChange={(v) => setInstallSwapMb(Number(v ?? 2048))}
+                            />
+                          </Col>
+                          <Col span={4}>
+                            <InputNumber
+                              size="small"
+                              addonBefore="根%"
+                              min={50}
+                              max={100}
+                              style={{ width: "100%" }}
+                              value={installRootPct}
+                              onChange={(v) => setInstallRootPct(Number(v ?? 100))}
+                            />
+                          </Col>
+                          {installRootPct < 100 && (
+                            <Col span={8}>
+                              <Input
+                                size="small"
+                                addonBefore="数据盘挂载"
+                                value={installDataMp}
+                                onChange={(e) => setInstallDataMp(e.target.value)}
+                              />
+                            </Col>
+                          )}
+                        </>
                       )}
-                      <Col span={installRootPct < 100 ? 16 : 24}>
-                        <Space wrap size={12}>
+
+                      <Col span={24}>
+                        <Space wrap size={10}>
                           <Space size={4}>
                             <span style={{ fontSize: 12 }}>持久化 VLAN:</span>
                             <InputNumber
@@ -1621,11 +1807,27 @@ export const HostConfigPage: React.FC<Props> = ({
                               onChange={(v) => setInstallVlanId(v ? Number(v) : undefined)}
                             />
                           </Space>
+                          {(!tunnelStatus?.inspected?.os_family || tunnelStatus.inspected.os_family === "linux") && (
+                            <>
+                              <Checkbox
+                                checked={installApplyInit}
+                                onChange={(e) => setInstallApplyInit(e.target.checked)}
+                              >
+                                chroot 联动执行下方已勾选项
+                              </Checkbox>
+                              <Checkbox
+                                checked={installUseKexec}
+                                onChange={(e) => setInstallUseKexec(e.target.checked)}
+                              >
+                                kexec 极速热切新内核
+                              </Checkbox>
+                            </>
+                          )}
                           <Checkbox
-                            checked={installApplyInit}
-                            onChange={(e) => setInstallApplyInit(e.target.checked)}
+                            checked={installPreferHttp}
+                            onChange={(e) => setInstallPreferHttp(e.target.checked)}
                           >
-                            装机后在 chroot 内联动执行下方已勾选项
+                            优先同网段 HTTP 直出
                           </Checkbox>
                           <Checkbox
                             checked={installAutoReboot}

@@ -26,6 +26,7 @@ import {
 import { api } from "../api/tauri";
 import type {
   DiscoveredMdnsHost,
+  L2DiscoveryReport,
   LocalKeyFileCandidate,
   SavedHostProfile,
   SshAuthMethod,
@@ -92,24 +93,35 @@ export const BatchAddTabsModal: React.FC<Props> = ({
   // Saved multi-select
   const [selectedSavedIds, setSelectedSavedIds] = useState<string[]>([]);
 
-  // mDNS LAN discovery state
+  // L2 / mDNS LAN discovery state
   const [mdnsScanning, setMdnsScanning] = useState(false);
   const [mdnsHosts, setMdnsHosts] = useState<DiscoveredMdnsHost[]>([]);
+  const [l2Report, setL2Report] = useState<L2DiscoveryReport | null>(null);
   const [selectedMdnsIds, setSelectedMdnsIds] = useState<string[]>([]);
+  const [snBindCsv, setSnBindCsv] = useState<string>("");
 
   const handleScanMdns = async () => {
     setMdnsScanning(true);
     try {
-      const list = await api.discoverLanMdnsHosts(2000);
-      setMdnsHosts(list);
-      setSelectedMdnsIds(list.filter((h) => h.is_live_installer).map((h) => h.id));
-      if (list.length === 0) {
-        message.info("局域网暂未发现广播 mDNS 的主机");
+      const report = await api.discoverL2Hosts(2200);
+      setL2Report(report);
+      setMdnsHosts(report.hosts);
+      setSelectedMdnsIds(
+        report.hosts
+          .filter((h) => h.is_live_installer || !!h.ipv6_link_local)
+          .map((h) => h.id)
+      );
+      if (report.hosts.length === 0) {
+        message.info("二层链路域与局域网暂未发现活跃主机");
       } else {
-        message.success(`扫描完成，发现 ${list.length} 台主机`);
+        message.success(
+          `扫描完成，发现 ${report.hosts.length} 台主机${
+            report.npcap_available ? "（Npcap 0x88B5 已启用）" : "（零驱动二层模式）"
+          }`
+        );
       }
     } catch (e) {
-      message.error(`mDNS 扫描失败: ${String(e)}`);
+      message.error(`二层/局域网扫描失败: ${String(e)}`);
     } finally {
       setMdnsScanning(false);
     }
@@ -220,18 +232,37 @@ export const BatchAddTabsModal: React.FC<Props> = ({
         message.warning("请先扫描并勾选至少一台 mDNS 发现的主机");
         return;
       }
+      const snMap: Record<string, { hn?: string; ip?: string; gw?: string }> = {};
+      for (const line of snBindCsv.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t || t.startsWith("#")) continue;
+        const cols = t.split(/[,\t]+/).map((c) => c.trim());
+        if (!cols[0]) continue;
+        const key = cols[0].toLowerCase().replace(/[:-]/g, "");
+        snMap[key] = { hn: cols[1] || undefined, ip: cols[2] || undefined, gw: cols[3] || undefined };
+      }
       const seeds: BatchTabSeed[] = mdnsHosts
         .filter((h) => selectedMdnsIds.includes(h.id))
         .map((h, idx) => {
+          const norm = (s?: string) => (s || "").toLowerCase().replace(/[:-]/g, "");
+          const matched =
+            (norm(h.product_serial) && snMap[norm(h.product_serial)]) ||
+            (norm(h.system_uuid) && snMap[norm(h.system_uuid)]) ||
+            (norm(h.mac) && snMap[norm(h.mac)]) ||
+            undefined;
           const padded = String(idx + 1).padStart(2, "0");
           const lastOct = h.ip.split(".").pop() || String(idx + 1);
-          const targetHostname = hostnameTpl
-            .trim()
-            .replace(/\{n\}/g, padded)
-            .replace(/\{ip4\}/g, lastOct);
+          const targetHostname =
+            matched?.hn ||
+            hostnameTpl
+              .trim()
+              .replace(/\{n\}/g, padded)
+              .replace(/\{ip4\}/g, lastOct);
+          const targetHostAddr =
+            h.is_foreign_subnet && h.ipv6_link_local ? h.ipv6_link_local : h.ip;
           return {
             config: {
-              host: h.ip,
+              host: targetHostAddr,
               port: h.ssh_port || 22,
               username: username.trim() || "root",
               auth_method: authMethod,
@@ -240,6 +271,8 @@ export const BatchAddTabsModal: React.FC<Props> = ({
               sudo_password: sudoPwd || undefined,
             },
             targetHostname: targetHostname || undefined,
+            targetStaticIp: matched?.ip,
+            targetGateway: matched?.gw,
           };
         });
       onSubmitBatchTabs(seeds, concurrency);
@@ -302,15 +335,22 @@ export const BatchAddTabsModal: React.FC<Props> = ({
             key: "mdns",
             label: (
               <span>
-                <RadarChartOutlined /> mDNS 局域网自动发现
+                <RadarChartOutlined /> 二层 / mDNS 自动发现
               </span>
             ),
             children: (
               <Space direction="vertical" style={{ width: "100%" }} size={10}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    自动发现广播 `_linux-init._tcp.local` 与 `_ssh._tcp.local` 的最小引导盘及常规 Linux 主机
-                  </Typography.Text>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Space size={6} wrap>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      IPv6 链路本地直连 (ff02::1/fe80::) · 受限广播 · mDNS · 可选 Npcap 0x88B5 纯裸帧
+                    </Typography.Text>
+                    {l2Report && (
+                      <Tag color={l2Report.npcap_available ? "geekblue" : "default"} style={{ margin: 0, fontSize: 10.5 }}>
+                        {l2Report.npcap_available ? "Npcap 纯二层已启用" : "零驱动二层模式"}
+                      </Tag>
+                    )}
+                  </Space>
                   <Button
                     type="primary"
                     size="small"
@@ -318,7 +358,7 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                     loading={mdnsScanning}
                     onClick={handleScanMdns}
                   >
-                    {mdnsScanning ? "扫描中..." : "开始 mDNS 扫描"}
+                    {mdnsScanning ? "扫描中..." : "开始二层 / mDNS 扫描"}
                   </Button>
                 </div>
 
@@ -379,9 +419,36 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                             <Space wrap size={6}>
                               <Typography.Text strong>{h.hostname}</Typography.Text>
                               <Typography.Text code>{h.ip}:{h.ssh_port}</Typography.Text>
-                              <Tag color={h.is_live_installer ? "processing" : "default"} style={{ margin: 0 }}>
-                                {h.is_live_installer ? "Live 装机盘" : h.os_hint}
+                              <Tag color={h.is_live_installer ? "processing" : h.discovery_via === "arp_sniff" ? "orange" : h.discovery_via === "ipv6_l2" ? "cyan" : "default"} style={{ margin: 0 }}>
+                                {h.is_live_installer
+                                  ? h.l2_channels?.includes("l2_raw_88b5")
+                                    ? "0x88B5 Live"
+                                    : "Live 装机盘"
+                                  : h.os_hint}
                               </Tag>
+                              {h.mac_vendor && (
+                                <Tag style={{ margin: 0 }}>{h.mac_vendor}</Tag>
+                              )}
+                              {h.is_foreign_subnet && h.foreign_subnet_ipv4 && (
+                                <Tag color="orange" style={{ margin: 0 }}>
+                                  异网段IP: {h.foreign_subnet_ipv4}
+                                </Tag>
+                              )}
+                              {h.switch_port_hint && (
+                                <Tag color="purple" style={{ margin: 0 }}>口: {h.switch_port_hint}</Tag>
+                              )}
+                              {h.vlan_tag_hint && (
+                                <Tag color="purple" style={{ margin: 0 }}>VLAN {h.vlan_tag_hint}</Tag>
+                              )}
+                              {h.ssh_banner && (
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>{h.ssh_banner}</Typography.Text>
+                              )}
+                              {h.product_serial && (
+                                <Tag color="cyan" style={{ margin: 0 }}>SN: {h.product_serial}</Tag>
+                              )}
+                              {h.hardware_model && (
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>{h.hardware_model}</Typography.Text>
+                              )}
                               {h.vlans_summary && (
                                 <Tag color="purple" style={{ margin: 0 }}>VLAN: {h.vlans_summary}</Tag>
                               )}
@@ -394,6 +461,19 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                       </Space>
                     </Checkbox.Group>
                   )}
+                </div>
+
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    [可选] 按机器 SMBIOS SN / UUID / MAC 自动绑定目标主机名与静态 IP（每行：SN或MAC, 主机名, 静态IP/掩码, 网关）
+                  </Typography.Text>
+                  <Input.TextArea
+                    rows={2}
+                    style={{ marginTop: 4, fontFamily: "Cascadia Mono, Consolas, monospace", fontSize: 11.5 }}
+                    placeholder="# 示例：DELL-SN-998877,srv-01,10.0.10.11/24,10.0.10.1"
+                    value={snBindCsv}
+                    onChange={(e) => setSnBindCsv(e.target.value)}
+                  />
                 </div>
               </Space>
             ),
