@@ -85,6 +85,418 @@ export interface SystemUserInfo {
   is_current_login: boolean;
 }
 
+export type OsFamily = "linux" | "windows" | "esxi";
+
+export interface WinLocalUserEntry {
+  name: string;
+  enabled: boolean;
+  full_name: string;
+  password_never_expires: boolean;
+  groups: string[];
+  is_builtin_admin: boolean;
+  is_current_login: boolean;
+}
+
+export interface WinPartitionEntry {
+  number: number;
+  drive_letter: string;
+  label: string;
+  fs_type: string;
+  size_bytes: number;
+  free_bytes: number;
+  part_type: string;
+  is_boot: boolean;
+  is_system: boolean;
+  is_protected: boolean;
+}
+
+export interface WinDiskEntry {
+  number: number;
+  friendly_name: string;
+  size_bytes: number;
+  partition_style: string;
+  bus_type: string;
+  is_boot: boolean;
+  is_system: boolean;
+  is_offline: boolean;
+  is_readonly: boolean;
+  partitions: WinPartitionEntry[];
+}
+
+export interface WinFwProfileStatus {
+  name: string;
+  enabled: boolean;
+  default_inbound: string;
+  default_outbound: string;
+}
+
+export interface WinOptionalFeatureEntry {
+  name: string;
+  display_name: string;
+  enabled: boolean;
+}
+
+export interface WinScheduledTaskEntry {
+  name: string;
+  path: string;
+  state: string;
+  run_as: string;
+  command: string;
+  is_managed: boolean;
+}
+
+export interface WindowsProbeInfo {
+  edition: string;
+  build_number: string;
+  workgroup_or_domain: string;
+  is_domain_joined: boolean;
+  uac_enabled: boolean;
+  uac_consent_level: number;
+  builtin_admin_name: string;
+  builtin_admin_enabled: boolean;
+  openssh_default_shell: string;
+  rdp_enabled: boolean;
+  rdp_port: number;
+  rdp_nla_enabled: boolean;
+  winrm_enabled: boolean;
+  active_power_plan: string;
+  hibernate_enabled: boolean;
+  windows_update_policy: string;
+  pagefile_auto: boolean;
+  pagefile_summary: string;
+  has_winget: boolean;
+  local_users: WinLocalUserEntry[];
+  local_groups: string[];
+  disks: WinDiskEntry[];
+  firewall_profiles: WinFwProfileStatus[];
+  optional_features: WinOptionalFeatureEntry[];
+  scheduled_tasks: WinScheduledTaskEntry[];
+}
+
+export interface EsxiAccountEntry {
+  username: string;
+  description: string;
+  role: string;
+  is_current_login: boolean;
+}
+
+export interface EsxiVmnicEntry {
+  name: string;
+  driver: string;
+  mac: string;
+  link_up: boolean;
+  speed_mbps: number;
+  mtu: number;
+}
+
+export interface EsxiPortGroupEntry {
+  name: string;
+  vswitch: string;
+  vlan_id: number;
+  active_clients: number;
+}
+
+export interface EsxiVswitchEntry {
+  name: string;
+  uplinks: string[];
+  mtu: number;
+  portgroups: EsxiPortGroupEntry[];
+}
+
+export interface EsxiVmknicEntry {
+  name: string;
+  portgroup: string;
+  ipv4_cidr: string;
+  gateway: string;
+  is_dhcp: boolean;
+  vlan_id: number;
+  mac: string;
+}
+
+export interface EsxiDiskEntry {
+  device_id: string;
+  display_name: string;
+  size_bytes: number;
+  is_ssd: boolean;
+  is_system_disk: boolean;
+  has_vmfs: boolean;
+  datastore_name: string;
+}
+
+export interface EsxiDatastoreEntry {
+  name: string;
+  uuid: string;
+  fs_type: string;
+  capacity_bytes: number;
+  free_bytes: number;
+  device_id: string;
+  is_default_datastore1: boolean;
+}
+
+export interface EsxiFirewallRulesetEntry {
+  id: string;
+  enabled: boolean;
+  allowed_all_ip: boolean;
+  allowed_ips: string[];
+  is_ssh_protected: boolean;
+}
+
+export interface EsxiVibEntry {
+  name: string;
+  version: string;
+  vendor: string;
+  acceptance_level: string;
+  install_date: string;
+}
+
+export interface EsxiProbeInfo {
+  version: string;
+  build: string;
+  lockdown_mode: string;
+  ssh_service_running: boolean;
+  ssh_service_policy: string;
+  shell_service_running: boolean;
+  shell_service_policy: string;
+  suppress_shell_warning: boolean;
+  shell_timeout_sec: number;
+  account_lock_failures: number;
+  account_unlock_time_sec: number;
+  password_quality_control: string;
+  ntp_servers: string[];
+  ntp_service_running: boolean;
+  ntp_service_policy: string;
+  firewall_enabled: boolean;
+  acceptance_level: string;
+  local_sh_content: string;
+  accounts: EsxiAccountEntry[];
+  vmnics: EsxiVmnicEntry[];
+  vswitches: EsxiVswitchEntry[];
+  vmknics: EsxiVmknicEntry[];
+  disks: EsxiDiskEntry[];
+  datastores: EsxiDatastoreEntry[];
+  rulesets: EsxiFirewallRulesetEntry[];
+  vibs: EsxiVibEntry[];
+}
+
+export interface WinUserCreateReq {
+  username: string;
+  password: string;
+  full_name: string;
+  groups: string[];
+  password_never_expires: boolean;
+  user_cannot_change_password: boolean;
+}
+
+export interface WinUserModifyReq {
+  old_username: string;
+  new_username: string;
+  set_enabled?: boolean;
+  password_never_expires?: boolean;
+  add_groups: string[];
+  remove_groups: string[];
+}
+
+export interface WinPartitionSpec {
+  size_percent: number;
+  fs_type: "NTFS" | "ReFS" | "exFAT" | "FAT32" | string;
+  drive_letter: string;
+  label: string;
+}
+
+export interface WinStorageTaskSpec {
+  op_type: "init_disk" | "format_volume" | "change_letter";
+  disk_number: number;
+  partition_number?: number;
+  partition_style: "GPT" | "MBR" | string;
+  partitions: WinPartitionSpec[];
+  fs_type: string;
+  drive_letter: string;
+  label: string;
+}
+
+export interface WinScheduledTaskReq {
+  name: string;
+  description: string;
+  local_script_path?: string;
+  script_kind: "ps1" | "bat";
+  script_content: string;
+  script_args: string;
+  run_as_user: string;
+  delay_sec: number;
+  run_immediately: boolean;
+}
+
+export interface WinFirewallConfigReq {
+  profile_action: "keep" | "enable" | "disable";
+  target_profiles: string[];
+  icmp_ping_action: "keep" | "allow" | "deny";
+  add_rules: FirewallRuleSpec[];
+  remove_rule_names: string[];
+}
+
+export interface WindowsInitPlan {
+  enable_create_user: boolean;
+  create_user?: WinUserCreateReq;
+  enable_modify_user: boolean;
+  modify_user?: WinUserModifyReq;
+  enable_change_pwd: boolean;
+  change_pwd?: UserPasswordReq;
+  enable_delete_user: boolean;
+  delete_username: string;
+  enable_builtin_admin_policy: boolean;
+  builtin_admin_action: "keep" | "enable" | "disable";
+  builtin_admin_rename_to: string;
+  builtin_admin_new_password: string;
+  enable_uac_policy: boolean;
+  uac_mode: "keep" | "default" | "low" | "off";
+  enable_ssh_key: boolean;
+  ssh_key?: SshKeySetupReq;
+  enable_ssh_password_policy: boolean;
+  ssh_password_auth: "keep" | "no" | "yes";
+  enable_ssh_default_shell: boolean;
+  ssh_default_shell: "powershell" | "cmd" | string;
+  enable_rdp_config: boolean;
+  rdp_enabled: boolean;
+  rdp_nla_enabled: boolean;
+  rdp_port: number;
+  enable_winrm_config: boolean;
+  winrm_enabled: boolean;
+  enable_computer_name: boolean;
+  computer_name: string;
+  enable_workgroup: boolean;
+  workgroup: string;
+  auto_reboot_after_rename: boolean;
+  renew_dhcp_hostname: boolean;
+  enable_network_discovery: boolean;
+  enable_ip_change: boolean;
+  ip_config?: IpConfigReq;
+  enable_timezone_ntp: boolean;
+  timezone: string;
+  enable_ntp: boolean;
+  ntp_server: string;
+  enable_power_policy: boolean;
+  set_high_performance_plan: boolean;
+  disable_hibernate: boolean;
+  disable_sleep_standby: boolean;
+  disable_nic_power_save: boolean;
+  enable_update_policy: boolean;
+  windows_update_policy: "keep" | "no_auto_reboot" | "pause" | "disable_service";
+  enable_ui_tweaks: boolean;
+  disable_server_manager_popup: boolean;
+  show_file_extensions: boolean;
+  regen_ssh_host_keys: boolean;
+  clean_temp_and_logs: boolean;
+  enable_custom_ps_script: boolean;
+  custom_ps_script: string;
+  enable_features_mgmt: boolean;
+  enable_features: string[];
+  disable_features: string[];
+  enable_winget_mgmt: boolean;
+  winget_mirror: "keep" | "ustc" | "official";
+  install_packages: string[];
+  remove_packages: string[];
+  enable_firewall_mgmt: boolean;
+  firewall_mgmt?: WinFirewallConfigReq;
+  install_c_drive_gb?: number;
+  enable_storage_mgmt: boolean;
+  storage_tasks: WinStorageTaskSpec[];
+  enable_pagefile: boolean;
+  pagefile_mode: "keep" | "auto" | "fixed";
+  pagefile_drive: string;
+  pagefile_size_mb: number;
+  enable_scheduled_task: boolean;
+  scheduled_task?: WinScheduledTaskReq;
+}
+
+export interface EsxiAccountCreateReq {
+  username: string;
+  password: string;
+  description: string;
+  role: "Admin" | "ReadOnly" | "NoAccess";
+}
+
+export interface EsxiAccountRoleReq {
+  username: string;
+  role: "Admin" | "ReadOnly" | "NoAccess";
+}
+
+export interface EsxiPortGroupSpec {
+  name: string;
+  vswitch: string;
+  vlan_id: number;
+}
+
+export interface EsxiDatastoreTaskSpec {
+  op_type: "rename_datastore" | "create_vmfs6";
+  old_name: string;
+  new_name: string;
+  device_id: string;
+  mark_ssd: boolean;
+}
+
+export interface EsxiRulesetUpdateSpec {
+  id: string;
+  enabled: boolean;
+  allowed_all_ip: boolean;
+  allowed_ips: string[];
+}
+
+export interface EsxiLocalShReq {
+  name: string;
+  local_script_path?: string;
+  script_content: string;
+  run_immediately: boolean;
+}
+
+export interface EsxiInitPlan {
+  enable_create_account: boolean;
+  create_account?: EsxiAccountCreateReq;
+  enable_change_pwd: boolean;
+  change_pwd?: UserPasswordReq;
+  enable_change_role: boolean;
+  change_role?: EsxiAccountRoleReq;
+  enable_delete_account: boolean;
+  delete_username: string;
+  relax_password_policy: boolean;
+  enable_lockout_policy: boolean;
+  account_lock_failures: number;
+  account_unlock_time_sec: number;
+  enable_ssh_key: boolean;
+  ssh_key?: SshKeySetupReq;
+  enable_ssh_password_policy: boolean;
+  ssh_password_auth: "keep" | "no" | "yes";
+  enable_services_policy: boolean;
+  ssh_service_action: "keep" | "enable_on" | "disable_off";
+  shell_service_action: "keep" | "enable_on" | "disable_off";
+  suppress_shell_warning: boolean;
+  enable_shell_timeout: boolean;
+  shell_timeout_sec: number;
+  enable_lockdown_policy: boolean;
+  lockdown_mode: "keep" | "disabled" | "normal";
+  mgmt_vmnic: string;
+  enable_hostname: boolean;
+  fqdn_hostname: string;
+  enable_ntp: boolean;
+  ntp_servers: string[];
+  enable_portgroups: boolean;
+  add_portgroups: EsxiPortGroupSpec[];
+  remove_portgroups: string[];
+  enable_ip_change: boolean;
+  ip_config?: IpConfigReq;
+  enable_storage_mgmt: boolean;
+  datastore_tasks: EsxiDatastoreTaskSpec[];
+  enable_firewall_mgmt: boolean;
+  firewall_rulesets: EsxiRulesetUpdateSpec[];
+  enable_acceptance_level: boolean;
+  acceptance_level: string;
+  enable_vib_ops: boolean;
+  install_vib_path_or_url: string;
+  install_vib_is_local_file: boolean;
+  remove_vib_names: string[];
+  enable_local_sh: boolean;
+  local_sh?: EsxiLocalShReq;
+}
+
 export interface HostProbeInfo {
   connected_host: string;
   connected_port: number;
@@ -152,6 +564,9 @@ export interface HostProbeInfo {
   hardware_model?: string;
   boot_firmware?: string;
   primary_nic_speed_mbps?: number;
+  os_family?: OsFamily;
+  windows_info?: WindowsProbeInfo;
+  esxi_info?: EsxiProbeInfo;
 }
 
 export interface BootUnitItem {
@@ -415,7 +830,7 @@ export interface DiskPartitionSpec {
 }
 
 export interface StorageTaskSpec {
-  op_type: "init_disk" | "mount_or_format_part" | "unmount_part";
+  op_type: "init_disk" | "mount_or_format_part" | "unmount_part" | "wipe_disk";
   device_path: string;
   label_type: "gpt" | "msdos";
   partitions: DiskPartitionSpec[];
@@ -495,6 +910,9 @@ export interface BatchInitPlan {
   firewall_mgmt?: FirewallConfigReq;
   enable_storage_mgmt?: boolean;
   storage_mgmt?: StorageConfigReq;
+  target_os_family?: OsFamily;
+  windows_plan?: WindowsInitPlan;
+  esxi_plan?: EsxiInitPlan;
 }
 
 export interface InitTemplate {
@@ -502,6 +920,7 @@ export interface InitTemplate {
   name: string;
   description: string;
   updated_at: string;
+  os_family?: OsFamily;
   plan: BatchInitPlan;
 }
 
@@ -844,6 +1263,8 @@ export interface BareMetalInstallReq {
   static_gateway?: string;
   static_dns?: string[];
   transport_prefer_http?: boolean;
+  c_drive_size_gb?: number;
+  esxi_mgmt_vmnic?: string;
 }
 
 export interface BareMetalInstallResult {

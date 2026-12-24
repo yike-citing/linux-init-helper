@@ -78,17 +78,25 @@ export const MultiTabExecModal: React.FC<Props> = ({
       return;
     }
 
-    const activePlan = formStateToBatchPlan(activeTab.form);
+    const activeOs = activeTab.probe?.os_family || "linux";
+    const activePlan = formStateToBatchPlan(activeTab.form, activeOs);
     const items: MultiTabExecItem[] = targets.map((t) => {
+      const tOs = t.probe?.os_family || "linux";
       if (planMode === "per_tab") {
         return {
           tab_id: t.id,
-          plan: formStateToBatchPlan(t.form),
+          plan: formStateToBatchPlan(t.form, tOs),
         };
       }
-      // 同步当前激活标签页的通用策略，但严格保留每台机器各自的主机名与静态 IP！
+      // 同步当前激活标签页的通用策略，严禁跨系统类型广播（仅同 os_family 允许同步）
+      if (tOs !== activeOs) {
+        return {
+          tab_id: t.id,
+          plan: formStateToBatchPlan(t.form, tOs),
+        };
+      }
       const cloned = structuredClone(activePlan);
-      const tabOwnPlan = formStateToBatchPlan(t.form);
+      const tabOwnPlan = formStateToBatchPlan(t.form, tOs);
 
       // 主机名策略：若该标签页自身勾选并填写了不同主机名则优先用该标签自己的
       if (t.form.checkHostname && t.form.newHostname.trim()) {
@@ -203,6 +211,9 @@ export const MultiTabExecModal: React.FC<Props> = ({
             <Typography.Text strong>
               {row.probe?.connected_host}:{row.probe?.connected_port}
             </Typography.Text>
+            <Tag color={row.probe?.os_family === "windows" ? "cyan" : row.probe?.os_family === "esxi" ? "purple" : "default"} style={{ margin: 0, fontSize: 10 }}>
+              {row.probe?.os_family === "windows" ? "Win" : row.probe?.os_family === "esxi" ? "ESXi" : "Linux"}
+            </Tag>
             {row.id === activeTab.id && <Tag color="blue">当前页</Tag>}
           </Space>
           <div style={{ fontSize: 11.5, color: "#64748b" }}>

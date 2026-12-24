@@ -37,6 +37,15 @@ pub struct SavedHostProfile {
     pub last_connected_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsFamily {
+    #[default]
+    Linux,
+    Windows,
+    Esxi,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DistroFamily {
@@ -210,6 +219,349 @@ pub struct HostProbeInfo {
     pub boot_firmware: String,
     #[serde(default)]
     pub primary_nic_speed_mbps: Option<u32>,
+    #[serde(default)]
+    pub os_family: OsFamily,
+    #[serde(default)]
+    pub windows_info: Option<WindowsProbeInfo>,
+    #[serde(default)]
+    pub esxi_info: Option<EsxiProbeInfo>,
+}
+
+// ==================== Windows Probe Models ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinLocalUserEntry {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub password_never_expires: bool,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub is_builtin_admin: bool,
+    #[serde(default)]
+    pub is_current_login: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinPartitionEntry {
+    pub number: u32,
+    #[serde(default)]
+    pub drive_letter: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub fs_type: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    #[serde(default)]
+    pub part_type: String,
+    #[serde(default)]
+    pub is_boot: bool,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub is_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinDiskEntry {
+    pub number: u32,
+    #[serde(default)]
+    pub friendly_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub partition_style: String,
+    #[serde(default)]
+    pub bus_type: String,
+    #[serde(default)]
+    pub is_boot: bool,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub is_offline: bool,
+    #[serde(default)]
+    pub is_readonly: bool,
+    #[serde(default)]
+    pub partitions: Vec<WinPartitionEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinFwProfileStatus {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_inbound: String,
+    #[serde(default)]
+    pub default_outbound: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinOptionalFeatureEntry {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinScheduledTaskEntry {
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub run_as: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub is_managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WindowsProbeInfo {
+    #[serde(default)]
+    pub edition: String,
+    #[serde(default)]
+    pub build_number: String,
+    #[serde(default)]
+    pub workgroup_or_domain: String,
+    #[serde(default)]
+    pub is_domain_joined: bool,
+    #[serde(default)]
+    pub uac_enabled: bool,
+    #[serde(default)]
+    pub uac_consent_level: u32,
+    #[serde(default)]
+    pub builtin_admin_name: String,
+    #[serde(default)]
+    pub builtin_admin_enabled: bool,
+    #[serde(default)]
+    pub openssh_default_shell: String,
+    #[serde(default)]
+    pub rdp_enabled: bool,
+    #[serde(default)]
+    pub rdp_port: u16,
+    #[serde(default)]
+    pub rdp_nla_enabled: bool,
+    #[serde(default)]
+    pub winrm_enabled: bool,
+    #[serde(default)]
+    pub active_power_plan: String,
+    #[serde(default)]
+    pub hibernate_enabled: bool,
+    #[serde(default)]
+    pub windows_update_policy: String,
+    #[serde(default)]
+    pub pagefile_auto: bool,
+    #[serde(default)]
+    pub pagefile_summary: String,
+    #[serde(default)]
+    pub has_winget: bool,
+    #[serde(default)]
+    pub local_users: Vec<WinLocalUserEntry>,
+    #[serde(default)]
+    pub local_groups: Vec<String>,
+    #[serde(default)]
+    pub disks: Vec<WinDiskEntry>,
+    #[serde(default)]
+    pub firewall_profiles: Vec<WinFwProfileStatus>,
+    #[serde(default)]
+    pub optional_features: Vec<WinOptionalFeatureEntry>,
+    #[serde(default)]
+    pub scheduled_tasks: Vec<WinScheduledTaskEntry>,
+}
+
+// ==================== ESXi Probe Models ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiAccountEntry {
+    pub username: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub is_current_login: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiVmnicEntry {
+    pub name: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub link_up: bool,
+    #[serde(default)]
+    pub speed_mbps: u32,
+    #[serde(default)]
+    pub mtu: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiPortGroupEntry {
+    pub name: String,
+    #[serde(default)]
+    pub vswitch: String,
+    #[serde(default)]
+    pub vlan_id: u16,
+    #[serde(default)]
+    pub active_clients: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiVswitchEntry {
+    pub name: String,
+    #[serde(default)]
+    pub uplinks: Vec<String>,
+    #[serde(default)]
+    pub mtu: u32,
+    #[serde(default)]
+    pub portgroups: Vec<EsxiPortGroupEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiVmknicEntry {
+    pub name: String,
+    #[serde(default)]
+    pub portgroup: String,
+    #[serde(default)]
+    pub ipv4_cidr: String,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(default)]
+    pub is_dhcp: bool,
+    #[serde(default)]
+    pub vlan_id: u16,
+    #[serde(default)]
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiDiskEntry {
+    pub device_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub is_ssd: bool,
+    #[serde(default)]
+    pub is_system_disk: bool,
+    #[serde(default)]
+    pub has_vmfs: bool,
+    #[serde(default)]
+    pub datastore_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiDatastoreEntry {
+    pub name: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub fs_type: String,
+    #[serde(default)]
+    pub capacity_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub is_default_datastore1: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiFirewallRulesetEntry {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_all_ip: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub is_ssh_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiVibEntry {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub acceptance_level: String,
+    #[serde(default)]
+    pub install_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiProbeInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build: String,
+    #[serde(default)]
+    pub lockdown_mode: String,
+    #[serde(default)]
+    pub ssh_service_running: bool,
+    #[serde(default)]
+    pub ssh_service_policy: String,
+    #[serde(default)]
+    pub shell_service_running: bool,
+    #[serde(default)]
+    pub shell_service_policy: String,
+    #[serde(default)]
+    pub suppress_shell_warning: bool,
+    #[serde(default)]
+    pub shell_timeout_sec: u32,
+    #[serde(default)]
+    pub account_lock_failures: u32,
+    #[serde(default)]
+    pub account_unlock_time_sec: u32,
+    #[serde(default)]
+    pub password_quality_control: String,
+    #[serde(default)]
+    pub ntp_servers: Vec<String>,
+    #[serde(default)]
+    pub ntp_service_running: bool,
+    #[serde(default)]
+    pub ntp_service_policy: String,
+    #[serde(default)]
+    pub firewall_enabled: bool,
+    #[serde(default)]
+    pub acceptance_level: String,
+    #[serde(default)]
+    pub local_sh_content: String,
+    #[serde(default)]
+    pub accounts: Vec<EsxiAccountEntry>,
+    #[serde(default)]
+    pub vmnics: Vec<EsxiVmnicEntry>,
+    #[serde(default)]
+    pub vswitches: Vec<EsxiVswitchEntry>,
+    #[serde(default)]
+    pub vmknics: Vec<EsxiVmknicEntry>,
+    #[serde(default)]
+    pub disks: Vec<EsxiDiskEntry>,
+    #[serde(default)]
+    pub datastores: Vec<EsxiDatastoreEntry>,
+    #[serde(default)]
+    pub rulesets: Vec<EsxiFirewallRulesetEntry>,
+    #[serde(default)]
+    pub vibs: Vec<EsxiVibEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -864,6 +1216,498 @@ pub struct BatchInitPlan {
     pub enable_storage_mgmt: bool,
     #[serde(default)]
     pub storage_mgmt: Option<StorageConfigReq>,
+
+    #[serde(default)]
+    pub target_os_family: OsFamily,
+    #[serde(default)]
+    pub windows_plan: Option<WindowsInitPlan>,
+    #[serde(default)]
+    pub esxi_plan: Option<EsxiInitPlan>,
+}
+
+// ==================== Windows Init Plan Models ====================
+
+fn default_win_tz() -> String {
+    "China Standard Time".to_string()
+}
+
+fn default_win_workgroup() -> String {
+    "WORKGROUP".to_string()
+}
+
+fn default_rdp_port() -> u16 {
+    3389
+}
+
+fn default_win_ntfs() -> String {
+    "NTFS".to_string()
+}
+
+fn default_win_system_user() -> String {
+    "SYSTEM".to_string()
+}
+
+fn default_esxi_admin_role() -> String {
+    "Admin".to_string()
+}
+
+fn default_esxi_vmnic0() -> String {
+    "vmnic0".to_string()
+}
+
+fn default_esxi_vswitch0() -> String {
+    "vSwitch0".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinUserCreateReq {
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default = "default_true")]
+    pub password_never_expires: bool,
+    #[serde(default)]
+    pub user_cannot_change_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinUserModifyReq {
+    pub old_username: String,
+    #[serde(default)]
+    pub new_username: String,
+    #[serde(default)]
+    pub set_enabled: Option<bool>,
+    #[serde(default)]
+    pub password_never_expires: Option<bool>,
+    #[serde(default)]
+    pub add_groups: Vec<String>,
+    #[serde(default)]
+    pub remove_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinPartitionSpec {
+    #[serde(default = "default_100_u8")]
+    pub size_percent: u8,
+    #[serde(default = "default_win_ntfs")]
+    pub fs_type: String,
+    #[serde(default)]
+    pub drive_letter: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+fn default_100_u8() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinStorageTaskSpec {
+    /// "init_disk" | "format_volume" | "change_letter"
+    pub op_type: String,
+    pub disk_number: u32,
+    #[serde(default)]
+    pub partition_number: Option<u32>,
+    #[serde(default = "default_gpt")]
+    pub partition_style: String,
+    #[serde(default)]
+    pub partitions: Vec<WinPartitionSpec>,
+    #[serde(default = "default_win_ntfs")]
+    pub fs_type: String,
+    #[serde(default)]
+    pub drive_letter: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinScheduledTaskReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub local_script_path: Option<String>,
+    /// "ps1" | "bat"
+    #[serde(default = "default_ps1")]
+    pub script_kind: String,
+    #[serde(default)]
+    pub script_content: String,
+    #[serde(default)]
+    pub script_args: String,
+    #[serde(default = "default_win_system_user")]
+    pub run_as_user: String,
+    #[serde(default)]
+    pub delay_sec: u32,
+    #[serde(default)]
+    pub run_immediately: bool,
+}
+
+fn default_ps1() -> String {
+    "ps1".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinFirewallConfigReq {
+    /// "keep" | "enable" | "disable"
+    #[serde(default = "default_keep")]
+    pub profile_action: String,
+    #[serde(default)]
+    pub target_profiles: Vec<String>,
+    /// "keep" | "allow" | "deny"
+    #[serde(default = "default_keep")]
+    pub icmp_ping_action: String,
+    #[serde(default)]
+    pub add_rules: Vec<FirewallRuleSpec>,
+    #[serde(default)]
+    pub remove_rule_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WindowsInitPlan {
+    // 1. 账号、安全组、内置管理员与 UAC
+    #[serde(default)]
+    pub enable_create_user: bool,
+    #[serde(default)]
+    pub create_user: Option<WinUserCreateReq>,
+    #[serde(default)]
+    pub enable_modify_user: bool,
+    #[serde(default)]
+    pub modify_user: Option<WinUserModifyReq>,
+    #[serde(default)]
+    pub enable_change_pwd: bool,
+    #[serde(default)]
+    pub change_pwd: Option<UserPasswordReq>,
+    #[serde(default)]
+    pub enable_delete_user: bool,
+    #[serde(default)]
+    pub delete_username: String,
+    #[serde(default)]
+    pub enable_builtin_admin_policy: bool,
+    /// "keep" | "enable" | "disable"
+    #[serde(default = "default_keep")]
+    pub builtin_admin_action: String,
+    #[serde(default)]
+    pub builtin_admin_rename_to: String,
+    #[serde(default)]
+    pub builtin_admin_new_password: String,
+    #[serde(default)]
+    pub enable_uac_policy: bool,
+    /// "keep" | "default" | "low" | "off"
+    #[serde(default = "default_keep")]
+    pub uac_mode: String,
+
+    // 2. OpenSSH 加固、RDP 与 WinRM
+    #[serde(default)]
+    pub enable_ssh_key: bool,
+    #[serde(default)]
+    pub ssh_key: Option<SshKeySetupReq>,
+    #[serde(default)]
+    pub enable_ssh_password_policy: bool,
+    /// "keep" | "no" | "yes"
+    #[serde(default = "default_keep")]
+    pub ssh_password_auth: String,
+    #[serde(default)]
+    pub enable_ssh_default_shell: bool,
+    /// "powershell" | "cmd"
+    #[serde(default)]
+    pub ssh_default_shell: String,
+    #[serde(default)]
+    pub enable_rdp_config: bool,
+    #[serde(default = "default_true")]
+    pub rdp_enabled: bool,
+    #[serde(default = "default_true")]
+    pub rdp_nla_enabled: bool,
+    #[serde(default = "default_rdp_port")]
+    pub rdp_port: u16,
+    #[serde(default)]
+    pub enable_winrm_config: bool,
+    #[serde(default)]
+    pub winrm_enabled: bool,
+
+    // 3. 计算机名、工作组、网络 IP 与发现（暂不含 AD 加域）
+    #[serde(default)]
+    pub enable_computer_name: bool,
+    #[serde(default)]
+    pub computer_name: String,
+    #[serde(default)]
+    pub enable_workgroup: bool,
+    #[serde(default = "default_win_workgroup")]
+    pub workgroup: String,
+    #[serde(default)]
+    pub auto_reboot_after_rename: bool,
+    #[serde(default)]
+    pub renew_dhcp_hostname: bool,
+    #[serde(default)]
+    pub enable_network_discovery: bool,
+    #[serde(default)]
+    pub enable_ip_change: bool,
+    #[serde(default)]
+    pub ip_config: Option<IpConfigReq>,
+
+    // 4. 时区/NTP、电源防休眠、Windows Update、体验优化与克隆去重
+    #[serde(default)]
+    pub enable_timezone_ntp: bool,
+    #[serde(default = "default_win_tz")]
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub enable_ntp: bool,
+    #[serde(default)]
+    pub ntp_server: String,
+    #[serde(default)]
+    pub enable_power_policy: bool,
+    #[serde(default = "default_true")]
+    pub set_high_performance_plan: bool,
+    #[serde(default = "default_true")]
+    pub disable_hibernate: bool,
+    #[serde(default = "default_true")]
+    pub disable_sleep_standby: bool,
+    #[serde(default)]
+    pub disable_nic_power_save: bool,
+    #[serde(default)]
+    pub enable_update_policy: bool,
+    /// "keep" | "no_auto_reboot" | "pause" | "disable_service"
+    #[serde(default = "default_keep")]
+    pub windows_update_policy: String,
+    #[serde(default)]
+    pub enable_ui_tweaks: bool,
+    #[serde(default = "default_true")]
+    pub disable_server_manager_popup: bool,
+    #[serde(default = "default_true")]
+    pub show_file_extensions: bool,
+    #[serde(default)]
+    pub regen_ssh_host_keys: bool,
+    #[serde(default)]
+    pub clean_temp_and_logs: bool,
+    #[serde(default)]
+    pub enable_custom_ps_script: bool,
+    #[serde(default)]
+    pub custom_ps_script: String,
+
+    // 5. 可选功能与 Winget 软件管理
+    #[serde(default)]
+    pub enable_features_mgmt: bool,
+    #[serde(default)]
+    pub enable_features: Vec<String>,
+    #[serde(default)]
+    pub disable_features: Vec<String>,
+    #[serde(default)]
+    pub enable_winget_mgmt: bool,
+    /// "keep" | "ustc" | "official"
+    #[serde(default = "default_keep")]
+    pub winget_mirror: String,
+    #[serde(default)]
+    pub install_packages: Vec<String>,
+    #[serde(default)]
+    pub remove_packages: Vec<String>,
+
+    // 6. Windows Defender 防火墙
+    #[serde(default)]
+    pub enable_firewall_mgmt: bool,
+    #[serde(default)]
+    pub firewall_mgmt: Option<WinFirewallConfigReq>,
+
+    // 7. 磁盘盘符、NTFS/ReFS 格式化与虚拟内存 Pagefile
+    #[serde(default)]
+    pub install_c_drive_gb: Option<u32>,
+    #[serde(default)]
+    pub enable_storage_mgmt: bool,
+    #[serde(default)]
+    pub storage_tasks: Vec<WinStorageTaskSpec>,
+    #[serde(default)]
+    pub enable_pagefile: bool,
+    /// "keep" | "auto" | "fixed"
+    #[serde(default = "default_keep")]
+    pub pagefile_mode: String,
+    #[serde(default)]
+    pub pagefile_drive: String,
+    #[serde(default)]
+    pub pagefile_size_mb: u32,
+
+    // 8. 开机计划任务
+    #[serde(default)]
+    pub enable_scheduled_task: bool,
+    #[serde(default)]
+    pub scheduled_task: Option<WinScheduledTaskReq>,
+}
+
+// ==================== ESXi Init Plan Models ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiAccountCreateReq {
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_esxi_admin_role")]
+    pub role: String, // "Admin" | "ReadOnly" | "NoAccess"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiAccountRoleReq {
+    pub username: String,
+    #[serde(default = "default_esxi_admin_role")]
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiPortGroupSpec {
+    pub name: String,
+    #[serde(default = "default_esxi_vswitch0")]
+    pub vswitch: String,
+    #[serde(default)]
+    pub vlan_id: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiDatastoreTaskSpec {
+    /// "rename_datastore" | "create_vmfs6"
+    pub op_type: String,
+    #[serde(default)]
+    pub old_name: String,
+    #[serde(default)]
+    pub new_name: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub mark_ssd: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiRulesetUpdateSpec {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allowed_all_ip: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiLocalShReq {
+    pub name: String,
+    #[serde(default)]
+    pub local_script_path: Option<String>,
+    #[serde(default)]
+    pub script_content: String,
+    #[serde(default)]
+    pub run_immediately: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiInitPlan {
+    // 1. 主机账户、RBAC 角色与密码/锁定策略
+    #[serde(default)]
+    pub enable_create_account: bool,
+    #[serde(default)]
+    pub create_account: Option<EsxiAccountCreateReq>,
+    #[serde(default)]
+    pub enable_change_pwd: bool,
+    #[serde(default)]
+    pub change_pwd: Option<UserPasswordReq>,
+    #[serde(default)]
+    pub enable_change_role: bool,
+    #[serde(default)]
+    pub change_role: Option<EsxiAccountRoleReq>,
+    #[serde(default)]
+    pub enable_delete_account: bool,
+    #[serde(default)]
+    pub delete_username: String,
+    #[serde(default)]
+    pub relax_password_policy: bool,
+    #[serde(default)]
+    pub enable_lockout_policy: bool,
+    #[serde(default)]
+    pub account_lock_failures: u32,
+    #[serde(default)]
+    pub account_unlock_time_sec: u32,
+
+    // 2. SSH 持久化密钥、ESXi Shell、黄条告警与 Lockdown
+    #[serde(default)]
+    pub enable_ssh_key: bool,
+    #[serde(default)]
+    pub ssh_key: Option<SshKeySetupReq>,
+    #[serde(default)]
+    pub enable_ssh_password_policy: bool,
+    /// "keep" | "no" | "yes"
+    #[serde(default = "default_keep")]
+    pub ssh_password_auth: String,
+    #[serde(default)]
+    pub enable_services_policy: bool,
+    /// "keep" | "enable_on" | "disable_off"
+    #[serde(default = "default_keep")]
+    pub ssh_service_action: String,
+    /// "keep" | "enable_on" | "disable_off"
+    #[serde(default = "default_keep")]
+    pub shell_service_action: String,
+    #[serde(default)]
+    pub suppress_shell_warning: bool,
+    #[serde(default)]
+    pub enable_shell_timeout: bool,
+    #[serde(default)]
+    pub shell_timeout_sec: u32,
+    #[serde(default)]
+    pub enable_lockdown_policy: bool,
+    /// "keep" | "disabled" | "normal"
+    #[serde(default = "default_keep")]
+    pub lockdown_mode: String,
+
+    // 3. vmnic 管理网口、vSwitch VLAN 端口组、主机名、NTP 与 vmk0 IP
+    #[serde(default = "default_esxi_vmnic0")]
+    pub mgmt_vmnic: String,
+    #[serde(default)]
+    pub enable_hostname: bool,
+    #[serde(default)]
+    pub fqdn_hostname: String,
+    #[serde(default)]
+    pub enable_ntp: bool,
+    #[serde(default)]
+    pub ntp_servers: Vec<String>,
+    #[serde(default)]
+    pub enable_portgroups: bool,
+    #[serde(default)]
+    pub add_portgroups: Vec<EsxiPortGroupSpec>,
+    #[serde(default)]
+    pub remove_portgroups: Vec<String>,
+    #[serde(default)]
+    pub enable_ip_change: bool,
+    #[serde(default)]
+    pub ip_config: Option<IpConfigReq>,
+
+    // 4. VMFS-6 数据存储
+    #[serde(default)]
+    pub enable_storage_mgmt: bool,
+    #[serde(default)]
+    pub datastore_tasks: Vec<EsxiDatastoreTaskSpec>,
+
+    // 5. ESXi 防火墙 Ruleset 与白名单
+    #[serde(default)]
+    pub enable_firewall_mgmt: bool,
+    #[serde(default)]
+    pub firewall_rulesets: Vec<EsxiRulesetUpdateSpec>,
+
+    // 6. VIB 驱动/组件与 local.sh 持久化开机脚本
+    #[serde(default)]
+    pub enable_acceptance_level: bool,
+    #[serde(default)]
+    pub acceptance_level: String,
+    #[serde(default)]
+    pub enable_vib_ops: bool,
+    #[serde(default)]
+    pub install_vib_path_or_url: String,
+    #[serde(default)]
+    pub install_vib_is_local_file: bool,
+    #[serde(default)]
+    pub remove_vib_names: Vec<String>,
+    #[serde(default)]
+    pub enable_local_sh: bool,
+    #[serde(default)]
+    pub local_sh: Option<EsxiLocalShReq>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -872,6 +1716,8 @@ pub struct InitTemplate {
     pub name: String,
     pub description: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub os_family: OsFamily,
     pub plan: BatchInitPlan,
 }
 
@@ -1341,6 +2187,10 @@ pub struct BareMetalInstallReq {
     pub static_dns: Vec<String>,
     #[serde(default)]
     pub transport_prefer_http: bool,
+    #[serde(default)]
+    pub c_drive_size_gb: Option<u32>,
+    #[serde(default)]
+    pub esxi_mgmt_vmnic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

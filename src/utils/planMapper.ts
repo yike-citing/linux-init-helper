@@ -1,12 +1,21 @@
 import type {
   BatchInitPlan,
+  EsxiInitPlan,
   FirewallRuleSpec,
   HostProbeInfo,
   LogEventPayload,
+  OsFamily,
   SshConnectionConfig,
   StepProgressPayload,
   StorageTaskSpec,
+  WindowsInitPlan,
 } from "../types";
+import {
+  countEsxiChecked,
+  countWindowsChecked,
+  createDefaultEsxiPlan,
+  createDefaultWindowsPlan,
+} from "./multiOsForm";
 
 export interface PackageCatalogItem {
   name: string;
@@ -247,6 +256,10 @@ export interface HostFormState {
   bootBeforeUnits: string[];
   bootTimeoutSec: number;
   bootRunImmediately: boolean;
+
+  // ===== 多系统专属初始化表单 =====
+  win: WindowsInitPlan;
+  esxi: EsxiInitPlan;
 }
 
 export interface HostTabState {
@@ -444,6 +457,9 @@ export function createDefaultFormState(
     bootBeforeUnits: [],
     bootTimeoutSec: 60,
     bootRunImmediately: false,
+
+    win: createDefaultWindowsPlan(probe, defaultKeyPath),
+    esxi: createDefaultEsxiPlan(probe, defaultKeyPath),
   };
 }
 
@@ -487,6 +503,41 @@ export function applyProbeDefaultsToForm(
         ? "/etc/init-scripts/app-startup.sh"
         : "/usr/local/bin/app-startup.sh"),
     fwTargetZone: prev.fwTargetZone || probe.firewall_info?.default_zone || "",
+    win:
+      probe.os_family === "windows"
+        ? {
+            ...prev.win,
+            computer_name: prev.win.computer_name || probe.hostname,
+            workgroup:
+              probe.windows_info && !probe.windows_info.is_domain_joined
+                ? probe.windows_info.workgroup_or_domain || "WORKGROUP"
+                : prev.win.workgroup,
+            rdp_enabled: probe.windows_info?.rdp_enabled ?? prev.win.rdp_enabled,
+            rdp_port: probe.windows_info?.rdp_port || prev.win.rdp_port,
+            rdp_nla_enabled: probe.windows_info?.rdp_nla_enabled ?? prev.win.rdp_nla_enabled,
+            timezone: probe.timezone || prev.win.timezone,
+            change_pwd: {
+              username: prev.win.change_pwd?.username || probe.connected_user,
+              new_password: prev.win.change_pwd?.new_password || "",
+            },
+            ssh_key: prev.win.ssh_key
+              ? {
+                  ...prev.win.ssh_key,
+                  target_username: prev.win.ssh_key.target_username || probe.connected_user,
+                  private_key_path: prev.win.ssh_key.private_key_path || defaultKeyPath,
+                }
+              : prev.win.ssh_key,
+          }
+        : prev.win,
+    esxi:
+      probe.os_family === "esxi"
+        ? {
+            ...prev.esxi,
+            fqdn_hostname: prev.esxi.fqdn_hostname || probe.hostname,
+            mgmt_vmnic: probe.esxi_info?.vmnics?.[0]?.name || prev.esxi.mgmt_vmnic,
+            acceptance_level: probe.esxi_info?.acceptance_level || prev.esxi.acceptance_level,
+          }
+        : prev.esxi,
   };
 }
 
@@ -495,6 +546,18 @@ export function applyTemplateToFormState(
   current: HostFormState,
   probe: HostProbeInfo | null
 ): HostFormState {
+  if (plan.target_os_family === "windows" && plan.windows_plan) {
+    return {
+      ...current,
+      win: { ...current.win, ...structuredClone(plan.windows_plan) },
+    };
+  }
+  if (plan.target_os_family === "esxi" && plan.esxi_plan) {
+    return {
+      ...current,
+      esxi: { ...current.esxi, ...structuredClone(plan.esxi_plan) },
+    };
+  }
   const next: HostFormState = { ...current };
 
   // 容器 1
@@ -774,7 +837,10 @@ export function applyTemplateToFormState(
   return next;
 }
 
-export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
+export function formStateToBatchPlan(
+  form: HostFormState,
+  targetOsFamily: OsFamily = "linux"
+): BatchInitPlan {
   const enableClone =
     form.checkResetMachineId ||
     form.checkRegenSshHostKeys ||
@@ -968,10 +1034,19 @@ export function formStateToBatchPlan(form: HostFormState): BatchInitPlan {
       auto_install_tools: form.storageAutoInstallTools,
       tasks: form.storageTasks,
     },
+
+    target_os_family: targetOsFamily,
+    windows_plan: form.win,
+    esxi_plan: form.esxi,
   };
 }
 
-export function countCheckedItems(form: HostFormState): number {
+export function countCheckedItems(
+  form: HostFormState,
+  osFamily: OsFamily = "linux"
+): number {
+  if (osFamily === "windows") return countWindowsChecked(form.win);
+  if (osFamily === "esxi") return countEsxiChecked(form.esxi);
   const flags = [
     form.checkCreateUser,
     form.checkChangePwd,

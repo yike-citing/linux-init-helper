@@ -443,6 +443,269 @@ async fn apply_tab_storage_now(
     refresh_tab_storage(tab_id, state).await
 }
 
+#[tauri::command]
+async fn apply_tab_win_firewall_now(
+    tab_id: String,
+    req: WinFirewallConfigReq,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let rdp_p = entry.probe.windows_info.as_ref().map(|w| w.rdp_port).unwrap_or(3389);
+    let ps = ops::win_init::build_win_firewall_ps1(&req, entry.probe.ssh_port, rdp_p)?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            let out = entry
+                .session
+                .exec_privileged(&ps, Some(&app), "Windows 防火墙")
+                .await
+                .map_err(|e| format!("{:#}", e))?;
+            if out.exit_code != 0 {
+                return Err(format!("应用 Windows 防火墙失败: {}", out.combined_error()));
+            }
+            Ok(())
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn apply_tab_win_storage_now(
+    tab_id: String,
+    tasks: Vec<WinStorageTaskSpec>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ps = ops::win_init::build_win_storage_ps1(&entry.probe, &tasks)?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            let out = entry
+                .session
+                .exec_privileged(&ps, Some(&app), "Windows 磁盘管理")
+                .await
+                .map_err(|e| format!("{:#}", e))?;
+            if out.exit_code != 0 {
+                return Err(format!("执行 Windows 磁盘操作失败: {}", out.combined_error()));
+            }
+            Ok(())
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn remove_tab_win_task(
+    tab_id: String,
+    task_name: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::win_init::exec_remove_win_task(&entry.session, &task_name, Some(&app))
+                .await
+                .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn apply_tab_esxi_firewall_now(
+    tab_id: String,
+    rulesets: Vec<EsxiRulesetUpdateSpec>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let sh = ops::esxi_init::build_esxi_firewall_sh(&rulesets)?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            let out = entry
+                .session
+                .exec_privileged(&sh, Some(&app), "ESXi 防火墙")
+                .await
+                .map_err(|e| format!("{:#}", e))?;
+            if out.exit_code != 0 {
+                return Err(format!("更新 ESXi 防火墙失败: {}", out.combined_error()));
+            }
+            Ok(())
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn apply_tab_esxi_storage_now(
+    tab_id: String,
+    tasks: Vec<EsxiDatastoreTaskSpec>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let sh = ops::esxi_init::build_esxi_storage_sh(&entry.probe, &tasks)?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            let out = entry
+                .session
+                .exec_privileged(&sh, Some(&app), "ESXi VMFS-6 存储")
+                .await
+                .map_err(|e| format!("{:#}", e))?;
+            if out.exit_code != 0 {
+                return Err(format!("执行 ESXi 数据存储操作失败: {}", out.combined_error()));
+            }
+            Ok(())
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn remove_tab_esxi_local_sh(
+    tab_id: String,
+    block_name: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostProbeInfo, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let ctx = TabLogContext {
+        app: app.clone(),
+        tab_id: tab_id.clone(),
+    };
+    TAB_LOG_CTX
+        .scope(ctx, async {
+            ops::esxi_init::exec_remove_esxi_local_sh_block(&entry.session, &block_name, Some(&app))
+                .await
+                .map_err(|e| format!("{:#}", e))
+        })
+        .await?;
+    refresh_tab_probe(tab_id, state).await
+}
+
+#[tauri::command]
+async fn preview_tab_bare_metal_install(
+    tab_id: String,
+    req: BareMetalInstallReq,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<DryRunStepPreview>, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    let inspected = if req.iso_source == "embedded" {
+        let p = req.embedded_iso_path.as_deref().unwrap_or("");
+        let lc = p.to_lowercase();
+        let fam = if lc.contains("win") {
+            "windows"
+        } else if lc.contains("esxi") {
+            "esxi"
+        } else {
+            "linux"
+        };
+        IsoInspectResult {
+            file_path: p.into(),
+            file_name: p.rsplit('/').next().unwrap_or("iso").into(),
+            size_bytes: 0,
+            volume_id: "EMBEDDED".into(),
+            distro_id: fam.into(),
+            distro_pretty_name: p.rsplit('/').next().unwrap_or("ISO").into(),
+            arch: entry.probe.arch.clone(),
+            installer_engine: if fam == "windows" {
+                "windows_unattend".into()
+            } else if fam == "esxi" {
+                "esxi_kickstart".into()
+            } else {
+                "squashfs_direct".into()
+            },
+            squashfs_paths: vec![],
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            boot_bios: true,
+            boot_uefi: true,
+            detail: "内嵌 ISO".into(),
+            os_family: fam.into(),
+            editions: vec![],
+        }
+    } else {
+        let tguard = state.tunnels.lock().await;
+        tguard
+            .get(&tab_id)
+            .and_then(|t| t.status.inspected.clone())
+            .or_else(|| entry.probe.mounted_iso.clone())
+            .ok_or_else(|| "请先挂载目标系统 ISO 后再预览装机与初始化脚本".to_string())?
+    };
+
+    let mut steps = Vec::new();
+    let mut order = 1usize;
+    if inspected.os_family == "windows" {
+        let (xml, ps1) =
+            ops::os_install::build_windows_autounattend_xml(&req, &inspected, 0, req.inject_ssh_pubkey.as_deref(), None)?;
+        steps.push(DryRunStepPreview {
+            order,
+            stage: "Windows Autounattend.xml".into(),
+            title: format!("将安装至 {}（C: 拆分: {}）", req.target_disk, req.c_drive_size_gb.map(|g| format!("{g}GB + D:")).unwrap_or_else(|| "100% 整盘".into())),
+            risk_note: Some("装机期间不会修改当前 Live 临时内存系统".into()),
+            commands: vec![xml],
+        });
+        order += 1;
+        steps.push(DryRunStepPreview {
+            order,
+            stage: "Windows 首启初始化脚本 (linux-init-provision.ps1)".into(),
+            title: "首次启动自动执行的 RDP/OpenSSH/盘符/基线/计划任务脚本".into(),
+            risk_note: None,
+            commands: vec![ps1],
+        });
+    } else if inspected.os_family == "esxi" {
+        let ks = ops::os_install::build_esxi_ks_cfg(&req, req.inject_ssh_pubkey.as_deref(), true, None);
+        steps.push(DryRunStepPreview {
+            order,
+            stage: "VMware ESXi KS.CFG".into(),
+            title: format!(
+                "将安装至 {}（管理网口: {}）",
+                req.target_disk,
+                req.esxi_mgmt_vmnic.as_deref().unwrap_or("vmnic0")
+            ),
+            risk_note: Some("含 %pre 自清理临时引导分区与 %firstboot 初始化配置".into()),
+            commands: vec![ks],
+        });
+    } else {
+        let init_bundle = ops::os_install::build_chroot_init_bundle(
+            &inspected,
+            &entry.probe,
+            if req.apply_init_plan { req.init_plan.as_ref() } else { None },
+            req.persist_vlan_id,
+            req.inject_ssh_pubkey.as_deref(),
+        )?;
+        steps.push(DryRunStepPreview {
+            order,
+            stage: "Linux 裸机装机 + chroot 初始化".into(),
+            title: format!("目标盘 {} / 引擎 {}", req.target_disk, inspected.installer_engine),
+            risk_note: None,
+            commands: vec![init_bundle],
+        });
+    }
+    Ok(steps)
+}
+
 // ==================== Single-Tab Preview & Execution ====================
 
 #[tauri::command]
@@ -942,6 +1205,13 @@ pub fn run() {
             apply_tab_firewall_now,
             refresh_tab_storage,
             apply_tab_storage_now,
+            apply_tab_win_firewall_now,
+            apply_tab_win_storage_now,
+            remove_tab_win_task,
+            apply_tab_esxi_firewall_now,
+            apply_tab_esxi_storage_now,
+            remove_tab_esxi_local_sh,
+            preview_tab_bare_metal_install,
             preview_tab_plan,
             execute_tab_plan,
             ping_batch_hosts,
@@ -2610,6 +2880,8 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             static_gateway: None,
             static_dns: Vec::new(),
             transport_prefer_http: false,
+            c_drive_size_gb: None,
+            esxi_mgmt_vmnic: None,
         };
         let bundle = ops::os_install::build_chroot_init_bundle(&inspected, &probe, None, Some(105), None).unwrap();
         assert!(bundle.contains("8021q"));
@@ -2917,6 +3189,8 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             static_gateway: Some("10.10.120.1".into()),
             static_dns: vec!["223.5.5.5".into()],
             transport_prefer_http: true,
+            c_drive_size_gb: None,
+            esxi_mgmt_vmnic: None,
         };
         let (unattend, ps1) = ops::os_install::build_windows_autounattend_xml(
             &req,
@@ -3044,6 +3318,8 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             static_gateway: Some("10.0.30.1".into()),
             static_dns: vec!["223.5.5.5".into()],
             transport_prefer_http: true,
+            c_drive_size_gb: None,
+            esxi_mgmt_vmnic: None,
         };
         let ks = ops::os_install::build_esxi_ks_cfg(&req, req.inject_ssh_pubkey.as_deref(), true, None);
         assert!(ks.contains("%pre --interpreter=busybox"));
@@ -3123,6 +3399,8 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             static_gateway: None,
             static_dns: Vec::new(),
             transport_prefer_http: false,
+            c_drive_size_gb: None,
+            esxi_mgmt_vmnic: None,
         };
         let script = ops::os_install::build_squashfs_install_script(
             &p,
@@ -3774,9 +4052,14 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             ("mirror_standard", "linux-init-live-x86_64-standard.iso"),
         ] {
             let out_iso = rel_dir.join(fname);
+            let preferred_mirror = if std::env::var("GITHUB_ACTIONS").is_ok() {
+                "official"
+            } else {
+                "tuna"
+            };
             let req = LiveIsoBuildReq {
                 base_source: src.into(),
-                mirror_id: "tuna".into(),
+                mirror_id: preferred_mirror.into(),
                 local_base_iso_path: None,
                 output_iso_path: out_iso.to_string_lossy().to_string(),
                 root_password: "linuxinit".into(),
@@ -3951,5 +4234,322 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
                 println!("KEY_FE80_LOGIN_OK {}", host.ipv6_link_local);
             }
         });
+    }
+
+    // ==================== Multi-OS (Linux / Windows / ESXi) Unit Tests ====================
+
+    #[test]
+    fn test_windows_probe_json_and_ssh_bootstrap() {
+        let cmd = ssh::build_windows_ps_bootstrap_command();
+        assert!(cmd.starts_with("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "));
+        let encoded = cmd.split_whitespace().last().unwrap();
+        assert!(!encoded.contains('"') && !encoded.contains('\''));
+
+        let sample = r#"banner
+===WIN_PROBE_JSON_START===
+{"os_caption":"Microsoft Windows Server 2022 Standard","os_version":"10.0.20348","build_number":"20348","arch":"64 位","hostname":"WIN-APP-01","workgroup_or_domain":"WORKGROUP","is_domain_joined":false,"timezone":"China Standard Time","system_time":"2026-12-24 20:00:00","uptime":"2d 3h 4m","memory_summary":"2048 / 8192 MiB","uac_enabled":true,"uac_consent_level":5,"builtin_admin_name":"AdminLocal","builtin_admin_enabled":true,"openssh_default_shell":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","ssh_port":22,"ssh_password_auth":true,"ssh_pubkey_auth":true,"rdp_enabled":true,"rdp_port":3389,"rdp_nla_enabled":true,"winrm_enabled":true,"active_power_plan":"High performance","hibernate_enabled":false,"windows_update_policy":"no_auto_reboot","pagefile_auto":true,"pagefile_summary":"C:\\pagefile.sys (2048MB)","has_winget":true,"firewall_active":true,"local_users":[{"name":"AdminLocal","enabled":true,"full_name":"Built-in","password_never_expires":true,"groups":["Administrators"],"is_builtin_admin":true}],"local_groups":["Administrators","Users"],"disks":[{"number":0,"friendly_name":"NVMe SSD","size_bytes":256000000000,"partition_style":"GPT","bus_type":"NVMe","is_boot":true,"is_system":true,"is_offline":false,"is_readonly":false,"partitions":[{"number":3,"drive_letter":"C","label":"OS","fs_type":"NTFS","size_bytes":250000000000,"free_bytes":180000000000,"part_type":"Basic","is_boot":true,"is_system":true,"is_protected":true}]}],"nics":[{"name":"Ethernet0","mac":"00-15-5D-01-02-03","state":"Up","ipv4_cidr":"10.0.0.15/24","gateway":"10.0.0.1","dns":["223.5.5.5"],"connection_name":"Hyper-V","is_primary":true,"is_dhcp":false}],"firewall_profiles":[{"name":"Domain","enabled":true,"default_inbound":"Block","default_outbound":"Allow"}],"firewall_rules":[{"id":"LinuxInit-SSH","action":"ALLOW","protocol":"tcp","port_or_service":"22","source":"Any","direction":"IN","zone_or_chain":"Any","comment":"SSH","is_ssh_protected":true}],"listening_ports":[{"protocol":"tcp","bind_addr":"0.0.0.0","port":22,"process":"sshd","is_loopback_only":false}],"optional_features":[{"name":"TelnetClient","display_name":"Telnet 客户端","enabled":false}],"scheduled_tasks":[],"hardware_model":"Microsoft Virtual Machine"}
+===WIN_PROBE_JSON_END===
+"#;
+        let p = ops::win_probe::parse_windows_probe_output(sample, "10.0.0.15", 22, "AdminLocal", true).unwrap();
+        assert_eq!(p.os_family, OsFamily::Windows);
+        assert_eq!(p.hostname, "WIN-APP-01");
+        let wi = p.windows_info.unwrap();
+        assert_eq!(wi.builtin_admin_name, "AdminLocal");
+        assert!(wi.disks[0].partitions[0].is_protected);
+        assert!(p.firewall_info.rules[0].is_ssh_protected);
+    }
+
+    #[test]
+    fn test_windows_init_plan_admin_acl_and_c_d_split_no_hardcoded_opsadmin() {
+        let key_ps = ops::win_init::build_win_ssh_key_ps1("Administrator", "ssh-ed25519 AAAATest test@win", false);
+        assert!(key_ps.contains("administrators_authorized_keys"));
+        assert!(key_ps.contains("*S-1-5-32-544:(F)"));
+        assert!(key_ps.contains("*S-1-5-18:(F)"));
+        assert!(key_ps.contains("authorized_keys"));
+
+        // Ensure Autounattend.xml no longer hardcodes opsadmin & supports C:/D: split
+        let req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: None,
+            embedded_iso_path: None,
+            target_disk: "/dev/sda".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 0,
+            root_size_percent: 100,
+            data_mountpoint: "".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: None,
+            apply_init_plan: true,
+            init_plan: None,
+            auto_reboot: true,
+            use_kexec: false,
+            windows_edition_index: Some(1),
+            admin_password: Some("Win@123456!".into()),
+            target_hostname: Some("WIN-SPLIT-01".into()),
+            enable_rdp: true,
+            enable_ssh_on_target: true,
+            inject_ssh_pubkey: Some("ssh-ed25519 AAAATest".into()),
+            virtio_driver_dir: None,
+            bypass_win11_checks: false,
+            static_ip_cidr: None,
+            static_gateway: None,
+            static_dns: vec![],
+            transport_prefer_http: true,
+            c_drive_size_gb: Some(120),
+            esxi_mgmt_vmnic: None,
+        };
+        let ins = IsoInspectResult {
+            file_path: "win.iso".into(),
+            file_name: "win.iso".into(),
+            size_bytes: 0,
+            volume_id: "WIN".into(),
+            distro_id: "windows".into(),
+            distro_pretty_name: "Windows Server 2022".into(),
+            arch: "x86_64".into(),
+            installer_engine: "windows_unattend".into(),
+            squashfs_paths: vec![],
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            boot_bios: true,
+            boot_uefi: true,
+            detail: String::new(),
+            os_family: "windows".into(),
+            editions: vec![OsEditionEntry {
+                index: 1,
+                name: "ServerStandard".into(),
+                display_name: "Windows Server 2022 Standard".into(),
+                default_lang: "zh-CN".into(),
+            }],
+        };
+        let (xml, ps1) = ops::os_install::build_windows_autounattend_xml(&req, &ins, 0, Some("ssh-ed25519 AAAATest"), None).unwrap();
+        assert!(!xml.contains("<Name>opsadmin</Name>"));
+        assert!(ps1.contains("Resize-Partition -DriveLetter C"));
+        assert!(ps1.contains("-DriveLetter D"));
+
+        // Defender firewall refuses to remove protected SSH/RDP rules
+        let bad_fw = WinFirewallConfigReq {
+            profile_action: "enable".into(),
+            target_profiles: vec!["Private".into()],
+            icmp_ping_action: "allow".into(),
+            add_rules: vec![],
+            remove_rule_names: vec!["LinuxInit-SSH".into()],
+        };
+        assert!(ops::win_init::build_win_firewall_ps1(&bad_fw, 22, 3389).is_err());
+
+        // Scheduled task generation
+        let task_ps = ops::win_init::build_win_scheduled_task_ps1(&WinScheduledTaskReq {
+            name: "boot-agent".into(),
+            description: "agent".into(),
+            local_script_path: None,
+            script_kind: "ps1".into(),
+            script_content: "Write-Output ok".into(),
+            script_args: "".into(),
+            run_as_user: "SYSTEM".into(),
+            delay_sec: 15,
+            run_immediately: true,
+        })
+        .unwrap();
+        assert!(task_ps.contains("Register-ScheduledTask"));
+        assert!(task_ps.contains("PT15S"));
+        assert!(task_ps.contains("Start-ScheduledTask"));
+    }
+
+    #[test]
+    fn test_esxi_probe_and_init_plan_rbac_vmfs_local_sh() {
+        let raw = r#"===ESXI:BASIC===
+VER=VMware ESXi 8.0.2 build-22380479
+ARCH=x86_64
+KERNEL=8.0.2
+HOST=esxi-01.lab
+MEM_BYTES=34359738368
+HW_MODEL=PowerEdge R650
+===ESXI:SECURITY===
+SSH_PASS=yes
+SSH_PORT=22
+SSH_RUN=1
+SSH_POL=on
+FW_ENABLED=true
+ACCEPTANCE=PartnerSupported
+===ESXI:ACCOUNTS===
+ACCT|root|Administrator
+ACCT|ops|OpsUser
+PERM|ops|-1
+===ESXI:VMNICS===
+VMNIC|vmnic0|i40en|Up|10000|Full|aa:bb:cc:dd:ee:00|1500
+VMNIC|vmnic2|i40en|Up|10000|Full|aa:bb:cc:dd:ee:02|1500
+===ESXI:DISKS===
+DISK|naa.111|476940|true|Local NVMe OS
+DISK|naa.222|1907729|true|Local NVMe Data
+EXTENT|OSDATA-123|naa.111
+===ESXI:DATASTORES===
+DS|/vmfs/volumes/123|OSDATA-123|123|VFAT|120000000000|90000000000
+DS|/vmfs/volumes/ds1|datastore1|ds1-uuid|VMFS-6|300000000000|280000000000
+===ESXI:FIREWALL===
+RS|sshServer|true
+RS|ntpClient|false
+RSIP|sshServer|All
+===ESXI:LOCAL_SH===
+#!/bin/sh
+exit 0
+"#;
+        let p = ops::esxi_probe::parse_esxi_probe_output(raw, "10.0.0.20", 22, "root", true).unwrap();
+        assert_eq!(p.os_family, OsFamily::Esxi);
+        let ei = p.esxi_info.as_ref().unwrap();
+        assert_eq!(ei.vmnics.len(), 2);
+        assert_eq!(ei.accounts[1].role, "Admin");
+        assert!(ei.disks[0].is_system_disk);
+        assert!(!ei.disks[1].is_system_disk);
+
+        // Custom vmnic in KS.CFG
+        let ks_req = BareMetalInstallReq {
+            iso_source: "tunnel".into(),
+            local_iso_path: None,
+            embedded_iso_path: None,
+            target_disk: "/dev/sda".into(),
+            root_fstype: "ext4".into(),
+            swap_size_mb: 0,
+            root_size_percent: 100,
+            data_mountpoint: "".into(),
+            data_fstype: "ext4".into(),
+            persist_vlan_id: Some(200),
+            apply_init_plan: false,
+            init_plan: None,
+            auto_reboot: true,
+            use_kexec: false,
+            windows_edition_index: None,
+            admin_password: Some("Esxi@12345!".into()),
+            target_hostname: Some("esxi-02.lab".into()),
+            enable_rdp: false,
+            enable_ssh_on_target: true,
+            inject_ssh_pubkey: Some("ssh-ed25519 AAAAE".into()),
+            virtio_driver_dir: None,
+            bypass_win11_checks: false,
+            static_ip_cidr: Some("10.0.20.2/24".into()),
+            static_gateway: Some("10.0.20.1".into()),
+            static_dns: vec!["223.5.5.5".into()],
+            transport_prefer_http: true,
+            c_drive_size_gb: None,
+            esxi_mgmt_vmnic: Some("vmnic2".into()),
+        };
+        let ks = ops::os_install::build_esxi_ks_cfg(&ks_req, ks_req.inject_ssh_pubkey.as_deref(), true, None);
+        assert!(ks.contains("--device=vmnic2"));
+
+        // VMFS-6 system disk hard lock
+        let bad_ds = ops::esxi_init::build_esxi_storage_sh(
+            &p,
+            &[EsxiDatastoreTaskSpec {
+                op_type: "create_vmfs6".into(),
+                old_name: String::new(),
+                new_name: "ds-bad".into(),
+                device_id: "naa.111".into(),
+                mark_ssd: false,
+            }],
+        );
+        assert!(bad_ds.is_err());
+
+        // Firewall sshServer protection
+        let bad_fw = ops::esxi_init::build_esxi_firewall_sh(&[EsxiRulesetUpdateSpec {
+            id: "sshServer".into(),
+            enabled: false,
+            allowed_all_ip: true,
+            allowed_ips: vec![],
+        }]);
+        assert!(bad_fw.is_err());
+
+        // local.sh inserted before exit 0 + auto-backup.sh
+        let lsh = ops::esxi_init::build_esxi_local_sh_deploy_sh(&EsxiLocalShReq {
+            name: "my-boot".into(),
+            local_script_path: None,
+            script_content: "echo hi".into(),
+            run_immediately: false,
+        })
+        .unwrap();
+        assert!(lsh.contains("exit[[:space:]]+0"));
+        assert!(lsh.contains("/sbin/auto-backup.sh"));
+    }
+
+    #[test]
+    fn test_bare_metal_disk_ntfs_pure_format_and_wipe_disk() {
+        let raw_st = r#"ST_TOOLS|parted=1|sfdisk=1|mkfs=ext4,vfat,ntfs
+LSBLK_P|NAME="sda" PKNAME="" PATH="/dev/sda" TYPE="disk" SIZE="107374182400" RO="0" RM="0"
+LSBLK_P|NAME="sda1" PKNAME="sda" PATH="/dev/sda1" TYPE="part" SIZE="107374182400" RO="0" RM="0" MOUNTPOINT="/"
+LSBLK_P|NAME="sdb" PKNAME="" PATH="/dev/sdb" TYPE="disk" SIZE="214748364800" RO="0" RM="0"
+"#;
+        let mut probe = mock_ubuntu_arm_probe();
+        probe.storage_info = ops::disks::parse_storage_section(&raw_st.lines().collect::<Vec<_>>());
+
+        // Pure NTFS format with no mountpoint and persist_fstab=false
+        let ok_script = ops::disks::build_storage_mgmt_script(
+            &probe,
+            &StorageConfigReq {
+                auto_install_tools: false,
+                tasks: vec![StorageTaskSpec {
+                    op_type: "init_disk".into(),
+                    device_path: "/dev/sdb".into(),
+                    label_type: "gpt".into(),
+                    partitions: vec![DiskPartitionSpec {
+                        size_percent: 100,
+                        fstype: "ntfs".into(),
+                        label: "WIN_DATA".into(),
+                        mountpoint: String::new(),
+                        mount_options: "defaults".into(),
+                        persist_fstab: false,
+                    }],
+                    format_before_mount: true,
+                    fstype: String::new(),
+                    label: String::new(),
+                    mountpoint: String::new(),
+                    mount_options: String::new(),
+                    persist_fstab: false,
+                    remove_from_fstab: false,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(ok_script.contains("mkfs.ntfs -f -Q -L 'WIN_DATA'"));
+
+        // Wipe disk works on data disk & is blocked on system disk
+        let wipe_ok = ops::disks::build_storage_mgmt_script(
+            &probe,
+            &StorageConfigReq {
+                auto_install_tools: false,
+                tasks: vec![StorageTaskSpec {
+                    op_type: "wipe_disk".into(),
+                    device_path: "/dev/sdb".into(),
+                    label_type: "gpt".into(),
+                    partitions: vec![],
+                    format_before_mount: false,
+                    fstype: String::new(),
+                    label: String::new(),
+                    mountpoint: String::new(),
+                    mount_options: String::new(),
+                    persist_fstab: false,
+                    remove_from_fstab: false,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(wipe_ok.contains("wipefs -a '/dev/sdb'"));
+
+        let wipe_err = ops::disks::build_storage_mgmt_script(
+            &probe,
+            &StorageConfigReq {
+                auto_install_tools: false,
+                tasks: vec![StorageTaskSpec {
+                    op_type: "wipe_disk".into(),
+                    device_path: "/dev/sda".into(),
+                    label_type: "gpt".into(),
+                    partitions: vec![],
+                    format_before_mount: false,
+                    fstype: String::new(),
+                    label: String::new(),
+                    mountpoint: String::new(),
+                    mount_options: String::new(),
+                    persist_fstab: false,
+                    remove_from_fstab: false,
+                }],
+            },
+        );
+        assert!(wipe_err.is_err());
     }
 }

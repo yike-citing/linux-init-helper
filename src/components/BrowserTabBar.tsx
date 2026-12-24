@@ -47,7 +47,14 @@ export const BrowserTabBar: React.FC<Props> = ({
 
   const renderTabTitle = (tab: HostTabState) => {
     if (tab.probe) {
-      return `${tab.probe.hostname} (${tab.probe.connected_host})`;
+      const osTag = tab.probe.is_live_installer
+        ? "[Live] "
+        : tab.probe.os_family === "windows"
+          ? "[Win] "
+          : tab.probe.os_family === "esxi"
+            ? "[ESXi] "
+            : "";
+      return `${osTag}${tab.probe.hostname} (${tab.probe.connected_host})`;
     }
     if (tab.conn.host.trim()) {
       return tab.connecting

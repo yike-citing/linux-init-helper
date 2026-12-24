@@ -1,8 +1,8 @@
 # linux初始化助手 (linux-init-helper)
 
-[![Release](https://img.shields.io/badge/Release-v0.3.1-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64%20单文件%20~6.5MB-0078d4.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
-[![Multi-OS](https://img.shields.io/badge/裸机装机-Linux%20%2F%20Windows%20%2F%20ESXi-ff6b00.svg)](#功能清单速查)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64%20单文件%20~7MB-0078d4.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
+[![Multi-OS](https://img.shields.io/badge/装机%20%26%20初始化-Linux%20%2F%20Windows%20%2F%20ESXi-ff6b00.svg)](#功能清单速查)
 [![Footprint](https://img.shields.io/badge/目标机-零Agent驻留%20%2F%20零Python依赖-2da44e.svg)](#相比现有开源工程优势在哪)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
@@ -10,7 +10,7 @@
 
 无论你手头是**刚开通的云服务器、几十台克隆出来的虚拟机、刚烧完固件的 ARM 开发板，还是无 DHCP 直连网线、陌生网段盲盒、隔离 Trunk VLAN 中的空盘裸机**，双击单个 `.exe` 即可一站式完成：
 
-> **PXE/HTTP 零侵入网启或 ~62MB 引导盘 → 二层 L2 / mDNS 零 DHCP 批量发现与 `fe80::` 直连 → SSH 隧道直挂装机 (Linux / Windows / ESXi) → 跨 14 大 Linux 家族开箱初始化与防锁死加固**
+> **PXE/HTTP 零侵入网启或 ~62MB 引导盘 → 二层 L2 / mDNS 零 DHCP 发现与 `fe80::` 直连 → 挂载 ISO 自动切换工作台 (Linux / Windows / ESXi) → 裸机首启与运行态 SSH 直连先读后改全链路闭环**
 
 👉 **[立即前往 GitHub Releases 下载单文件绿色版 `.exe`（约 6.5 MB，无需安装任何运行库，支持 U 盘宿主零残留便携模式）](https://github.com/yike-citing/linux-init-helper/releases/latest)**
 
@@ -129,13 +129,13 @@ flowchart TB
         A8 --> A9
     end
 
-    subgraph LoopB ["闭环 B：存量/新装 Linux 主机先读后改与 10 步防锁死拓扑初始化"]
+    subgraph LoopB ["闭环 B：运行态 SSH 直连先读后改（Linux / Windows / ESXi 三态同构工作台）"]
         direction TB
-        B1["环境画像 probe：识别 14 大家族 / 包管理 / 网络栈 / Init / SSH / 防火墙 / 磁盘拓扑"]
-        B2["同页可视化配置：账号 / SSH 加固 / 换源 / 静态IP+VLAN / 软件包 / 自启 / 防火墙 / 磁盘"]
+        B1["环境画像 probe：识别 Linux 14 大家族 / Windows OpenSSH / VMware ESXi (VMkernel)"]
+        B2["自适应工作台：Linux 10 容器 / Windows 8 专属容器 / ESXi 6 专属容器"]
         B3["安全预检与 Dry-Run 命令预览 (敏感口令脱敏 + 关键配置自动备份)"]
-        B4["10 步拓扑并发执行：克隆去重 -> 换源 -> 装卸包 -> 账号/验钥关密码 -> 网络与 Option 12 -> 磁盘/防火墙/自启"]
-        B5["防锁死验收：新私钥连接自检 / SSH 端口硬锁 / 5 层系统盘硬锁 / mount -a 异常回滚 + CSV 报告"]
+        B4["并发执行：Linux 10 步拓扑 / Windows PowerShell EncodedCommand / ESXi esxcli+vim-cmd"]
+        B5["防锁死验收：独立验钥再关密码 / SSH+RDP 保护 / 系统盘硬锁 / mount -a 回滚 + CSV 报告"]
         B1 --> B2 --> B3 --> B4 --> B5
     end
 
@@ -150,7 +150,7 @@ flowchart TB
 
 | 模块 | 能帮你做什么 |
 | :--- | :--- |
-| **多系统裸机装机** | **Linux**（Ubuntu/Debian/Rocky/openEuler/Arch/Alpine 等 SquashFS+OverlayFS/`chroot` 与 Kickstart/Preseed/`kexec`）、**Windows 10/11 & Server 2016–2025**（auto `.swm` 切分、`DISM+BCDBOOT`、`VirtIO/RAID` 驱动注入、PE 缺驱动预检、RDP/OpenSSH 与 C 盘自动扩满）、**VMware ESXi 7.0/8.0**（单盘 RAM 预载与 `KS.CFG`） |
+| **多系统自适应工作台** | **Live 挂载前待命门控 + 独立保留基础硬件磁盘擦除(`wipefs`)/NTFS 格式化**；挂载 ISO 或 SSH 直连后自动切换 **Linux 10 大容器**、**Windows 8 大专属容器**（安全组/UAC/`*S-1-5-32-544` OpenSSH ACL/RDP/WinRM/电源禁休眠/Winget/Defender/`C:D:` 拆分与 Pagefile/计划任务 `.ps1`）、**ESXi 6 大专属容器**（RBAC/`keys-<user>`/`vmnic`+VLAN 端口组/`VMFS-6`/Rulesets/VIB+`local.sh` 持久化） |
 | **零侵入 PXE / HTTP 网启** | 内置 **ProxyDHCP (`UDP 67/4011`)** + **Mini-TFTP (`UDP 69`)** + **HTTP Range 流式服务** + 动态 `iPXE`（`x86_64/arm64` BIOS & UEFI 自动分流 + **SMBIOS UUID/MAC 防循环放行**） |
 | **二层 L2 / mDNS 发现** | **L1 零驱动**：IPv6 Link-Local 多播、ND/ARP 邻居表 `:22` 指纹、MAC OUI 厂商识别、`169.254.x.x` APIPA、**`fe80::xxxx%if_index` 直接 SSH**；**L2 可选 `Npcap`**：`0x88B5` 原始以太网帧、双层 VLAN 解包、SHA-256 签名临时配 IP、被动 `ARP / 802.1Q / LLDP` 盲盒嗅探 |
 | **引导 ISO 与资产绑定** | ~62MB 无损瘦身版 / ~210MB 全驱版引导盘、`VLAN 1~4094` 自动扫描、SSH 隧道（~110 MB/s）直挂本机 ISO、**SMBIOS `SN/MAC` CSV 批量资产自动绑定** |
@@ -189,13 +189,13 @@ linux-init-helper/
 ├── docs/images/                # README 界面实拍与执行日志截图 (01~05)
 ├── src/                        # React 19 + TypeScript + Ant Design 5 前端界面
 │   ├── api/tauri.ts            # Tauri IPC 调用封装
-│   ├── components/             # 标签页、连接/二层发现、全量配置、引导盘、PXE/HTTP 网启、批量执行弹窗
+│   ├── components/             # 标签页、连接/二层发现、Linux/Windows/ESXi 三态工作台、引导盘、网启与并发弹窗
 │   ├── types/index.ts          # 前后端共享数据模型类型定义
-│   └── utils/planMapper.ts     # 初始化计划与前端状态双向映射
+│   └── utils/                  # planMapper.ts & multiOsForm.ts (多系统状态与模板映射)
 ├── src-tauri/                  # Tauri v2 + 纯 Rust 后端核心
 │   └── src/
 │       ├── lib.rs / models.rs / storage.rs
-│       ├── ssh/                # 纯 Rust russh (支持 fe80::%if_index)、密钥管理、NBD+HTTP Range 反向隧道
+│       ├── ssh/                # 纯 Rust russh (Linux/ESXi/Windows PowerShell 通道、fe80::%、NBD+HTTP 隧道)
 │       └── ops/
 │           ├── l2_discover.rs  # 双层二层发现 (Win32 iphlpapi + 动态 Npcap 0x88B5 / ARP / LLDP)
 │           ├── mdns_discover.rs# mDNS / mDNSv6 / UDP 53535 多通道去重发现
@@ -203,6 +203,8 @@ linux-init-helper/
 │           ├── netboot.rs      # ProxyDHCP + Mini-TFTP + HTTP Range + 动态 iPXE 服务
 │           ├── live_iso_builder.rs # ~62MB 无损瘦身 Minimal Live ISO 合成器
 │           ├── os_install.rs   # Linux / Windows / ESXi 纯 Rust 镜像解析与无人值守装机引擎
+│           ├── win_probe.rs / win_init.rs   # Windows OpenSSH 实时探针与 8 大模块同源初始化引擎
+│           ├── esxi_probe.rs / esxi_init.rs # ESXi VMkernel 实时探针与 6 大模块同源初始化引擎
 │           ├── probe.rs / orchestrator.rs / batch_pool.rs
 │           └── users.rs / ssh_hardening.rs / mirrors.rs / network.rs / packages.rs / boot_scripts.rs / firewall.rs / disks.rs / clone_base.rs
 ├── build-release.bat           # Windows 一键编译单文件绿色版 EXE 脚本
@@ -216,8 +218,8 @@ linux-init-helper/
 ### 方式一：直接下载单文件绿色版（推荐）
 
 - Windows 10 / 11 (x64) 用户直接前往 [GitHub Releases](https://github.com/yike-citing/linux-init-helper/releases/latest) 下载：
-  - `linux-init-helper-v0.3.1-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
-  - `linux-init-helper-v0.3.1-windows-x64-udisk-portable.zip`：**U 盘便携版**（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`；解压至 U 盘即随盘携带，在他人电脑 C 盘和系统凭据管理器零残留）
+  - `linux-init-helper-v0.4.0-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
+  - `linux-init-helper-v0.4.0-windows-x64-udisk-portable.zip`：**U 盘便携版**（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`；解压至 U 盘即随盘携带，在他人电脑 C 盘和系统凭据管理器零残留）
   - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，默认 **`root` / `linuxinit`**，支持 Joliet + `initramfs` 兜底种子）
   - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，含完整物理网卡/NVMe/RAID 驱动，默认 **`root` / `linuxinit`**）
   - `SHA256SUMS.txt`：全部产物校验和

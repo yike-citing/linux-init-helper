@@ -88,14 +88,14 @@ jobs:
         with:
           name: "linux初始化助手 ${{ github.ref_name }}"
           body: |
-            ### 更新亮点 (v0.3.1)
-            - **随 Release 预打包提供开箱即用双引导镜像（零现场下载）**：直接附带 `linux-init-live-x86_64-virt.iso`（虚拟机极速瘦身版 ~62 MB）与 `linux-init-live-x86_64-standard.iso`（物理机全驱版 ~371 MB），默认账号 `root` / 密码 `linuxinit`；控制台会自动识别本地预置镜像，如需注入个人 SSH 私钥或自定义密码，仅需约 **1 秒离线重打包**。
-            - **全面修复自动发现与开机取 IP**：
-              - 修复引导盘 `UDP 53535` 响应器 `cat` 阻塞超时死锁（改为单报文 `dd` 立即回包），确保毫秒级响应发现探测；
-              - 修复非 `/24` 大子网（如 `/21`、`/20`）定向广播地址计算（按真实掩码前缀发往 `10.1.23.255` 等）；
-              - 自动过滤 `Meta / Mihomo / Clash / Wintun / WireGuard` 及 `198.18.0.0/15` 虚拟代理网卡，并强制绑定 `IP_UNICAST_IF` 与共享 `:5353` 多播接收；
-              - 修复 `udhcpc deconfig` 未加 `-4` 误删 IPv6 `fe80::` 地址与覆盖已有租约的问题，新增后台 `udhcpc -b` 持续重试（兼容交换机 STP 延迟）与 `/etc/issue` 实时状态展示。
-            - **ISO Joliet Level 3 (UTF-16BE, BFS 路径表) + `initramfs` 内置 Dropbear/socat 兜底种子**：全面兼容虚拟机光驱、Rufus（FAT32 普通模式与 DD 模式）、UltraISO、Ventoy 与慢速 IPMI 虚拟光驱，确保任何引导方式开机必有 SSH 与发现服务。
+            ### 更新亮点 (v0.4.0)
+            - **新增 Linux / Windows / VMware ESXi 三态自适应初始化工作台（装机首启 + 运行态 SSH 直连同构联动）**：
+              - **SSH 会话层升级**：连接后自动识别 `Linux` / `VMkernel (ESXi)` / `Windows`（Windows 使用无引号 UTF-16LE Base64 PowerShell Bootstrap 通道，兼容 `cmd.exe` / `powershell.exe` / `pwsh.exe` 默认 Shell，无 32KB 参数限制）。
+              - **Live 引导挂载前门控 + 独立基础硬件磁盘工具**：未挂载业务 ISO 前不启动任何系统专属工作台（防止误改内存临时系统），同时独立保留物理磁盘 GPT/MBR 分区、签名擦除（`wipefs -a` + 清零首尾 2MiB）与通用格式化（支持 `NTFS / FAT32 / exFAT / ext4 / xfs`）；挂载 ISO 后自动检测系统类型并点亮对应专属工作台，支持「预览装机与初始化脚本」。
+              - **Windows 8 大专属初始化容器**：本地用户/安全组/内置 `Administrator` (`SID *-500`)/UAC、OpenSSH 管理员 `*S-1-5-32-544` ACL 自动分流与独立私钥回连自检、默认 PowerShell/RDP/WinRM、计算机名/工作组/异步切 IP、时区/NTP/高性能电源禁休眠/Update 防重启、可选功能与 Winget、Defender 三大 Profile 与端口规则（硬锁 SSH/RDP）、装机期 `C:/D:` 容量拆分与副盘盘符 `NTFS/ReFS` + Pagefile、开机计划任务 `.ps1/.bat`；**移除 `Autounattend.xml` 硬编码 `opsadmin`**。
+              - **VMware ESXi 6 大专属初始化容器**：`esxcli + vim-cmd` 主机账号与 RBAC 角色授权（`Admin` / `ReadOnly` / `NoAccess`）与 PAM/锁定策略、`/etc/ssh/keys-<user>` 持久化与黄条告警抑制、自定义管理 `vmnic` 与 `vSwitch` 业务 VLAN 端口组、FQDN/NTP/`vmk0`、`datastore1` 重命名与副盘 `VMFS-6` 数据存储、Firewall `Rulesets` 白名单（保护 `sshServer`）、VIB 驱动管理与 `/etc/rc.local.d/local.sh`（严格插在 `exit 0` 之前并 `auto-backup.sh` 持久化）。
+              - **预设模板按生态隔离 & 多标签混合并发**：模板按 `os_family` 自动过滤与凭据脱敏；多线程并发同步模式防止跨系统误刷，独立模式支持 Linux / Windows / ESXi 混合并发执行。
+            - **继续随 Release 预打包开箱即用双引导镜像（零现场下载）**：直接附带 `linux-init-live-x86_64-virt.iso`（~62 MB）与 `linux-init-live-x86_64-standard.iso`（~371 MB），默认账号 `root` / 密码 `linuxinit`。
 
             ### 产物说明
             - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）

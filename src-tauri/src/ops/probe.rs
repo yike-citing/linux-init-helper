@@ -658,6 +658,15 @@ fi
 "#;
 
 pub async fn run_system_probe(session: &ActiveSshSession) -> Result<HostProbeInfo> {
+    match session.remote_flavor {
+        crate::ssh::RemoteOsFlavor::Windows => {
+            return crate::ops::win_probe::run_windows_probe(session).await;
+        }
+        crate::ssh::RemoteOsFlavor::Esxi => {
+            return crate::ops::esxi_probe::run_esxi_probe(session).await;
+        }
+        crate::ssh::RemoteOsFlavor::Linux => {}
+    }
     let full_script = format!(
         "{}\n{}\n{}",
         PROBE_SCRIPT,
@@ -1400,5 +1409,8 @@ pub fn parse_probe_output(
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|v| *v > 0)
             .map(|v| v as u32),
+        os_family: crate::models::OsFamily::Linux,
+        windows_info: None,
+        esxi_info: None,
     })
 }

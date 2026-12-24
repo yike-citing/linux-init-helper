@@ -149,17 +149,70 @@ pub fn emit_progress(app: Option<&tauri::AppHandle>, payload: StepProgressPayloa
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOsFlavor {
+    Linux,
+    Esxi,
+    Windows,
+}
+
+/// 生成供 Windows OpenSSH 安全执行的 UTF-16LE Base64 PowerShell Bootstrap 命令（纯字母数字无引号，兼容 cmd.exe/powershell.exe/pwsh.exe 默认 Shell 且无 32KB 参数限制）
+pub fn build_windows_ps_bootstrap_command() -> String {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let bootstrap = concat!(
+        "$ErrorActionPreference='Continue';",
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+        "$b=([Console]::In.ReadToEnd()).Trim();",
+        "if(-not $b){exit 0};",
+        "$p=Join-Path $env:TEMP ('li_'+[Guid]::NewGuid().ToString('N')+'.ps1');",
+        "try{",
+        "$bytes=[Convert]::FromBase64String($b);",
+        "[IO.File]::WriteAllBytes($p,$bytes);",
+        "$global:LASTEXITCODE=0;",
+        "& $p;",
+        "if($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0){exit $LASTEXITCODE}",
+        "if(-not $?){exit 1}",
+        "}catch{",
+        "[Console]::Error.WriteLine($_.Exception.Message);",
+        "exit 1",
+        "}finally{",
+        "if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}",
+        "}"
+    );
+    let mut utf16_le = Vec::with_capacity(bootstrap.len() * 2);
+    for u in bootstrap.encode_utf16() {
+        utf16_le.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = B64.encode(&utf16_le);
+    format!(
+        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
+        encoded
+    )
+}
+
+pub fn encode_windows_ps_payload(script: &str) -> Vec<u8> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    // 写入 UTF-8 BOM 以确保 Windows PowerShell 5.1 正确解析中文字符
+    let mut utf8_bom = Vec::with_capacity(3 + script.len() + 2);
+    utf8_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    let normalized = script.replace("\r\n", "\n").replace('\n', "\r\n");
+    utf8_bom.extend_from_slice(normalized.as_bytes());
+    utf8_bom.extend_from_slice(b"\r\n");
+    B64.encode(&utf8_bom).into_bytes()
+}
+
 pub struct ActiveSshSession {
     pub config: SshConnectionConfig,
     pub handle: Arc<Mutex<client::Handle<SshClientHandler>>>,
     pub forwards: tunnel_iso::TunnelForwardRegistry,
+    pub remote_flavor: RemoteOsFlavor,
     pub is_root: bool,
     pub can_sudo: bool,
     pub sudo_needs_password: bool,
 }
 
 impl ActiveSshSession {
-    /// 建立 SSH 连接并自动探测当前账号是否为 root 以及 sudo 免密/需密状态
+    /// 建立 SSH 连接并自动识别远端操作系统类型 (Linux / VMware ESXi / Windows) 与提权能力
     pub async fn connect(
         config: SshConnectionConfig,
         app: Option<&tauri::AppHandle>,
@@ -185,12 +238,90 @@ impl ActiveSshSession {
             config,
             handle: handle_arc,
             forwards,
+            remote_flavor: RemoteOsFlavor::Linux,
             is_root: false,
             can_sudo: false,
             sudo_needs_password: false,
         };
 
-        // 探测 UID 与 sudo 提权能力
+        // 1. 轻量跨平台环境指纹探测（uname -s 区分 Linux / VMkernel (ESXi) / Windows）
+        let uname_out = session
+            .exec_unprivileged("uname -s", None)
+            .await
+            .unwrap_or(ExecOutput {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        let uname_first = uname_out
+            .stdout
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        if uname_out.exit_code == 0 && uname_first == "vmkernel" {
+            session.remote_flavor = RemoteOsFlavor::Esxi;
+            let id_out = session.exec_unprivileged("id -u", None).await?;
+            let uid: u32 = id_out
+                .stdout
+                .lines()
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1000);
+            session.is_root = uid == 0;
+            session.can_sudo = uid == 0;
+            session.sudo_needs_password = false;
+            emit_log(
+                app,
+                "success",
+                "连接主机",
+                if uid == 0 {
+                    "识别为 VMware ESXi (VMkernel)，已以 root 管理员身份建立连接"
+                } else {
+                    "识别为 VMware ESXi (VMkernel)，当前为非 root 主机账号（部分 esxcli 操作受限）"
+                },
+            );
+            return Ok(session);
+        }
+
+        let looks_windows_uname = uname_first.contains("mingw")
+            || uname_first.contains("msys")
+            || uname_first.contains("cygwin")
+            || uname_first.contains("windows");
+
+        if uname_out.exit_code != 0 || uname_first != "linux" || looks_windows_uname {
+            let win_probe_ps = "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); Write-Output 'OS=WINDOWS'; Write-Output ('ADMIN=' + $isAdmin)";
+            let boot_cmd = build_windows_ps_bootstrap_command();
+            let payload = encode_windows_ps_payload(win_probe_ps);
+            if let Ok(wout) = session.exec_unprivileged(&boot_cmd, Some(&payload)).await {
+                if wout.stdout.contains("OS=WINDOWS") {
+                    session.remote_flavor = RemoteOsFlavor::Windows;
+                    let is_admin = wout
+                        .stdout
+                        .lines()
+                        .any(|l| l.trim().eq_ignore_ascii_case("ADMIN=True"));
+                    session.is_root = is_admin;
+                    session.can_sudo = is_admin;
+                    session.sudo_needs_password = false;
+                    emit_log(
+                        app,
+                        "success",
+                        "连接主机",
+                        if is_admin {
+                            "识别为 Windows OpenSSH 主机，已具备 Administrators 管理员权限令牌"
+                        } else {
+                            "识别为 Windows OpenSSH 主机，当前为标准用户（非 Administrators 提权令牌，系统级修改将受限）"
+                        },
+                    );
+                    return Ok(session);
+                }
+            }
+        }
+
+        // 2. Linux 环境：探测 UID 与 sudo 提权能力
+        session.remote_flavor = RemoteOsFlavor::Linux;
         let id_out = session
             .exec_unprivileged("id -u && (sudo -n true >/dev/null 2>&1 && echo SUDO_NOPASS || echo SUDO_NEEDPASS)", None)
             .await?;
@@ -307,7 +438,7 @@ impl ActiveSshSession {
         run_channel_exec(channel, command, stdin_bytes, None, "").await
     }
 
-    /// 以 root / sudo 提权方式安全执行多行 Shell 脚本（通过 stdin 注入脚本与密码，绝不在命令行参数暴露密码）
+    /// 以 root / sudo 提权方式安全执行多行 Shell / PowerShell 脚本（自动适配 Linux / ESXi / Windows）
     pub async fn exec_privileged(
         &self,
         script: &str,
@@ -331,6 +462,18 @@ impl ActiveSshSession {
             }
         };
 
+        if self.remote_flavor == RemoteOsFlavor::Windows {
+            let cmd = build_windows_ps_bootstrap_command();
+            let payload = encode_windows_ps_payload(script);
+            return run_channel_exec(channel, &cmd, Some(&payload), app, step_label).await;
+        }
+
+        if self.remote_flavor == RemoteOsFlavor::Esxi {
+            let payload = format!("{}\n", script);
+            return run_channel_exec(channel, "sh -s", Some(payload.as_bytes()), app, step_label)
+                .await;
+        }
+
         let (cmd, payload) = if self.is_root {
             ("LANG=C LC_ALL=C sh -s", format!("{}\n", script))
         } else if !self.sudo_needs_password && self.can_sudo {
@@ -349,6 +492,37 @@ impl ActiveSshSession {
         };
 
         run_channel_exec(channel, cmd, Some(payload.as_bytes()), app, step_label).await
+    }
+
+    /// 跨平台二进制文件上传（用于上传本地 .vib/.zip 驱动包、脚本等）
+    pub async fn upload_bytes_to_remote(
+        &self,
+        remote_path: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        self.ensure_alive().await?;
+        let b64 = B64.encode(bytes);
+        let out = if self.remote_flavor == RemoteOsFlavor::Windows {
+            let escaped = remote_path.replace('\'', "''");
+            let ps = format!(
+                "$p='{}'; $d=Split-Path -Parent $p; if($d){{New-Item -ItemType Directory -Force -Path $d | Out-Null}}; [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String('{}'))",
+                escaped, b64
+            );
+            self.exec_privileged(&ps, None, "上传文件").await?
+        } else {
+            let quoted = crate::ops::shell_util::sh_quote(remote_path);
+            let script = format!(
+                "set -e\nDIR=$(dirname {q})\nmkdir -p \"$DIR\"\nbase64 -d > {q} << 'LINUXINIT_UPLOAD_EOF'\n{b64}\nLINUXINIT_UPLOAD_EOF",
+                q = quoted,
+                b64 = b64
+            );
+            self.exec_privileged(&script, None, "上传文件").await?
+        };
+        if out.exit_code != 0 {
+            anyhow::bail!("上传文件至远端 {} 失败: {}", remote_path, out.combined_error());
+        }
+        Ok(())
     }
 }
 

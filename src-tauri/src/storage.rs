@@ -158,6 +158,7 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
             name: "克隆主机标准去重 + 清华源 + mDNS 模板".to_string(),
             description: "适用于 VMware/PVE 虚拟机克隆或开发板镜像烧录主机：重置 machine-id 防撞 IP、重生成 HostKey、切清华源、校时、装常用包并开启 .local mDNS".to_string(),
             updated_at: now.clone(),
+            os_family: crate::models::OsFamily::Linux,
             plan: BatchInitPlan {
                 enable_clone_dedup: true,
                 clone_dedup: Some(CloneDedupReq {
@@ -236,6 +237,9 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 firewall_mgmt: None,
                 enable_storage_mgmt: false,
                 storage_mgmt: None,
+                target_os_family: crate::models::OsFamily::Linux,
+                windows_plan: None,
+                esxi_plan: None,
             },
         },
         InitTemplate {
@@ -243,6 +247,7 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
             name: "新装服务器安全加固基线模板（阿里云源 + 免密登录）".to_string(),
             description: "适用于新装 Ubuntu / Debian / Rocky 服务器：切阿里云源、上海时区、一键生成/部署 SSH 密钥并安全关闭密码登录、调优句柄数与 BBR".to_string(),
             updated_at: now.clone(),
+            os_family: crate::models::OsFamily::Linux,
             plan: BatchInitPlan {
                 enable_clone_dedup: false,
                 clone_dedup: None,
@@ -325,6 +330,9 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 firewall_mgmt: None,
                 enable_storage_mgmt: false,
                 storage_mgmt: None,
+                target_os_family: crate::models::OsFamily::Linux,
+                windows_plan: None,
+                esxi_plan: None,
             },
         },
         InitTemplate {
@@ -332,6 +340,7 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
             name: "ARM SoC 开发板批量标准初始化模板（扩容分区 + 清华源 + 限日志防磨损 + mDNS）".to_string(),
             description: "专为树莓派 / 香橙派 / 瑞芯微 / Jetson / Armbian / Alpine / OpenWrt 批量烧录卡机设计：自动扩容 SD/eMMC 分区、重置 machine-id 防撞 IP、换清华 ARM 源、限制日志体积保护闪存、开启 .local mDNS".to_string(),
             updated_at: now,
+            os_family: crate::models::OsFamily::Linux,
             plan: BatchInitPlan {
                 enable_clone_dedup: true,
                 clone_dedup: Some(CloneDedupReq {
@@ -420,6 +429,9 @@ pub fn default_builtin_templates() -> Vec<InitTemplate> {
                 firewall_mgmt: None,
                 enable_storage_mgmt: false,
                 storage_mgmt: None,
+                target_os_family: crate::models::OsFamily::Linux,
+                windows_plan: None,
+                esxi_plan: None,
             },
         },
     ]
@@ -449,6 +461,29 @@ pub fn sanitize_template_secrets(tpl: &mut InitTemplate) {
     }
     if let Some(sk) = &mut tpl.plan.ssh_key {
         sk.passphrase = None;
+    }
+    if let Some(wp) = &mut tpl.plan.windows_plan {
+        if let Some(cu) = &mut wp.create_user {
+            cu.password.clear();
+        }
+        if let Some(cp) = &mut wp.change_pwd {
+            cp.new_password.clear();
+        }
+        wp.builtin_admin_new_password.clear();
+        if let Some(sk) = &mut wp.ssh_key {
+            sk.passphrase = None;
+        }
+    }
+    if let Some(ep) = &mut tpl.plan.esxi_plan {
+        if let Some(ca) = &mut ep.create_account {
+            ca.password.clear();
+        }
+        if let Some(cp) = &mut ep.change_pwd {
+            cp.new_password.clear();
+        }
+        if let Some(sk) = &mut ep.ssh_key {
+            sk.passphrase = None;
+        }
     }
 }
 

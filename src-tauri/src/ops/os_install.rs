@@ -159,6 +159,9 @@ pub fn synthesize_target_probe(
         hardware_model: live_probe.hardware_model.clone(),
         boot_firmware: live_probe.boot_firmware.clone(),
         primary_nic_speed_mbps: live_probe.primary_nic_speed_mbps,
+        os_family: crate::models::OsFamily::Linux,
+        windows_info: None,
+        esxi_info: None,
     }
 }
 
@@ -1177,9 +1180,39 @@ Start-Service -Name 'TermService' -ErrorAction SilentlyContinue".to_string(),
         );
     }
 
-    // 3. Delete temporary tail WIN_STAGE partition & expand C: to 100% online BEFORE optional SSH setup!
-    ps_lines.push(
-        "try {\n\
+    let win_plan = if req.apply_init_plan {
+        req.init_plan.as_ref().and_then(|p| p.windows_plan.as_ref())
+    } else {
+        None
+    };
+
+    // 3. Delete temporary tail WIN_STAGE partition & either split C:/D: or expand C: to 100% online BEFORE optional SSH setup!
+    let c_gb_opt = req
+        .c_drive_size_gb
+        .or_else(|| win_plan.and_then(|w| w.install_c_drive_gb))
+        .filter(|g| *g >= 20);
+    if let Some(c_gb) = c_gb_opt {
+        ps_lines.push(format!(
+            "try {{\n\
+  $stageVol = Get-Volume -FileSystemLabel 'WIN_STAGE' -ErrorAction SilentlyContinue\n\
+  if ($stageVol) {{\n\
+    $stagePart = Get-Partition -Volume $stageVol -ErrorAction SilentlyContinue\n\
+    if ($stagePart) {{ Remove-Partition -InputObject $stagePart -Confirm:$false -ErrorAction SilentlyContinue }}\n\
+  }}\n\
+  $cPart = Get-Partition -DriveLetter C -ErrorAction SilentlyContinue\n\
+  $szRange = Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue\n\
+  $targetBytes = [int64]({c_gb} * 1GB)\n\
+  if ($cPart -and $szRange -and $targetBytes -ge $szRange.SizeMin -and $targetBytes -lt ($szRange.SizeMax - 2GB)) {{\n\
+    Resize-Partition -DriveLetter C -Size $targetBytes -ErrorAction SilentlyContinue\n\
+    New-Partition -DiskNumber $cPart.DiskNumber -UseMaximumSize -DriveLetter D -ErrorAction SilentlyContinue | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'DATA' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null\n\
+  }} elseif ($szRange) {{\n\
+    Resize-Partition -DriveLetter C -Size $szRange.SizeMax -ErrorAction SilentlyContinue\n\
+  }}\n\
+}} catch {{ Write-Host $_ }}"
+        ));
+    } else {
+        ps_lines.push(
+            "try {\n\
   $stageVol = Get-Volume -FileSystemLabel 'WIN_STAGE' -ErrorAction SilentlyContinue\n\
   if ($stageVol) {\n\
     $stagePart = Get-Partition -Volume $stageVol -ErrorAction SilentlyContinue\n\
@@ -1188,7 +1221,8 @@ Start-Service -Name 'TermService' -ErrorAction SilentlyContinue".to_string(),
   $maxSz = (Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue).SizeMax\n\
   if ($maxSz) { Resize-Partition -DriveLetter C -Size $maxSz -ErrorAction SilentlyContinue }\n\
 } catch { Write-Host $_ }".to_string(),
-    );
+        );
+    }
 
     // 4. Windows OpenSSH Server (never call Add-WindowsCapability synchronously in specialize/SetupComplete!)
     if req.enable_ssh_on_target {
@@ -1201,7 +1235,7 @@ Start-Service -Name 'TermService' -ErrorAction SilentlyContinue".to_string(),
                 "New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null\n\
 $pkBytes = [System.Convert]::FromBase64String('{}')\n\
 [System.IO.File]::WriteAllBytes('C:\\ProgramData\\ssh\\administrators_authorized_keys', $pkBytes)\n\
-icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /grant '*S-1-5-32-544:(F)' /grant 'SYSTEM:(F)' | Out-Null",
+icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /grant '*S-1-5-32-544:(F)' /grant '*S-1-5-18:(F)' | Out-Null",
                 pk_b64
             ));
         }
@@ -1221,6 +1255,13 @@ icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /gr
   }\n\
 }".to_string(),
         );
+    }
+
+    // 5. Append full WindowsInitPlan compiled from Windows Workspace (no hardcoded opsadmin!)
+    if let Some(wp) = win_plan {
+        for blk in crate::ops::win_init::compile_windows_firstboot_ps1(wp, resolved_pubkey) {
+            ps_lines.push(blk);
+        }
     }
 
     if let Some(cb) = complete_callback_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -1265,6 +1306,11 @@ icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /gr
         None => "      <UserData>\n        <AcceptEula>true</AcceptEula>\n      </UserData>".to_string(),
     };
 
+    let win_tz = win_plan
+        .filter(|w| w.enable_timezone_ntp && !w.timezone.trim().is_empty())
+        .map(|w| w.timezone.trim().to_string())
+        .unwrap_or_else(|| "China Standard Time".to_string());
+
     let xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -1300,7 +1346,7 @@ icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /gr
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <ComputerName>{cn}</ComputerName>
-      <TimeZone>China Standard Time</TimeZone>
+      <TimeZone>{tz}</TimeZone>
     </component>
     <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <RunSynchronous>
@@ -1332,17 +1378,6 @@ icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /gr
           <Value>{pwd}</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
-        <LocalAccounts>
-          <LocalAccount wcm:action="add">
-            <DisplayName>OpsAdmin</DisplayName>
-            <Group>Administrators</Group>
-            <Name>opsadmin</Name>
-            <Password>
-              <Value>{pwd}</Value>
-              <PlainText>true</PlainText>
-            </Password>
-          </LocalAccount>
-        </LocalAccounts>
       </UserAccounts>
     </component>
   </settings>
@@ -1355,6 +1390,7 @@ icacls 'C:\\ProgramData\\ssh\\administrators_authorized_keys' /inheritance:r /gr
         disk_idx = disk_index,
         user_data = user_data_block,
         cn = xml_escape(&computer_name),
+        tz = xml_escape(&win_tz),
         pwd = xml_escape(admin_pwd),
     );
     Ok((xml, provision_ps1))
@@ -1838,6 +1874,19 @@ pub fn build_esxi_ks_cfg(
         .filter(|s| !s.is_empty())
         .unwrap_or("esxi-host");
 
+    let esxi_plan = if req.apply_init_plan {
+        req.init_plan.as_ref().and_then(|p| p.esxi_plan.as_ref())
+    } else {
+        None
+    };
+    let mgmt_vmnic = req
+        .esxi_mgmt_vmnic
+        .as_deref()
+        .or_else(|| esxi_plan.map(|e| e.mgmt_vmnic.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vmnic0");
+
     let mut net_line = if let Some(cidr) = req.static_ip_cidr.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if let Some((ip_s, pfx_s)) = cidr.split_once('/') {
             let pfx: u8 = pfx_s.trim().parse().unwrap_or(24);
@@ -1851,7 +1900,8 @@ pub fn build_esxi_ks_cfg(
                 .collect::<Vec<_>>()
                 .join(",");
             let mut s = format!(
-                "network --bootproto=static --device=vmnic0 --ip={} --netmask={} --hostname={}",
+                "network --bootproto=static --device={} --ip={} --netmask={} --hostname={}",
+                mgmt_vmnic,
                 ip_s.trim(),
                 nm,
                 hostname
@@ -1864,10 +1914,10 @@ pub fn build_esxi_ks_cfg(
             }
             s
         } else {
-            format!("network --bootproto=dhcp --device=vmnic0 --hostname={}", hostname)
+            format!("network --bootproto=dhcp --device={} --hostname={}", mgmt_vmnic, hostname)
         }
     } else {
-        format!("network --bootproto=dhcp --device=vmnic0 --hostname={}", hostname)
+        format!("network --bootproto=dhcp --device={} --hostname={}", mgmt_vmnic, hostname)
     };
     if let Some(vid) = req.persist_vlan_id {
         net_line.push_str(&format!(" --vlanid={}", vid));
@@ -1930,6 +1980,11 @@ fi
             "esxcli network vswitch standard portgroup set -p \"Management Network\" -v {}",
             vid
         ));
+    }
+    if let Some(ep) = esxi_plan {
+        for blk in crate::ops::esxi_init::compile_esxi_firstboot_lines(ep, resolved_pubkey) {
+            fb.push(blk);
+        }
     }
     if let Some(cb) = complete_callback_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         fb.push(format!("wget -q -O /dev/null '{}' || true", cb.replace('\'', "")));
@@ -2042,8 +2097,17 @@ pub async fn execute_bare_metal_install(
         .filter(|s| !s.is_empty());
     if resolved_pubkey.is_none() {
         if let Some(plan) = &req.init_plan {
-            if let Some(sk) = &plan.ssh_key {
-                if let Some(kp) = sk.private_key_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let sk_opt = plan
+                .ssh_key
+                .as_ref()
+                .or_else(|| plan.windows_plan.as_ref().and_then(|w| w.ssh_key.as_ref()))
+                .or_else(|| plan.esxi_plan.as_ref().and_then(|e| e.ssh_key.as_ref()));
+            if let Some(sk) = sk_opt {
+                if sk.auto_generate_key {
+                    if let Ok((_, pk)) = crate::ops::win_init::resolve_or_generate_keypair(sk) {
+                        resolved_pubkey = Some(pk);
+                    }
+                } else if let Some(kp) = sk.private_key_path.as_deref().filter(|s| !s.trim().is_empty()) {
                     if let Ok(info) =
                         crate::ssh::keys::inspect_local_private_key(kp, sk.passphrase.as_deref())
                     {

@@ -3120,6 +3120,7 @@ pub fn repack_minimal_live_iso(
 
 fn mirror_base_url(mirror_id: &str) -> &'static str {
     match mirror_id {
+        "official" => "https://dl-cdn.alpinelinux.org/alpine",
         "aliyun" => "https://mirrors.aliyun.com/alpine",
         "ustc" => "https://mirrors.ustc.edu.cn/alpine",
         "huawei" => "https://repo.huaweicloud.com/alpine",
@@ -3130,6 +3131,7 @@ fn mirror_base_url(mirror_id: &str) -> &'static str {
 fn mirror_candidate_urls(primary_id: &str) -> Vec<&'static str> {
     let mut list = vec![
         mirror_base_url(primary_id),
+        "https://dl-cdn.alpinelinux.org/alpine",
         "https://mirrors.ustc.edu.cn/alpine",
         "https://mirrors.aliyun.com/alpine",
         "https://mirrors.tuna.tsinghua.edu.cn/alpine",

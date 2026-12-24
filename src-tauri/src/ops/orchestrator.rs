@@ -21,6 +21,25 @@ pub fn preview_batch_plan(
     probe: &HostProbeInfo,
     plan: &BatchInitPlan,
 ) -> Result<Vec<DryRunStepPreview>, String> {
+    let target_os = if probe.is_live_installer {
+        plan.target_os_family
+    } else {
+        probe.os_family
+    };
+    if target_os == crate::models::OsFamily::Windows {
+        let wp = plan
+            .windows_plan
+            .as_ref()
+            .ok_or_else(|| "请先配置至少一项 Windows 初始化选项".to_string())?;
+        return crate::ops::win_init::preview_windows_plan(probe, wp);
+    }
+    if target_os == crate::models::OsFamily::Esxi {
+        let ep = plan
+            .esxi_plan
+            .as_ref()
+            .ok_or_else(|| "请先配置至少一项 ESXi 初始化选项".to_string())?;
+        return crate::ops::esxi_init::preview_esxi_plan(probe, ep);
+    }
     let mut steps = Vec::new();
     let mut order = 1usize;
 
@@ -446,6 +465,34 @@ pub async fn execute_batch_plan_with_progress<F>(
 where
     F: FnMut(StepProgressPayload) + Send,
 {
+    if probe.os_family == crate::models::OsFamily::Windows {
+        let wp = plan
+            .windows_plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("缺少 Windows 初始化计划参数"))?;
+        return crate::ops::win_init::execute_windows_plan_with_progress(
+            session,
+            probe,
+            wp,
+            app,
+            on_progress,
+        )
+        .await;
+    }
+    if probe.os_family == crate::models::OsFamily::Esxi {
+        let ep = plan
+            .esxi_plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("缺少 ESXi 初始化计划参数"))?;
+        return crate::ops::esxi_init::execute_esxi_plan_with_progress(
+            session,
+            probe,
+            ep,
+            app,
+            on_progress,
+        )
+        .await;
+    }
     // 先调用 preview 做一遍全量静态参数与子网合法性校验，避免执行到一半才发现 IP 格式填错！
     let preview_steps = preview_batch_plan(probe, plan).map_err(anyhow::Error::msg)?;
     let total = preview_steps.len();

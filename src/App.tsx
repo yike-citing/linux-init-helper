@@ -336,9 +336,10 @@ export const App: React.FC = () => {
     const tabObj = tabs.find((t) => t.id === tabId);
     if (!tabObj) return;
     try {
+      const osFam = tabObj.probe?.os_family || "linux";
       const steps = await api.previewTabPlan(
         tabId,
-        formStateToBatchPlan(tabObj.form)
+        formStateToBatchPlan(tabObj.form, osFam)
       );
       setPreviewTitle(
         `${tabObj.probe?.hostname || tabObj.conn.host} — 拓扑执行命令预览`
@@ -353,7 +354,8 @@ export const App: React.FC = () => {
   const handleExecuteTabPlan = async (tabId: string) => {
     const tabObj = tabs.find((t) => t.id === tabId);
     if (!tabObj) return;
-    const plan = formStateToBatchPlan(tabObj.form);
+    const osFam = tabObj.probe?.os_family || "linux";
+    const plan = formStateToBatchPlan(tabObj.form, osFam);
 
     updateTab(tabId, (t) => ({
       ...t,
@@ -365,6 +367,18 @@ export const App: React.FC = () => {
       loadLocalKeys();
       if (res.new_target_ip && res.new_target_ip !== tabObj.conn.host) {
         setReconnectingNewIp(res.new_target_ip);
+        const sshTargetUser =
+          osFam === "windows"
+            ? plan.windows_plan?.enable_ssh_key
+              ? plan.windows_plan.ssh_key?.target_username
+              : undefined
+            : osFam === "esxi"
+              ? plan.esxi_plan?.enable_ssh_key
+                ? plan.esxi_plan.ssh_key?.target_username
+                : undefined
+              : plan.enable_ssh_key
+                ? plan.ssh_key?.target_username
+                : undefined;
         const nextConn: SshConnectionConfig = {
           ...tabObj.conn,
           host: res.new_target_ip,
@@ -374,9 +388,7 @@ export const App: React.FC = () => {
                 private_key_path: res.generated_key_path,
               }
             : {}),
-          ...(plan.enable_ssh_key && plan.ssh_key?.target_username
-            ? { username: plan.ssh_key.target_username }
-            : {}),
+          ...(sshTargetUser ? { username: sshTargetUser } : {}),
         };
         setTimeout(async () => {
           try {

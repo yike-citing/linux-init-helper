@@ -183,6 +183,38 @@ pub async fn execute_multi_host_batch(
             }
         }
     }
+    if let Some(wp) = &mut base_plan.windows_plan {
+        if wp.enable_ssh_key {
+            if let Some(sk) = &mut wp.ssh_key {
+                if sk.auto_generate_key {
+                    let generated = generate_local_ssh_keypair(
+                        &sk.generate_algorithm,
+                        sk.generate_key_name.as_deref(),
+                        "batch-win-init",
+                    )
+                    .map_err(|e| format!("预生成共享 Windows SSH 密钥对失败: {}", e))?;
+                    sk.auto_generate_key = false;
+                    sk.private_key_path = Some(generated.private_key_path);
+                }
+            }
+        }
+    }
+    if let Some(ep) = &mut base_plan.esxi_plan {
+        if ep.enable_ssh_key {
+            if let Some(sk) = &mut ep.ssh_key {
+                if sk.auto_generate_key {
+                    let generated = generate_local_ssh_keypair(
+                        &sk.generate_algorithm,
+                        sk.generate_key_name.as_deref(),
+                        "batch-esxi-init",
+                    )
+                    .map_err(|e| format!("预生成共享 ESXi SSH 密钥对失败: {}", e))?;
+                    sk.auto_generate_key = false;
+                    sk.private_key_path = Some(generated.private_key_path);
+                }
+            }
+        }
+    }
 
     let shared_plan = Arc::new(base_plan);
     let concurrency = req.concurrency.clamp(1, 32);

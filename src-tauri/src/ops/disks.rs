@@ -169,8 +169,7 @@ fn validate_fstype(raw: &str, allow_auto: bool) -> Result<String, String> {
         return Ok("auto".to_string());
     }
     match f.as_str() {
-        "ext4" | "xfs" | "btrfs" | "f2fs" | "exfat" | "vfat" | "swap" => Ok(f),
-        "ntfs" if allow_auto => Ok(f),
+        "ext4" | "xfs" | "btrfs" | "f2fs" | "exfat" | "vfat" | "ntfs" | "swap" => Ok(f),
         _ => Err(format!("不支持的文件系统类型: {}", raw)),
     }
 }
@@ -519,6 +518,7 @@ fn mkfs_command_for(fstype: &str, dev_expr: &str, label: &str) -> String {
             "f2fs" => format!(" -l {}", lq),
             "vfat" => format!(" -n {}", lq),
             "exfat" => format!(" -L {}", lq),
+            "ntfs" => format!(" -L {}", lq),
             "swap" => format!(" -L {}", lq),
             _ => String::new(),
         }
@@ -530,6 +530,7 @@ fn mkfs_command_for(fstype: &str, dev_expr: &str, label: &str) -> String {
         "f2fs" => format!("mkfs.f2fs -f{} {}", lbl_flag, dev_expr),
         "exfat" => format!("mkfs.exfat{} {}", lbl_flag, dev_expr),
         "vfat" => format!("mkfs.vfat -F 32{} {}", lbl_flag, dev_expr),
+        "ntfs" => format!("mkfs.ntfs -f -Q{} {}", lbl_flag, dev_expr),
         "swap" => format!("mkswap{} {}", lbl_flag, dev_expr),
         _ => format!("mkfs.ext4 -F{} {}", lbl_flag, dev_expr),
     }
@@ -545,6 +546,10 @@ fn pkg_for_fs(fstype: &str, family: &DistroFamily) -> Option<&'static str> {
         "exfat" => Some(match family {
             DistroFamily::Rhel => "exfatprogs",
             _ => "exfatprogs",
+        }),
+        "ntfs" => Some(match family {
+            DistroFamily::Alpine => "ntfs-3g-progs",
+            _ => "ntfs-3g",
         }),
         _ => None,
     }
@@ -710,7 +715,8 @@ pub fn build_storage_mgmt_script(
                     let fs = validate_fstype(&p.fstype, false)?;
                     let _ = validate_label(&p.label)?;
                     let _ = validate_mount_options(&p.mount_options)?;
-                    if fs != "swap" {
+                    // 纯分区+格式化模式（不写 fstab 且挂载点留空）允许跳过挂载目录校验，适配 Live 装机前预处理硬件盘
+                    if fs != "swap" && (p.persist_fstab || !p.mountpoint.trim().is_empty()) {
                         let _ = validate_safe_mountpoint(&p.mountpoint)?;
                     }
                     if !probe.storage_info.available_mkfs.iter().any(|m| m == &fs) {
@@ -726,7 +732,7 @@ pub fn build_storage_mgmt_script(
                 let fs = validate_fstype(&task.fstype, !task.format_before_mount)?;
                 let _ = validate_label(&task.label)?;
                 let _ = validate_mount_options(&task.mount_options)?;
-                if fs != "swap" {
+                if fs != "swap" && (task.persist_fstab || !task.mountpoint.trim().is_empty()) {
                     let _ = validate_safe_mountpoint(&task.mountpoint)?;
                 }
                 if task.format_before_mount
@@ -740,6 +746,7 @@ pub fn build_storage_mgmt_script(
                 }
             }
             "unmount_part" => {}
+            "wipe_disk" => {}
             _ => return Err(format!("未知的磁盘操作类型: {}", task.op_type)),
         }
     }
@@ -855,20 +862,28 @@ udevadm settle 2>/dev/null || sleep 1",
                         pp = part_path,
                         mkfs = mkfs_command_for(&fs, &part_q, &label)
                     ));
-                    let mp = if fs == "swap" {
+                    let mp = if fs == "swap" || (!p.persist_fstab && p.mountpoint.trim().is_empty()) {
                         String::new()
                     } else {
                         validate_safe_mountpoint(&p.mountpoint)?
                     };
-                    push_fstab_upsert_and_mount(
-                        &mut lines,
-                        &part_q,
-                        &fs,
-                        &mp,
-                        &opts,
-                        p.persist_fstab,
-                        probe.is_openwrt,
-                    );
+                    if fs != "swap" && mp.is_empty() {
+                        lines.push(format!(
+                            "echo \"已完成纯分区与格式化: {pp} ({fs})\"",
+                            pp = part_path,
+                            fs = fs
+                        ));
+                    } else {
+                        push_fstab_upsert_and_mount(
+                            &mut lines,
+                            &part_q,
+                            &fs,
+                            &mp,
+                            &opts,
+                            p.persist_fstab,
+                            probe.is_openwrt,
+                        );
+                    }
                 }
             }
 
@@ -895,20 +910,47 @@ fi",
                         d = dev
                     ));
                 }
-                let mp = if fs == "swap" {
+                let mp = if fs == "swap" || (!task.persist_fstab && task.mountpoint.trim().is_empty()) {
                     String::new()
                 } else {
                     validate_safe_mountpoint(&task.mountpoint)?
                 };
-                push_fstab_upsert_and_mount(
-                    &mut lines,
-                    &dev_q,
-                    &fs,
-                    &mp,
-                    &opts,
-                    task.persist_fstab,
-                    probe.is_openwrt,
-                );
+                if fs != "swap" && mp.is_empty() {
+                    lines.push(format!("echo \"已完成分区纯格式化: {} ({})\"", dev, fs));
+                } else {
+                    push_fstab_upsert_and_mount(
+                        &mut lines,
+                        &dev_q,
+                        &fs,
+                        &mp,
+                        &opts,
+                        task.persist_fstab,
+                        probe.is_openwrt,
+                    );
+                }
+            }
+
+            "wipe_disk" => {
+                lines.push(format!(
+                    "# 擦除磁盘签名与旧分区表/RAID/VMFS 元数据: {dev}\n\
+for mp in $(awk -v d={dq} 'index($1, d)==1 {{print $2}}' /proc/mounts 2>/dev/null | sort -r); do\n\
+  umount \"$mp\" 2>/dev/null || umount -l \"$mp\" 2>/dev/null || true\n\
+done\n\
+for sw in $(awk -v d={dq} 'NR>1 && index($1, d)==1 {{print $1}}' /proc/swaps 2>/dev/null); do\n\
+  swapoff \"$sw\" 2>/dev/null || true\n\
+done\n\
+command -v wipefs >/dev/null 2>&1 && wipefs -a {dq} || true\n\
+dd if=/dev/zero of={dq} bs=1M count=2 conv=fsync 2>/dev/null || true\n\
+TOTAL_BYTES=$(blockdev --getsize64 {dq} 2>/dev/null || echo 0)\n\
+if [ \"$TOTAL_BYTES\" -gt 4194304 ]; then\n\
+  SEEK_MIB=$(( TOTAL_BYTES / 1048576 - 2 ))\n\
+  dd if=/dev/zero of={dq} bs=1M seek=\"$SEEK_MIB\" count=2 conv=fsync 2>/dev/null || true\n\
+fi\n\
+partprobe {dq} 2>/dev/null || blockdev --rereadpt {dq} 2>/dev/null || mdev -s 2>/dev/null || true\n\
+echo '已彻底擦除磁盘分区表与旧文件系统/RAID/VMFS 签名: {dev}'",
+                    dev = dev,
+                    dq = dev_q
+                ));
             }
 
             "unmount_part" => {

@@ -59,16 +59,23 @@ import { api } from "../api/tauri";
 import type {
   BlockDeviceEntry,
   DiskPartitionSpec,
+  DryRunStepPreview,
   FirewallRuleSpec,
   InitTemplate,
+  IsoInspectResult,
   LocalKeyFileCandidate,
   LocalKeyInspectResult,
   MirrorCandidate,
   MirrorLatencyResult,
+  OsFamily,
   RemotePackageEntry,
   TunnelIsoStatus,
 } from "../types";
+import { CommandPreviewModal } from "./CommandPreviewModal";
+import { EsxiWorkspace } from "./EsxiWorkspace";
 import { OsDiffMatrixModal } from "./OsDiffMatrixModal";
+import { WindowsWorkspace } from "./WindowsWorkspace";
+import { osFamilyLabel } from "../utils/multiOsForm";
 import {
   PACKAGE_CATALOG,
   applyTemplateToFormState,
@@ -181,30 +188,32 @@ export const HostConfigPage: React.FC<Props> = ({
   const [fwNewDir, setFwNewDir] = useState<"in" | "out">("in");
   const [fwNewComment, setFwNewComment] = useState("");
 
-  // 硬盘分区、格式化与挂载点工具本地交互状态
+  // 硬盘分区、格式化与挂载点工具本地交互状态（Live 模式下默认纯分区+格式化不写 fstab）
   const [stRefreshing, setStRefreshing] = useState(false);
   const [stApplying, setStApplying] = useState(false);
   const [stUnmountingDev, setStUnmountingDev] = useState<string | null>(null);
-  const [stOpType, setStOpType] = useState<"init_disk" | "mount_or_format_part" | "unmount_part">("init_disk");
+  const [stOpType, setStOpType] = useState<"init_disk" | "mount_or_format_part" | "unmount_part" | "wipe_disk">("init_disk");
   const [stSelectedDev, setStSelectedDev] = useState<string>("");
   const [stLabelType, setStLabelType] = useState<"gpt" | "msdos">("gpt");
-  const [stInitParts, setStInitParts] = useState<DiskPartitionSpec[]>([
+  const [stInitParts, setStInitParts] = useState<DiskPartitionSpec[]>(() => [
     {
       size_percent: 100,
-      fstype: "ext4",
+      fstype: probe.is_live_installer ? "ntfs" : "ext4",
       label: "data",
-      mountpoint: "/data",
+      mountpoint: probe.is_live_installer ? "" : "/data",
       mount_options: "defaults,nofail",
-      persist_fstab: true,
+      persist_fstab: !probe.is_live_installer,
     },
   ]);
   const [stFormatBeforeMount, setStFormatBeforeMount] = useState(false);
-  const [stPartFstype, setStPartFstype] = useState("ext4");
+  const [stPartFstype, setStPartFstype] = useState(probe.is_live_installer ? "ntfs" : "ext4");
   const [stPartLabel, setStPartLabel] = useState("");
-  const [stPartMountpoint, setStPartMountpoint] = useState("/data");
+  const [stPartMountpoint, setStPartMountpoint] = useState(probe.is_live_installer ? "" : "/data");
   const [stPartOpts, setStPartOpts] = useState("defaults,nofail");
-  const [stPartPersistFstab, setStPartPersistFstab] = useState(true);
+  const [stPartPersistFstab, setStPartPersistFstab] = useState(!probe.is_live_installer);
   const [stUnmountRemoveFstab, setStUnmountRemoveFstab] = useState(true);
+  const [installPreviewOpen, setInstallPreviewOpen] = useState(false);
+  const [installPreviewSteps, setInstallPreviewSteps] = useState<DryRunStepPreview[]>([]);
 
   // 裸机装机 / SSH 加密隧道挂载 ISO / VLAN 1..4094 探测中心状态
   const [showLivePanel, setShowLivePanel] = useState<boolean>(
@@ -323,6 +332,103 @@ export const HostConfigPage: React.FC<Props> = ({
     }
   };
 
+  const isLiveBoot = Boolean(probe.is_live_installer);
+
+  const effectiveIso: IsoInspectResult | null = useMemo(() => {
+    if (isoSourceMode === "tunnel" && tunnelStatus?.active && tunnelStatus.inspected) {
+      return tunnelStatus.inspected;
+    }
+    if (isoSourceMode === "embedded" && embeddedIsoPath) {
+      const lc = embeddedIsoPath.toLowerCase();
+      const fam = lc.includes("win") ? "windows" : lc.includes("esxi") ? "esxi" : "linux";
+      const fileName = embeddedIsoPath.split("/").pop() || "embedded.iso";
+      return {
+        file_path: embeddedIsoPath,
+        file_name: fileName,
+        size_bytes: probe.embedded_isos?.find((x) => x.remote_path === embeddedIsoPath)?.size_bytes || 0,
+        volume_id: "EMBEDDED",
+        distro_id: fam,
+        distro_pretty_name: fileName,
+        arch: probe.arch,
+        installer_engine:
+          fam === "windows" ? "windows_unattend" : fam === "esxi" ? "esxi_kickstart" : "squashfs_direct",
+        squashfs_paths: [],
+        kernel_path: "",
+        initrd_path: "",
+        boot_bios: true,
+        boot_uefi: true,
+        detail: "引导盘内嵌 ISO",
+        os_family: fam,
+        editions: [],
+      };
+    }
+    return null;
+  }, [isoSourceMode, tunnelStatus, embeddedIsoPath, probe.arch, probe.embedded_isos]);
+
+  const workspaceLaunched = !isLiveBoot || Boolean(effectiveIso);
+  const activeOsFamily: OsFamily = isLiveBoot
+    ? effectiveIso?.os_family === "windows"
+      ? "windows"
+      : effectiveIso?.os_family === "esxi"
+        ? "esxi"
+        : "linux"
+    : probe.os_family || "linux";
+
+  const filteredTemplates = useMemo(
+    () =>
+      templates.filter(
+        (t) => (t.os_family || t.plan.target_os_family || "linux") === activeOsFamily
+      ),
+    [templates, activeOsFamily]
+  );
+
+  const buildBareMetalReq = () => ({
+    iso_source: isoSourceMode,
+    local_iso_path: isoSourceMode === "tunnel" ? localIsoPath : undefined,
+    embedded_iso_path: isoSourceMode === "embedded" ? embeddedIsoPath : undefined,
+    target_disk: installDisk || "/dev/sda",
+    root_fstype: installRootFs,
+    swap_size_mb: installSwapMb,
+    root_size_percent: installRootPct,
+    data_mountpoint: installDataMp,
+    data_fstype: "ext4",
+    persist_vlan_id: installVlanId,
+    apply_init_plan: installApplyInit,
+    init_plan: installApplyInit ? formStateToBatchPlan(f, activeOsFamily) : undefined,
+    auto_reboot: installAutoReboot,
+    use_kexec: installUseKexec,
+    windows_edition_index: installWinEditionIdx,
+    admin_password: installAdminPwd || undefined,
+    target_hostname: installTargetHn.trim() || undefined,
+    enable_rdp: installEnableRdp,
+    enable_ssh_on_target: installEnableTargetSsh,
+    virtio_driver_dir: installVirtioDir.trim() || undefined,
+    bypass_win11_checks: installBypassWin11,
+    static_ip_cidr: installStaticCidr.trim() || undefined,
+    static_gateway: installStaticGw.trim() || undefined,
+    static_dns: installStaticDns
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    transport_prefer_http: installPreferHttp,
+    c_drive_size_gb: activeOsFamily === "windows" ? f.win.install_c_drive_gb : undefined,
+    esxi_mgmt_vmnic: activeOsFamily === "esxi" ? f.esxi.mgmt_vmnic : undefined,
+  });
+
+  const handlePreviewBareMetalInstall = async () => {
+    if (!effectiveIso) {
+      message.warning("请先挂载目标系统 ISO 后再预览装机与初始化脚本");
+      return;
+    }
+    try {
+      const steps = await api.previewTabBareMetalInstall(tab.id, buildBareMetalReq());
+      setInstallPreviewSteps(steps);
+      setInstallPreviewOpen(true);
+    } catch (e) {
+      message.error(`预览装机脚本失败: ${String(e)}`);
+    }
+  };
+
   const handleStartBareMetalInstall = async () => {
     if (!installDisk) {
       message.warning("请先选择要安装操作系统的目标物理磁盘");
@@ -339,35 +445,8 @@ export const HostConfigPage: React.FC<Props> = ({
     setInstallingOs(true);
     try {
       const res = await api.executeTabBareMetalInstall(tab.id, {
-        iso_source: isoSourceMode,
-        local_iso_path: isoSourceMode === "tunnel" ? localIsoPath : undefined,
-        embedded_iso_path:
-          isoSourceMode === "embedded" ? embeddedIsoPath : undefined,
+        ...buildBareMetalReq(),
         target_disk: installDisk,
-        root_fstype: installRootFs,
-        swap_size_mb: installSwapMb,
-        root_size_percent: installRootPct,
-        data_mountpoint: installDataMp,
-        data_fstype: "ext4",
-        persist_vlan_id: installVlanId,
-        apply_init_plan: installApplyInit,
-        init_plan: installApplyInit ? formStateToBatchPlan(f) : undefined,
-        auto_reboot: installAutoReboot,
-        use_kexec: installUseKexec,
-        windows_edition_index: installWinEditionIdx,
-        admin_password: installAdminPwd || undefined,
-        target_hostname: installTargetHn.trim() || undefined,
-        enable_rdp: installEnableRdp,
-        enable_ssh_on_target: installEnableTargetSsh,
-        virtio_driver_dir: installVirtioDir.trim() || undefined,
-        bypass_win11_checks: installBypassWin11,
-        static_ip_cidr: installStaticCidr.trim() || undefined,
-        static_gateway: installStaticGw.trim() || undefined,
-        static_dns: installStaticDns
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        transport_prefer_http: installPreferHttp,
       });
       message.success(res.summary);
     } catch (e) {
@@ -417,11 +496,11 @@ export const HostConfigPage: React.FC<Props> = ({
     [probe.users]
   );
 
-  const checkedCount = useMemo(() => countCheckedItems(f), [f]);
+  const checkedCount = useMemo(() => countCheckedItems(f, activeOsFamily), [f, activeOsFamily]);
 
   const handleLoadTemplate = (id: string) => {
     setSelectedTplId(id);
-    const tpl = templates.find((t) => t.id === id);
+    const tpl = filteredTemplates.find((t) => t.id === id);
     if (!tpl) return;
     onReplaceForm(applyTemplateToFormState(tpl.plan, f, probe));
     setTplName(tpl.name);
@@ -434,12 +513,27 @@ export const HostConfigPage: React.FC<Props> = ({
       message.warning("请输入预设模板名称");
       return;
     }
-    const plan = formStateToBatchPlan(f);
+    const plan = formStateToBatchPlan(f, activeOsFamily);
     plan.enable_ip_change = false;
     if (plan.create_user) plan.create_user.password = "";
     if (plan.change_user_pwd) plan.change_user_pwd.new_password = "";
     plan.root_new_password = undefined;
     if (plan.ssh_key) plan.ssh_key.passphrase = undefined;
+    if (plan.windows_plan) {
+      if (plan.windows_plan.create_user) plan.windows_plan.create_user.password = "";
+      if (plan.windows_plan.change_pwd) plan.windows_plan.change_pwd.new_password = "";
+      plan.windows_plan.builtin_admin_new_password = "";
+      if (plan.windows_plan.ssh_key) plan.windows_plan.ssh_key.passphrase = undefined;
+      plan.windows_plan.enable_storage_mgmt = false;
+      plan.windows_plan.storage_tasks = [];
+    }
+    if (plan.esxi_plan) {
+      if (plan.esxi_plan.create_account) plan.esxi_plan.create_account.password = "";
+      if (plan.esxi_plan.change_pwd) plan.esxi_plan.change_pwd.new_password = "";
+      if (plan.esxi_plan.ssh_key) plan.esxi_plan.ssh_key.passphrase = undefined;
+      plan.esxi_plan.enable_storage_mgmt = false;
+      plan.esxi_plan.datastore_tasks = [];
+    }
     // 防跨机误格盘：保存通用模板时自动剥离与具体块设备绑定的高危分区/格式化队列
     plan.enable_storage_mgmt = false;
     if (plan.storage_mgmt) plan.storage_mgmt.tasks = [];
@@ -449,6 +543,7 @@ export const HostConfigPage: React.FC<Props> = ({
         name: tplName.trim(),
         description: tplDesc.trim(),
         updated_at: "",
+        os_family: activeOsFamily,
         plan,
       });
       onRefreshTemplates(next);
@@ -863,6 +958,7 @@ export const HostConfigPage: React.FC<Props> = ({
       f.storageTasks.some(
         (t) =>
           t.op_type === "init_disk" ||
+          t.op_type === "wipe_disk" ||
           (t.op_type === "mount_or_format_part" && t.format_before_mount)
       ),
     [f.storageTasks]
@@ -949,8 +1045,15 @@ export const HostConfigPage: React.FC<Props> = ({
         message.warning(`分区占比总和需在 1%~100% 之间（当前 ${sumPct}%）`);
         return;
       }
-      if (stInitParts.some((p) => p.fstype !== "swap" && !p.mountpoint.trim().startsWith("/"))) {
-        message.warning("请为每个非 Swap 分区填写以 / 开头的挂载目录（如 /data）");
+      if (
+        stInitParts.some(
+          (p) =>
+            p.fstype !== "swap" &&
+            (p.persist_fstab || p.mountpoint.trim() !== "") &&
+            !p.mountpoint.trim().startsWith("/")
+        )
+      ) {
+        message.warning("启用 fstab 或填写挂载点时必须以 / 开头（纯格式化模式请留空并取消勾选 fstab）");
         return;
       }
       onUpdateForm({
@@ -970,15 +1073,40 @@ export const HostConfigPage: React.FC<Props> = ({
             label: "",
             mountpoint: "",
             mount_options: "defaults,nofail",
-            persist_fstab: true,
+            persist_fstab: !isLiveBoot,
             remove_from_fstab: false,
           },
         ],
       });
       message.success(`已将整盘初始化任务 (${stSelectedDev}) 加入待执行队列`);
+    } else if (stOpType === "wipe_disk") {
+      onUpdateForm({
+        checkStorageMgmt: true,
+        storageTasks: [
+          ...f.storageTasks.filter((t) => t.device_path !== stSelectedDev),
+          {
+            op_type: "wipe_disk",
+            device_path: stSelectedDev,
+            label_type: "gpt",
+            partitions: [],
+            format_before_mount: false,
+            fstype: "",
+            label: "",
+            mountpoint: "",
+            mount_options: "",
+            persist_fstab: false,
+            remove_from_fstab: false,
+          },
+        ],
+      });
+      message.success(`已将擦除磁盘签名任务 (${stSelectedDev}) 加入待执行队列`);
     } else if (stOpType === "mount_or_format_part") {
-      if (stPartFstype !== "swap" && !stPartMountpoint.trim().startsWith("/")) {
-        message.warning("请填写以 / 开头的有效挂载目录（如 /data）");
+      if (
+        stPartFstype !== "swap" &&
+        (stPartPersistFstab || stPartMountpoint.trim() !== "") &&
+        !stPartMountpoint.trim().startsWith("/")
+      ) {
+        message.warning("请填写以 / 开头的有效挂载目录（纯格式化请留空并取消勾选 fstab）");
         return;
       }
       onUpdateForm({
@@ -1198,6 +1326,404 @@ export const HostConfigPage: React.FC<Props> = ({
     pkgSearch,
   ]);
 
+  const renderDiskCard = (isPreMount: boolean) => (
+    <Col xs={24}>
+      <Card
+        size="small"
+        className="cluster-card"
+        title={
+          <Space>
+            <HddOutlined style={{ color: "#1677ff" }} />
+            <span>
+              {isPreMount
+                ? "基础硬件工具：裸机物理磁盘分区、签名擦除与通用格式化 (NTFS / FAT32 / exFAT / ext4 / xfs)"
+                : "9. 硬盘分区、格式化与挂载点管理（UUID 持久化 · 系统盘硬锁定）"}
+            </span>
+          </Space>
+        }
+        extra={
+          <Space wrap size={6}>
+            <Tag color="geekblue">物理磁盘: {physicalDisks.length}</Tag>
+            <Tag color={usableDataDiskCount > 0 ? "success" : "default"}>
+              可用数据盘: {usableDataDiskCount}
+            </Tag>
+            <Tag color={storageInfo?.has_parted ? "cyan" : "gold"}>
+              parted: {storageInfo?.has_parted ? "就绪" : "缺失(可自动装)"}
+            </Tag>
+            <Tag color={f.storageTasks.length > 0 ? "warning" : "default"}>
+              待执行任务: {f.storageTasks.length}
+            </Tag>
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={stRefreshing}
+              onClick={handleRefreshStorage}
+            >
+              重读磁盘配置
+            </Button>
+            <Popconfirm
+              title={
+                hasDestructiveStorageTask
+                  ? "高危确认：队列包含整盘擦除、重分区或格式化操作，目标数据将被永久清空！"
+                  : `确认立即对主机 (${probe.connected_host}) 执行 ${f.storageTasks.length} 项磁盘任务？`
+              }
+              description="系统盘/Live 引导盘硬锁定已开启。"
+              okButtonProps={{ danger: hasDestructiveStorageTask }}
+              onConfirm={handleApplyStorageNow}
+            >
+              <Button
+                size="small"
+                type="primary"
+                danger={hasDestructiveStorageTask}
+                icon={<PlayCircleOutlined />}
+                loading={stApplying}
+                disabled={f.storageTasks.length === 0}
+              >
+                立即执行磁盘操作
+              </Button>
+            </Popconfirm>
+          </Space>
+        }
+      >
+        <Row gutter={16}>
+          <Col xs={24} lg={11}>
+            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                {!isPreMount ? (
+                  <Checkbox
+                    checked={f.checkStorageMgmt}
+                    onChange={(e) => onUpdateForm({ checkStorageMgmt: e.target.checked })}
+                  >
+                    <Typography.Text strong>纳入一键初始化计划执行</Typography.Text>
+                  </Checkbox>
+                ) : (
+                  <Tag color="blue" style={{ margin: 0 }}>独立硬件工具 · 挂载 ISO 前可直接使用</Tag>
+                )}
+                <Checkbox
+                  checked={f.storageAutoInstallTools}
+                  onChange={(e) => onUpdateForm({ storageAutoInstallTools: e.target.checked })}
+                >
+                  缺失工具自动安装 (parted/mkfs.*)
+                </Checkbox>
+              </div>
+              <Row gutter={[8, 8]}>
+                <Col span={11}>
+                  <div className="field-mini-label">操作模式</div>
+                  <Select
+                    size="small"
+                    style={{ width: "100%" }}
+                    value={stOpType}
+                    onChange={(v) => {
+                      setStOpType(v);
+                      setStSelectedDev("");
+                    }}
+                    options={[
+                      { value: "init_disk", label: "整盘分区与格式化 (GPT/MBR)" },
+                      { value: "wipe_disk", label: "擦除磁盘签名 (清旧分区/RAID/VMFS)" },
+                      { value: "mount_or_format_part", label: "单分区格式化 / 挂载" },
+                      { value: "unmount_part", label: "卸载分区与清理 fstab" },
+                    ]}
+                  />
+                </Col>
+                <Col span={13}>
+                  <div className="field-mini-label">
+                    {stOpType === "init_disk" || stOpType === "wipe_disk" ? "选择目标物理数据盘" : "选择目标分区"}
+                  </div>
+                  <Select
+                    size="small"
+                    style={{ width: "100%" }}
+                    placeholder="选择目标磁盘或分区..."
+                    value={stSelectedDev || undefined}
+                    onChange={(val) => {
+                      setStSelectedDev(val);
+                      const obj = allBlockDevs.find((d) => d.path === val);
+                      if (obj && stOpType === "mount_or_format_part") {
+                        setStFormatBeforeMount(!obj.fstype);
+                        setStPartFstype(obj.fstype || (isLiveBoot ? "ntfs" : "ext4"));
+                        if (obj.label) setStPartLabel(obj.label);
+                        if (obj.mountpoint && obj.mountpoint !== "[SWAP]") setStPartMountpoint(obj.mountpoint);
+                      }
+                    }}
+                    options={(stOpType === "init_disk" || stOpType === "wipe_disk" ? physicalDisks : nonDiskParts).map((d) => ({
+                      value: d.path,
+                      disabled: d.is_system_protected,
+                      label: `${d.path} (${formatBytes(d.size_bytes)}${d.fstype ? ` · ${d.fstype}` : ""}${d.is_system_protected ? " [系统盘保护]" : ""})`,
+                    }))}
+                  />
+                </Col>
+              </Row>
+
+              {stOpType === "wipe_disk" && (
+                <Alert
+                  type="error"
+                  showIcon
+                  style={{ padding: "4px 8px", fontSize: 11.5 }}
+                  message="擦除模式将执行 wipefs -a 并清零磁盘首尾 2MiB，彻底移除旧 GPT/MBR、RAID、ZFS 或 VMFS 残留签名。"
+                />
+              )}
+
+              {stOpType === "init_disk" && (
+                <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, background: "#f8fafc" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                    <Space size={6}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>分区表:</span>
+                      <Select size="small" style={{ width: 108 }} value={stLabelType} onChange={setStLabelType} options={[{ value: "gpt", label: "GPT (推荐)" }, { value: "msdos", label: "MBR / DOS" }]} />
+                    </Space>
+                    <Button
+                      size="small"
+                      style={{ fontSize: 11, height: 22 }}
+                      disabled={stInitParts.length >= 6}
+                      onClick={() => {
+                        const used = stInitParts.reduce((s, x) => s + Number(x.size_percent || 0), 0);
+                        setStInitParts([
+                          ...stInitParts,
+                          {
+                            size_percent: Math.max(10, 100 - used),
+                            fstype: isLiveBoot ? "ntfs" : "ext4",
+                            label: `data${stInitParts.length + 1}`,
+                            mountpoint: isLiveBoot ? "" : `/data${stInitParts.length + 1}`,
+                            mount_options: "defaults,nofail",
+                            persist_fstab: !isLiveBoot,
+                          },
+                        ]);
+                      }}
+                    >
+                      + 拆分新增分区
+                    </Button>
+                  </div>
+                  <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                    {stInitParts.map((part, idx) => (
+                      <Row key={idx} gutter={4} align="middle">
+                        <Col span={4}>
+                          <InputNumber
+                            size="small"
+                            min={1}
+                            max={100}
+                            style={{ width: "100%" }}
+                            addonAfter="%"
+                            value={part.size_percent}
+                            onChange={(v) => {
+                              const next = [...stInitParts];
+                              next[idx] = { ...next[idx], size_percent: Number(v || 100) };
+                              setStInitParts(next);
+                            }}
+                          />
+                        </Col>
+                        <Col span={5}>
+                          <Select
+                            size="small"
+                            style={{ width: "100%" }}
+                            value={part.fstype}
+                            onChange={(v) => {
+                              const next = [...stInitParts];
+                              next[idx] = { ...next[idx], fstype: v };
+                              setStInitParts(next);
+                            }}
+                            options={[
+                              { value: "ntfs", label: "NTFS" },
+                              { value: "vfat", label: "FAT32" },
+                              { value: "exfat", label: "exFAT" },
+                              { value: "ext4", label: "ext4" },
+                              { value: "xfs", label: "xfs" },
+                              { value: "btrfs", label: "btrfs" },
+                              { value: "f2fs", label: "f2fs" },
+                              { value: "swap", label: "swap" },
+                            ]}
+                          />
+                        </Col>
+                        <Col span={6}>
+                          <Input
+                            size="small"
+                            disabled={part.fstype === "swap"}
+                            placeholder={isLiveBoot ? "留空=纯格式化" : "如 /data"}
+                            value={part.mountpoint}
+                            onChange={(e) => {
+                              const next = [...stInitParts];
+                              next[idx] = { ...next[idx], mountpoint: e.target.value };
+                              setStInitParts(next);
+                            }}
+                          />
+                        </Col>
+                        <Col span={4}>
+                          <Input
+                            size="small"
+                            placeholder="卷标"
+                            value={part.label}
+                            onChange={(e) => {
+                              const next = [...stInitParts];
+                              next[idx] = { ...next[idx], label: e.target.value };
+                              setStInitParts(next);
+                            }}
+                          />
+                        </Col>
+                        <Col span={3}>
+                          <Tooltip title="写入 /etc/fstab 开机自动挂载">
+                            <Checkbox
+                              checked={part.persist_fstab}
+                              onChange={(e) => {
+                                const next = [...stInitParts];
+                                next[idx] = { ...next[idx], persist_fstab: e.target.checked };
+                                setStInitParts(next);
+                              }}
+                            >
+                              <span style={{ fontSize: 10.5 }}>fstab</span>
+                            </Checkbox>
+                          </Tooltip>
+                        </Col>
+                        <Col span={2} style={{ textAlign: "center" }}>
+                          {stInitParts.length > 1 && (
+                            <Button size="small" type="link" danger icon={<DeleteOutlined />} onClick={() => setStInitParts(stInitParts.filter((_, i) => i !== idx))} />
+                          )}
+                        </Col>
+                      </Row>
+                    ))}
+                  </Space>
+                </div>
+              )}
+
+              {stOpType === "mount_or_format_part" && (
+                <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, background: "#f8fafc" }}>
+                  <Space wrap size={10} style={{ marginBottom: 6 }}>
+                    <Select
+                      size="small"
+                      style={{ width: 210 }}
+                      value={stFormatBeforeMount ? "format" : "mount_only"}
+                      onChange={(v) => setStFormatBeforeMount(v === "format")}
+                      options={[
+                        { value: "mount_only", label: "仅挂载（不格式化）" },
+                        { value: "format", label: "格式化分区（可选挂载）" },
+                      ]}
+                    />
+                    {stFormatBeforeMount && (
+                      <Select
+                        size="small"
+                        style={{ width: 100 }}
+                        value={stPartFstype}
+                        onChange={setStPartFstype}
+                        options={[
+                          { value: "ntfs", label: "NTFS" },
+                          { value: "vfat", label: "FAT32" },
+                          { value: "exfat", label: "exFAT" },
+                          { value: "ext4", label: "ext4" },
+                          { value: "xfs", label: "xfs" },
+                          { value: "btrfs", label: "btrfs" },
+                          { value: "swap", label: "swap" },
+                        ]}
+                      />
+                    )}
+                  </Space>
+                  <Row gutter={[6, 6]}>
+                    <Col span={10}>
+                      <Input size="small" disabled={stPartFstype === "swap"} addonBefore="挂载点" placeholder={isLiveBoot ? "留空=仅格式化" : "/data"} value={stPartMountpoint} onChange={(e) => setStPartMountpoint(e.target.value)} />
+                    </Col>
+                    <Col span={9}>
+                      <Input size="small" addonBefore="参数" value={stPartOpts} onChange={(e) => setStPartOpts(e.target.value)} />
+                    </Col>
+                    <Col span={5}>
+                      <Input size="small" placeholder="卷标" value={stPartLabel} onChange={(e) => setStPartLabel(e.target.value)} />
+                    </Col>
+                  </Row>
+                  <Checkbox checked={stPartPersistFstab} onChange={(e) => setStPartPersistFstab(e.target.checked)} style={{ marginTop: 6, fontSize: 11.5 }}>
+                    按 UUID 写入 fstab 开机挂载（纯格式化请取消勾选）
+                  </Checkbox>
+                </div>
+              )}
+
+              {stOpType === "unmount_part" && (
+                <Checkbox checked={stUnmountRemoveFstab} onChange={(e) => setStUnmountRemoveFstab(e.target.checked)}>
+                  同时从 /etc/fstab 清理该分区的挂载条目
+                </Checkbox>
+              )}
+
+              <Button size="small" type="primary" ghost icon={<PlusOutlined />} onClick={handleAddStorageTask}>
+                加入待执行磁盘任务队列
+              </Button>
+
+              {f.storageTasks.length > 0 && (
+                <Space wrap size={[4, 4]}>
+                  {f.storageTasks.map((t) => {
+                    const isDestr = t.op_type === "init_disk" || t.op_type === "wipe_disk" || (t.op_type === "mount_or_format_part" && t.format_before_mount);
+                    const desc =
+                      t.op_type === "wipe_disk"
+                        ? `擦除签名 ${t.device_path}`
+                        : t.op_type === "init_disk"
+                          ? `整盘初始化 ${t.device_path} (${t.partitions.map((p) => `${p.size_percent}% ${p.fstype}${p.mountpoint ? `->${p.mountpoint}` : ""}`).join(" / ")})`
+                          : t.op_type === "mount_or_format_part"
+                            ? `${t.format_before_mount ? `格式化(${t.fstype})` : "挂载"} ${t.device_path}${t.mountpoint ? ` -> ${t.mountpoint}` : ""}`
+                            : `卸载 ${t.device_path}`;
+                    return (
+                      <Tag
+                        key={t.device_path}
+                        closable
+                        color={isDestr ? "red" : "green"}
+                        onClose={() => {
+                          const next = f.storageTasks.filter((x) => x.device_path !== t.device_path);
+                          onUpdateForm({ storageTasks: next, checkStorageMgmt: next.length > 0 });
+                        }}
+                      >
+                        {desc}
+                      </Tag>
+                    );
+                  })}
+                </Space>
+              )}
+            </Space>
+          </Col>
+
+          <Col xs={24} lg={13}>
+            <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, overflow: "hidden", maxHeight: 300, overflowY: "auto", padding: 8 }}>
+              {physicalDisks.length === 0 ? (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  暂未读取到物理磁盘信息，请点击右上角“重读磁盘配置”。
+                </Typography.Text>
+              ) : (
+                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                  {physicalDisks.map((disk) => {
+                    const parts = childPartsByDisk[disk.name] || [];
+                    return (
+                      <div key={disk.path} style={{ border: disk.is_system_protected ? "1px solid #bfdbfe" : "1px solid #bbf7d0", borderRadius: 6, padding: 6, background: disk.is_system_protected ? "#f8fafc" : "#f0fdf4" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <Space wrap size={4}>
+                            <Typography.Text strong style={{ fontSize: 12 }}>{disk.path}</Typography.Text>
+                            <Tag style={{ margin: 0, fontSize: 10.5 }}>{formatBytes(disk.size_bytes)}</Tag>
+                            {disk.pttype && <Tag style={{ margin: 0, fontSize: 10.5 }}>{disk.pttype.toUpperCase()}</Tag>}
+                            {disk.is_system_protected ? <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>系统/引导盘锁定</Tag> : <Tag color="success" style={{ margin: 0, fontSize: 10.5 }}>可操作</Tag>}
+                          </Space>
+                          {!disk.is_system_protected && (
+                            <Space size={4}>
+                              <Button size="small" type="link" style={{ padding: 0, fontSize: 11 }} onClick={() => { setStOpType("init_disk"); setStSelectedDev(disk.path); }}>
+                                分区/格式化
+                              </Button>
+                              <Button size="small" type="link" danger style={{ padding: 0, fontSize: 11 }} onClick={() => { setStOpType("wipe_disk"); setStSelectedDev(disk.path); }}>
+                                擦除签名
+                              </Button>
+                            </Space>
+                          )}
+                        </div>
+                        {parts.map((p) => (
+                          <div key={p.path} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, paddingLeft: 12, marginTop: 3 }}>
+                            <span>
+                              <code>{p.path}</code> · {formatBytes(p.size_bytes)} {p.fstype && <Tag color="purple" style={{ margin: 0, fontSize: 10 }}>{p.fstype}</Tag>} {p.mountpoint && <Tag color="green" style={{ margin: 0, fontSize: 10 }}>{p.mountpoint}</Tag>}
+                            </span>
+                            {!p.is_system_protected && p.mountpoint && (
+                              <Popconfirm title={`卸载 ${p.path}?`} onConfirm={() => handleQuickUnmountPart(p.path)}>
+                                <Button size="small" type="link" danger loading={stUnmountingDev === p.path} style={{ padding: 0, fontSize: 11 }}>卸载</Button>
+                              </Popconfirm>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </Space>
+              )}
+            </div>
+          </Col>
+        </Row>
+      </Card>
+    </Col>
+  );
+
   return (
     <div className="host-config-page">
       {/* 顶部粘性工具栏：主机实时画像 + 模板与单机/并发执行 */}
@@ -1219,30 +1745,52 @@ export const HostConfigPage: React.FC<Props> = ({
             <Tag color="geekblue">
               {probe.os_pretty_name} ({probe.arch})
             </Tag>
-            {(probe.soc_vendor || probe.board_model) && (
-              <Tag color="cyan">
-                SoC: {[probe.soc_vendor, probe.board_model].filter(Boolean).join(" · ")}
-              </Tag>
+            {isLiveBoot ? (
+              <Tag color="processing">Live 裸机引导环境</Tag>
+            ) : probe.os_family === "windows" ? (
+              <>
+                <Tag color="cyan">Windows 工作台</Tag>
+                <Tag color={probe.windows_info?.rdp_enabled ? "green" : "default"}>
+                  RDP:{probe.windows_info?.rdp_port || 3389}
+                </Tag>
+                <Tag color="blue">UAC:{probe.windows_info?.uac_enabled ? "开" : "关"}</Tag>
+                <Tag color="purple">Defender</Tag>
+              </>
+            ) : probe.os_family === "esxi" ? (
+              <>
+                <Tag color="purple">VMware ESXi 工作台</Tag>
+                <Tag color="blue">VMkernel</Tag>
+                <Tag color="cyan">VMFS-6</Tag>
+                <Tag>RBAC</Tag>
+              </>
+            ) : (
+              <>
+                {(probe.soc_vendor || probe.board_model) && (
+                  <Tag color="cyan">
+                    SoC: {[probe.soc_vendor, probe.board_model].filter(Boolean).join(" · ")}
+                  </Tag>
+                )}
+                {probe.soc_temp_c !== undefined && probe.soc_temp_c !== null && (
+                  <Tag color={probe.soc_temp_c > 75 ? "red" : "green"}>
+                    {probe.soc_temp_c.toFixed(1)}°C
+                  </Tag>
+                )}
+                {probe.is_jetson && <Tag color="lime">NVIDIA Jetson</Tag>}
+                {probe.is_openwrt && <Tag color="orange">OpenWrt</Tag>}
+                {probe.is_raspbian && <Tag color="magenta">RPi OS</Tag>}
+                {probe.is_armbian && <Tag color="volcano">Armbian</Tag>}
+                <Tag color="purple">{probe.network_manager.toUpperCase()}</Tag>
+                <Tag color="geekblue">{probe.init_system || "systemd"}</Tag>
+                <Tag color={probe.ssh_server === "dropbear" ? "gold" : "blue"}>
+                  {probe.ssh_server || "openssh"}
+                </Tag>
+                <Tag>{probe.time_sync_svc || "ntp"}</Tag>
+                <Tag>{probe.root_disk_type || "Disk"}</Tag>
+                <Tag color={probe.is_root ? "green" : probe.can_sudo ? "blue" : "warning"}>
+                  {probe.is_root ? "root" : probe.can_sudo ? `${probe.privilege_tool || "sudo"}就绪` : "无sudo"}
+                </Tag>
+              </>
             )}
-            {probe.soc_temp_c !== undefined && probe.soc_temp_c !== null && (
-              <Tag color={probe.soc_temp_c > 75 ? "red" : "green"}>
-                {probe.soc_temp_c.toFixed(1)}°C
-              </Tag>
-            )}
-            {probe.is_jetson && <Tag color="lime">NVIDIA Jetson</Tag>}
-            {probe.is_openwrt && <Tag color="orange">OpenWrt</Tag>}
-            {probe.is_raspbian && <Tag color="magenta">RPi OS</Tag>}
-            {probe.is_armbian && <Tag color="volcano">Armbian</Tag>}
-            <Tag color="purple">{probe.network_manager.toUpperCase()}</Tag>
-            <Tag color="geekblue">{probe.init_system || "systemd"}</Tag>
-            <Tag color={probe.ssh_server === "dropbear" ? "gold" : "blue"}>
-              {probe.ssh_server || "openssh"}
-            </Tag>
-            <Tag>{probe.time_sync_svc || "ntp"}</Tag>
-            <Tag>{probe.root_disk_type || "Disk"}</Tag>
-            <Tag color={probe.is_root ? "green" : probe.can_sudo ? "blue" : "warning"}>
-              {probe.is_root ? "root" : probe.can_sudo ? `${probe.privilege_tool || "sudo"}就绪` : "无sudo"}
-            </Tag>
             {probe.product_serial && (
               <Tag color="geekblue">SN: {probe.product_serial}</Tag>
             )}
@@ -1305,76 +1853,109 @@ export const HostConfigPage: React.FC<Props> = ({
             gap: 8,
           }}
         >
-          <Space wrap size={6}>
-            <Select
-              allowClear
-              size="small"
-              style={{ width: 280 }}
-              placeholder="套用初始化预设模板一键勾选..."
-              value={selectedTplId}
-              onChange={(val) => {
-                if (val) handleLoadTemplate(val);
-                else setSelectedTplId(undefined);
-              }}
-              options={templates.map((t) => ({
-                value: t.id,
-                label: t.name,
-              }))}
-            />
-            <Button
-              size="small"
-              icon={<SaveOutlined />}
-              onClick={() => {
-                setTplName("");
-                setTplDesc("");
-                setSaveTplOpen(true);
-              }}
-            >
-              存为模板
-            </Button>
-            <Button size="small" icon={<ImportOutlined />} onClick={handleImportTpl}>
-              导入
-            </Button>
-            <Button size="small" icon={<ExportOutlined />} onClick={handleExportTpl}>
-              导出
-            </Button>
-            <Button
-              size="small"
-              icon={<ClearOutlined />}
-              onClick={() => {
-                setSelectedTplId(undefined);
-                onReplaceForm(
-                  createDefaultFormState(probe, localKeys[0]?.path)
-                );
-              }}
-            >
-              重置全不选
-            </Button>
-          </Space>
+          {isLiveBoot && !workspaceLaunched ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+              当前处于 Live 裸机引导待命态：请先在下方【容器 0】挂载目标系统 ISO 以自动启动对应的 Linux / Windows / ESXi 初始化工作台（下方基础硬件磁盘格式化与签名擦除工具可直接独立使用）。
+            </Typography.Text>
+          ) : (
+            <>
+              <Space wrap size={6}>
+                <Select
+                  allowClear
+                  size="small"
+                  style={{ width: 280 }}
+                  placeholder={`套用 [${osFamilyLabel(activeOsFamily)}] 预设模板...`}
+                  value={selectedTplId}
+                  onChange={(val) => {
+                    if (val) handleLoadTemplate(val);
+                    else setSelectedTplId(undefined);
+                  }}
+                  options={filteredTemplates.map((t) => ({
+                    value: t.id,
+                    label: t.name,
+                  }))}
+                />
+                <Button
+                  size="small"
+                  icon={<SaveOutlined />}
+                  onClick={() => {
+                    setTplName("");
+                    setTplDesc("");
+                    setSaveTplOpen(true);
+                  }}
+                >
+                  存为模板
+                </Button>
+                <Button size="small" icon={<ImportOutlined />} onClick={handleImportTpl}>
+                  导入
+                </Button>
+                <Button size="small" icon={<ExportOutlined />} onClick={handleExportTpl}>
+                  导出
+                </Button>
+                <Button
+                  size="small"
+                  icon={<ClearOutlined />}
+                  onClick={() => {
+                    setSelectedTplId(undefined);
+                    onReplaceForm(
+                      createDefaultFormState(probe, localKeys[0]?.path)
+                    );
+                  }}
+                >
+                  重置全不选
+                </Button>
+              </Space>
 
-          <Space wrap size={8}>
-            <Button icon={<CodeOutlined />} onClick={onPreviewPlan}>
-              预览命令 ({checkedCount}项)
-            </Button>
-            <Button
-              type="primary"
-              icon={<PlayCircleOutlined />}
-              loading={tab.execStatus === "running"}
-              disabled={checkedCount === 0}
-              onClick={onExecuteCurrentTab}
-            >
-              执行当前主机 ({checkedCount}项)
-            </Button>
-            <Button
-              type="primary"
-              ghost
-              icon={<ApartmentOutlined />}
-              disabled={connectedTabCount < 1}
-              onClick={onOpenMultiTabExec}
-            >
-              多线程并发执行 ({connectedTabCount}台已连)
-            </Button>
-          </Space>
+              <Space wrap size={8}>
+                {isLiveBoot ? (
+                  <>
+                    <Button icon={<CodeOutlined />} onClick={handlePreviewBareMetalInstall}>
+                      预览装机与初始化脚本
+                    </Button>
+                    <Popconfirm
+                      title={`确认擦除 ${installDisk || "所选磁盘"} 并安装 ${effectiveIso?.distro_pretty_name || "系统"} 吗？`}
+                      okText="确认擦除并安装"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={handleStartBareMetalInstall}
+                    >
+                      <Button
+                        type="primary"
+                        danger
+                        icon={<RocketOutlined />}
+                        loading={installingOs}
+                      >
+                        开始裸机安装并执行初始化 ({checkedCount}项)
+                      </Button>
+                    </Popconfirm>
+                  </>
+                ) : (
+                  <>
+                    <Button icon={<CodeOutlined />} onClick={onPreviewPlan}>
+                      预览命令 ({checkedCount}项)
+                    </Button>
+                    <Button
+                      type="primary"
+                      icon={<PlayCircleOutlined />}
+                      loading={tab.execStatus === "running"}
+                      disabled={checkedCount === 0}
+                      onClick={onExecuteCurrentTab}
+                    >
+                      执行当前主机 ({checkedCount}项)
+                    </Button>
+                    <Button
+                      type="primary"
+                      ghost
+                      icon={<ApartmentOutlined />}
+                      disabled={connectedTabCount < 1}
+                      onClick={onOpenMultiTabExec}
+                    >
+                      多线程并发执行 ({connectedTabCount}台已连)
+                    </Button>
+                  </>
+                )}
+              </Space>
+            </>
+          )}
         </div>
       </div>
 
@@ -1686,7 +2267,23 @@ export const HostConfigPage: React.FC<Props> = ({
                               />
                             </Space.Compact>
                           </Col>
-                          <Col span={24}>
+                          <Col span={10}>
+                            <InputNumber
+                              size="small"
+                              addonBefore="C:容量(GB)"
+                              min={20}
+                              max={2000}
+                              placeholder="留空=整盘100%"
+                              style={{ width: "100%" }}
+                              value={f.win.install_c_drive_gb}
+                              onChange={(v) =>
+                                onUpdateForm({
+                                  win: { ...f.win, install_c_drive_gb: v ? Number(v) : undefined },
+                                })
+                              }
+                            />
+                          </Col>
+                          <Col span={14}>
                             <Space wrap size={10}>
                               <Checkbox checked={installEnableRdp} onChange={(e) => setInstallEnableRdp(e.target.checked)}>
                                 开启远程桌面 (RDP 3389)
@@ -1738,7 +2335,16 @@ export const HostConfigPage: React.FC<Props> = ({
                               onChange={(e) => setInstallStaticGw(e.target.value)}
                             />
                           </Col>
-                          <Col span={24}>
+                          <Col span={8}>
+                            <Select
+                              size="small"
+                              style={{ width: "100%" }}
+                              value={f.esxi.mgmt_vmnic}
+                              onChange={(v) => onUpdateForm({ esxi: { ...f.esxi, mgmt_vmnic: v } })}
+                              options={["vmnic0", "vmnic1", "vmnic2", "vmnic3"].map((v) => ({ value: v, label: `管理口: ${v}` }))}
+                            />
+                          </Col>
+                          <Col span={16}>
                             <Checkbox checked={installEnableTargetSsh} onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}>
                               首启自动开启 ESXi SSH / Shell 并写入 root 公钥（单盘自动执行 RAM 预加载 + %pre 清理）
                             </Checkbox>
@@ -1807,21 +2413,21 @@ export const HostConfigPage: React.FC<Props> = ({
                               onChange={(v) => setInstallVlanId(v ? Number(v) : undefined)}
                             />
                           </Space>
-                          {(!tunnelStatus?.inspected?.os_family || tunnelStatus.inspected.os_family === "linux") && (
-                            <>
-                              <Checkbox
-                                checked={installApplyInit}
-                                onChange={(e) => setInstallApplyInit(e.target.checked)}
-                              >
-                                chroot 联动执行下方已勾选项
-                              </Checkbox>
-                              <Checkbox
-                                checked={installUseKexec}
-                                onChange={(e) => setInstallUseKexec(e.target.checked)}
-                              >
-                                kexec 极速热切新内核
-                              </Checkbox>
-                            </>
+                          {workspaceLaunched && (
+                            <Checkbox
+                              checked={installApplyInit}
+                              onChange={(e) => setInstallApplyInit(e.target.checked)}
+                            >
+                              装机联动执行下方已勾选的 [{osFamilyLabel(activeOsFamily)}] 初始化工作台配置
+                            </Checkbox>
+                          )}
+                          {(!effectiveIso?.os_family || effectiveIso.os_family === "linux") && (
+                            <Checkbox
+                              checked={installUseKexec}
+                              onChange={(e) => setInstallUseKexec(e.target.checked)}
+                            >
+                              kexec 极速热切新内核
+                            </Checkbox>
                           )}
                           <Checkbox
                             checked={installPreferHttp}
@@ -1862,6 +2468,48 @@ export const HostConfigPage: React.FC<Props> = ({
           </Col>
         )}
 
+        {/* 三态工作台分发：Live未挂ISO -> 待命提示+基础硬件磁盘工具；挂ISO/直连 -> 对应生态工作台 */}
+        {isLiveBoot && !workspaceLaunched ? (
+          <>
+            <Col span={24}>
+              <Alert
+                type="info"
+                showIcon
+                message="尚未挂载目标系统 ISO，系统初始化工作台已保持待命（未加载任何系统专属表单）"
+                description="请先在上方【容器 0】通过 SSH 加密隧道挂载或选择内嵌 ISO。程序会自动识别镜像为 Linux / Windows 还是 VMware ESXi，并立即启动对应的专属初始化工作台。挂载前，下方基础硬件磁盘分区、签名擦除与通用格式化工具仍可直接独立使用。"
+              />
+            </Col>
+            {renderDiskCard(true)}
+          </>
+        ) : activeOsFamily === "windows" ? (
+          <Col span={24}>
+            <WindowsWorkspace
+              tabId={tab.id}
+              probe={probe}
+              isLiveInstallMode={isLiveBoot}
+              plan={f.win}
+              localKeys={localKeys}
+              localSshDir={localSshDir}
+              onChange={(nextWin) => onUpdateForm({ win: nextWin })}
+              onRefreshProbe={onRefreshProbe}
+              onProbeUpdated={onProbeUpdated}
+            />
+          </Col>
+        ) : activeOsFamily === "esxi" ? (
+          <Col span={24}>
+            <EsxiWorkspace
+              tabId={tab.id}
+              probe={probe}
+              isLiveInstallMode={isLiveBoot}
+              plan={f.esxi}
+              localKeys={localKeys}
+              localSshDir={localSshDir}
+              onChange={(nextEsxi) => onUpdateForm({ esxi: nextEsxi })}
+              onProbeUpdated={onProbeUpdated}
+            />
+          </Col>
+        ) : (
+        <>
         {/* 容器 1：账号、密码与权限管理 */}
         <Col xs={24} xl={12}>
           <Card
@@ -4038,678 +4686,7 @@ export const HostConfigPage: React.FC<Props> = ({
           </Card>
         </Col>
 
-        {/* 容器 9：硬盘分区、格式化与挂载点管理（先读取块设备拓扑 -> 再可视化编排，硬锁系统盘） */}
-        <Col xs={24}>
-          <Card
-            size="small"
-            className="cluster-card"
-            title={
-              <Space>
-                <HddOutlined style={{ color: "#1677ff" }} />
-                <span>9. 硬盘分区、格式化与挂载点管理（UUID 持久化 · 系统盘硬锁定）</span>
-              </Space>
-            }
-            extra={
-              <Space wrap size={6}>
-                <Tag color="geekblue">物理磁盘: {physicalDisks.length}</Tag>
-                <Tag color={usableDataDiskCount > 0 ? "success" : "default"}>
-                  可用数据盘: {usableDataDiskCount}
-                </Tag>
-                <Tag color={storageInfo?.has_parted ? "cyan" : "gold"}>
-                  parted: {storageInfo?.has_parted ? "就绪" : "缺失(可自动装)"}
-                </Tag>
-                <Tag color={f.storageTasks.length > 0 ? "warning" : "default"}>
-                  待执行任务: {f.storageTasks.length}
-                </Tag>
-                <Button
-                  size="small"
-                  icon={<ReloadOutlined />}
-                  loading={stRefreshing}
-                  onClick={handleRefreshStorage}
-                >
-                  重读磁盘与挂载配置
-                </Button>
-                <Popconfirm
-                  title={
-                    hasDestructiveStorageTask
-                      ? "高危确认：队列包含整盘分区或格式化操作，目标数据将被永久清空！"
-                      : `确认立即对主机 (${probe.connected_host}) 执行 ${f.storageTasks.length} 项磁盘挂载任务？`
-                  }
-                  description="系统盘硬锁定与 /etc/fstab mount -a 校验回滚保护已开启。"
-                  okButtonProps={{ danger: hasDestructiveStorageTask }}
-                  onConfirm={handleApplyStorageNow}
-                >
-                  <Button
-                    size="small"
-                    type="primary"
-                    danger={hasDestructiveStorageTask}
-                    icon={<PlayCircleOutlined />}
-                    loading={stApplying}
-                    disabled={f.storageTasks.length === 0}
-                  >
-                    立即执行磁盘操作
-                  </Button>
-                </Popconfirm>
-              </Space>
-            }
-          >
-            <Row gutter={16}>
-              {/* 左侧：分区 / 格式化 / 挂载任务编排 */}
-              <Col xs={24} lg={11}>
-                <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 8,
-                    }}
-                  >
-                    <Checkbox
-                      checked={f.checkStorageMgmt}
-                      onChange={(e) =>
-                        onUpdateForm({ checkStorageMgmt: e.target.checked })
-                      }
-                    >
-                      <Typography.Text strong>纳入一键初始化计划执行</Typography.Text>
-                    </Checkbox>
-                    <Checkbox
-                      checked={f.storageAutoInstallTools}
-                      onChange={(e) =>
-                        onUpdateForm({ storageAutoInstallTools: e.target.checked })
-                      }
-                    >
-                      缺失工具自动安装 (parted/mkfs.*)
-                    </Checkbox>
-                  </div>
-
-                  <Row gutter={[8, 8]}>
-                    <Col span={11}>
-                      <div className="field-mini-label">操作模式</div>
-                      <Select
-                        size="small"
-                        style={{ width: "100%" }}
-                        value={stOpType}
-                        onChange={(v) => {
-                          setStOpType(v);
-                          setStSelectedDev("");
-                        }}
-                        options={[
-                          { value: "init_disk", label: "整盘分区初始化 (GPT/MBR + 格式化 + 挂载)" },
-                          { value: "mount_or_format_part", label: "单分区挂载 / 格式化" },
-                          { value: "unmount_part", label: "卸载分区与清理 fstab" },
-                        ]}
-                      />
-                    </Col>
-                    <Col span={13}>
-                      <div className="field-mini-label">
-                        {stOpType === "init_disk" ? "选择目标物理数据盘" : "选择目标分区"}
-                      </div>
-                      <Select
-                        size="small"
-                        style={{ width: "100%" }}
-                        placeholder={stOpType === "init_disk" ? "选择空盘或数据盘..." : "选择分区..."}
-                        value={stSelectedDev || undefined}
-                        onChange={(val) => {
-                          setStSelectedDev(val);
-                          const obj = allBlockDevs.find((d) => d.path === val);
-                          if (obj && stOpType === "mount_or_format_part") {
-                            if (obj.fstype) {
-                              setStFormatBeforeMount(false);
-                              setStPartFstype(obj.fstype);
-                            } else {
-                              setStFormatBeforeMount(true);
-                              setStPartFstype("ext4");
-                            }
-                            if (obj.label) setStPartLabel(obj.label);
-                            if (obj.mountpoint && obj.mountpoint !== "[SWAP]") {
-                              setStPartMountpoint(obj.mountpoint);
-                            }
-                          }
-                        }}
-                        options={(stOpType === "init_disk" ? physicalDisks : nonDiskParts).map(
-                          (d) => ({
-                            value: d.path,
-                            disabled: d.is_system_protected,
-                            label: `${d.path} (${formatBytes(d.size_bytes)}${d.fstype ? ` · ${d.fstype}` : ""}${d.is_system_protected ? " [系统盘保护]" : ""})`,
-                          })
-                        )}
-                      />
-                    </Col>
-                  </Row>
-
-                  {stOpType === "init_disk" && (
-                    <div
-                      style={{
-                        border: "1px solid #e2e8f0",
-                        borderRadius: 6,
-                        padding: 8,
-                        background: "#f8fafc",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          marginBottom: 6,
-                        }}
-                      >
-                        <Space size={6}>
-                          <span style={{ fontSize: 11.5, fontWeight: 600 }}>分区表:</span>
-                          <Select
-                            size="small"
-                            style={{ width: 108 }}
-                            value={stLabelType}
-                            onChange={setStLabelType}
-                            options={[
-                              { value: "gpt", label: "GPT (推荐)" },
-                              { value: "msdos", label: "MBR / DOS" },
-                            ]}
-                          />
-                        </Space>
-                        <Button
-                          size="small"
-                          style={{ fontSize: 11, height: 22 }}
-                          disabled={stInitParts.length >= 6}
-                          onClick={() => {
-                            const used = stInitParts.reduce((s, x) => s + Number(x.size_percent || 0), 0);
-                            const remain = Math.max(10, 100 - used);
-                            setStInitParts([
-                              ...stInitParts,
-                              {
-                                size_percent: remain,
-                                fstype: "ext4",
-                                label: `data${stInitParts.length + 1}`,
-                                mountpoint: `/data${stInitParts.length + 1}`,
-                                mount_options: "defaults,nofail",
-                                persist_fstab: true,
-                              },
-                            ]);
-                          }}
-                        >
-                          + 拆分新增分区
-                        </Button>
-                      </div>
-
-                      <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                        {stInitParts.map((part, idx) => (
-                          <Row key={idx} gutter={4} align="middle">
-                            <Col span={4}>
-                              <InputNumber
-                                size="small"
-                                min={1}
-                                max={100}
-                                style={{ width: "100%" }}
-                                addonAfter="%"
-                                value={part.size_percent}
-                                onChange={(v) => {
-                                  const next = [...stInitParts];
-                                  next[idx] = { ...next[idx], size_percent: Number(v || 100) };
-                                  setStInitParts(next);
-                                }}
-                              />
-                            </Col>
-                            <Col span={5}>
-                              <Select
-                                size="small"
-                                style={{ width: "100%" }}
-                                value={part.fstype}
-                                onChange={(v) => {
-                                  const next = [...stInitParts];
-                                  next[idx] = { ...next[idx], fstype: v };
-                                  setStInitParts(next);
-                                }}
-                                options={[
-                                  { value: "ext4", label: "ext4" },
-                                  { value: "xfs", label: "xfs" },
-                                  { value: "btrfs", label: "btrfs" },
-                                  { value: "f2fs", label: "f2fs (闪存)" },
-                                  { value: "exfat", label: "exfat" },
-                                  { value: "vfat", label: "FAT32" },
-                                  { value: "swap", label: "swap" },
-                                ]}
-                              />
-                            </Col>
-                            <Col span={8}>
-                              <Input
-                                size="small"
-                                disabled={part.fstype === "swap"}
-                                placeholder="挂载点 如 /data"
-                                value={part.mountpoint}
-                                onChange={(e) => {
-                                  const next = [...stInitParts];
-                                  next[idx] = { ...next[idx], mountpoint: e.target.value };
-                                  setStInitParts(next);
-                                }}
-                              />
-                            </Col>
-                            <Col span={5}>
-                              <Input
-                                size="small"
-                                placeholder="卷标"
-                                value={part.label}
-                                onChange={(e) => {
-                                  const next = [...stInitParts];
-                                  next[idx] = { ...next[idx], label: e.target.value };
-                                  setStInitParts(next);
-                                }}
-                              />
-                            </Col>
-                            <Col span={2} style={{ textAlign: "center" }}>
-                              {stInitParts.length > 1 && (
-                                <Button
-                                  size="small"
-                                  type="link"
-                                  danger
-                                  icon={<DeleteOutlined />}
-                                  onClick={() =>
-                                    setStInitParts(stInitParts.filter((_, i) => i !== idx))
-                                  }
-                                />
-                              )}
-                            </Col>
-                          </Row>
-                        ))}
-                      </Space>
-                      <Alert
-                        type="warning"
-                        showIcon
-                        style={{ marginTop: 6, padding: "4px 8px", fontSize: 11.5 }}
-                        message="注意：整盘初始化将清空目标数据盘原有分区表与全部数据，请仔细核对盘符与容量！"
-                      />
-                    </div>
-                  )}
-
-                  {stOpType === "mount_or_format_part" && (
-                    <div
-                      style={{
-                        border: "1px solid #e2e8f0",
-                        borderRadius: 6,
-                        padding: 8,
-                        background: "#f8fafc",
-                      }}
-                    >
-                      <Space wrap size={10} style={{ marginBottom: 6 }}>
-                        <Select
-                          size="small"
-                          style={{ width: 220 }}
-                          value={stFormatBeforeMount ? "format" : "mount_only"}
-                          onChange={(v) => setStFormatBeforeMount(v === "format")}
-                          options={[
-                            { value: "mount_only", label: "仅挂载（保留原有数据，不格式化）" },
-                            { value: "format", label: "先格式化再挂载（清空该分区数据！）" },
-                          ]}
-                        />
-                        {stFormatBeforeMount && (
-                          <Select
-                            size="small"
-                            style={{ width: 100 }}
-                            value={stPartFstype}
-                            onChange={setStPartFstype}
-                            options={[
-                              { value: "ext4", label: "ext4" },
-                              { value: "xfs", label: "xfs" },
-                              { value: "btrfs", label: "btrfs" },
-                              { value: "f2fs", label: "f2fs" },
-                              { value: "exfat", label: "exfat" },
-                              { value: "vfat", label: "FAT32" },
-                              { value: "swap", label: "swap" },
-                            ]}
-                          />
-                        )}
-                      </Space>
-                      <Row gutter={[6, 6]}>
-                        <Col span={10}>
-                          <Input
-                            size="small"
-                            disabled={stPartFstype === "swap"}
-                            addonBefore="挂载点"
-                            placeholder="/data"
-                            value={stPartMountpoint}
-                            onChange={(e) => setStPartMountpoint(e.target.value)}
-                          />
-                        </Col>
-                        <Col span={9}>
-                          <Input
-                            size="small"
-                            addonBefore="参数"
-                            value={stPartOpts}
-                            onChange={(e) => setStPartOpts(e.target.value)}
-                          />
-                        </Col>
-                        <Col span={5}>
-                          <Input
-                            size="small"
-                            placeholder="卷标"
-                            value={stPartLabel}
-                            onChange={(e) => setStPartLabel(e.target.value)}
-                          />
-                        </Col>
-                      </Row>
-                      <Space wrap size={[4, 4]} style={{ marginTop: 6 }}>
-                        {["/data", "/mnt/data", "/backup", "/var/lib/docker", "/opt/data"].map(
-                          (mp) => (
-                            <Button
-                              key={mp}
-                              size="small"
-                              style={{ fontSize: 11, height: 20, padding: "0 6px" }}
-                              onClick={() => setStPartMountpoint(mp)}
-                            >
-                              {mp}
-                            </Button>
-                          )
-                        )}
-                        <Checkbox
-                          checked={stPartPersistFstab}
-                          onChange={(e) => setStPartPersistFstab(e.target.checked)}
-                          style={{ marginLeft: 4, fontSize: 11.5 }}
-                        >
-                          按 UUID 写入 fstab 开机挂载
-                        </Checkbox>
-                      </Space>
-                    </div>
-                  )}
-
-                  {stOpType === "unmount_part" && (
-                    <div
-                      style={{
-                        border: "1px solid #e2e8f0",
-                        borderRadius: 6,
-                        padding: 8,
-                        background: "#f8fafc",
-                      }}
-                    >
-                      <Checkbox
-                        checked={stUnmountRemoveFstab}
-                        onChange={(e) => setStUnmountRemoveFstab(e.target.checked)}
-                      >
-                        同时从 /etc/fstab 中清理该分区的自动挂载条目
-                      </Checkbox>
-                    </div>
-                  )}
-
-                  <Button
-                    size="small"
-                    type="primary"
-                    ghost
-                    icon={<PlusOutlined />}
-                    onClick={handleAddStorageTask}
-                  >
-                    加入待执行磁盘任务队列
-                  </Button>
-
-                  {f.storageTasks.length > 0 && (
-                    <div
-                      style={{
-                        border: "1px dashed #cbd5e1",
-                        borderRadius: 6,
-                        padding: "6px 8px",
-                        background: "#fff",
-                      }}
-                    >
-                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                        待执行队列 ({f.storageTasks.length} 项)：
-                      </div>
-                      <Space wrap size={[4, 4]}>
-                        {f.storageTasks.map((t) => {
-                          const isDestructive =
-                            t.op_type === "init_disk" ||
-                            (t.op_type === "mount_or_format_part" && t.format_before_mount);
-                          const desc =
-                            t.op_type === "init_disk"
-                              ? `整盘初始化 ${t.device_path} (${t.label_type.toUpperCase()}, ${t.partitions.map((p) => `${p.size_percent}% ${p.fstype}->${p.mountpoint || "swap"}`).join(" / ")})`
-                              : t.op_type === "mount_or_format_part"
-                                ? `${t.format_before_mount ? "格式化+" : "仅"}挂载 ${t.device_path} -> ${t.mountpoint || "swap"}`
-                                : `卸载 ${t.device_path}${t.remove_from_fstab ? " (+删fstab)" : ""}`;
-                          return (
-                            <Tag
-                              key={t.device_path}
-                              closable
-                              color={isDestructive ? "red" : t.op_type === "unmount_part" ? "gold" : "green"}
-                              onClose={() => {
-                                const next = f.storageTasks.filter(
-                                  (x) => x.device_path !== t.device_path
-                                );
-                                onUpdateForm({
-                                  storageTasks: next,
-                                  checkStorageMgmt: next.length > 0,
-                                });
-                              }}
-                              style={{ margin: 0, fontSize: 11 }}
-                            >
-                              {desc}
-                            </Tag>
-                          );
-                        })}
-                      </Space>
-                    </div>
-                  )}
-                </Space>
-              </Col>
-
-              {/* 右侧：预读到的远端物理磁盘 -> 子分区拓扑与挂载状态 */}
-              <Col xs={24} lg={13}>
-                <div
-                  style={{
-                    border: "1px solid #e2e8f0",
-                    borderRadius: 6,
-                    overflow: "hidden",
-                    height: "100%",
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      padding: "6px 10px",
-                      background: "#f8fafc",
-                      borderBottom: "1px solid #e2e8f0",
-                    }}
-                  >
-                    <Typography.Text strong style={{ fontSize: 12.5 }}>
-                      远端块设备与挂载拓扑（已预读 {physicalDisks.length} 块盘 / {nonDiskParts.length} 个分区）
-                    </Typography.Text>
-                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                      fstab 条目: {storageInfo?.fstab_entries.length ?? 0}
-                    </Typography.Text>
-                  </div>
-
-                  <div style={{ maxHeight: 330, overflowY: "auto", padding: 8 }}>
-                    {physicalDisks.length === 0 ? (
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        暂未读取到物理磁盘信息，请点击右上角“重读磁盘与挂载配置”。
-                      </Typography.Text>
-                    ) : (
-                      <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                        {physicalDisks.map((disk) => {
-                          const parts = childPartsByDisk[disk.name] || [];
-                          return (
-                            <div
-                              key={disk.path}
-                              style={{
-                                border: disk.is_system_protected
-                                  ? "1px solid #bfdbfe"
-                                  : "1px solid #bbf7d0",
-                                borderRadius: 6,
-                                background: disk.is_system_protected ? "#f8fafc" : "#f0fdf4",
-                                overflow: "hidden",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  padding: "5px 8px",
-                                  gap: 6,
-                                  borderBottom: parts.length > 0 ? "1px dashed #cbd5e1" : undefined,
-                                }}
-                              >
-                                <Space wrap size={5}>
-                                  <HddOutlined
-                                    style={{
-                                      color: disk.is_system_protected ? "#2563eb" : "#16a34a",
-                                    }}
-                                  />
-                                  <Typography.Text strong style={{ fontSize: 12 }}>
-                                    {disk.path}
-                                  </Typography.Text>
-                                  <Tag style={{ margin: 0, fontSize: 10.5 }}>
-                                    {formatBytes(disk.size_bytes)}
-                                  </Tag>
-                                  {disk.transport && (
-                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10.5 }}>
-                                      {disk.transport.toUpperCase()}
-                                    </Tag>
-                                  )}
-                                  {disk.pttype && (
-                                    <Tag style={{ margin: 0, fontSize: 10.5 }}>
-                                      {disk.pttype.toUpperCase()}
-                                    </Tag>
-                                  )}
-                                  {disk.model && (
-                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                      {disk.model}
-                                    </Typography.Text>
-                                  )}
-                                  {disk.is_system_protected ? (
-                                    <Tooltip title={disk.protection_reason}>
-                                      <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
-                                        系统盘保护
-                                      </Tag>
-                                    </Tooltip>
-                                  ) : (
-                                    <Tag color="success" style={{ margin: 0, fontSize: 10.5 }}>
-                                      可操作数据盘
-                                    </Tag>
-                                  )}
-                                </Space>
-                                {!disk.is_system_protected && (
-                                  <Button
-                                    size="small"
-                                    type="link"
-                                    style={{ padding: "0 4px", fontSize: 11 }}
-                                    onClick={() => {
-                                      setStOpType("init_disk");
-                                      setStSelectedDev(disk.path);
-                                    }}
-                                  >
-                                    整盘初始化
-                                  </Button>
-                                )}
-                              </div>
-
-                              {parts.length === 0 ? (
-                                <div style={{ padding: "4px 12px", fontSize: 11.5, color: "#64748b" }}>
-                                  未划分分区（空盘 / 可点击右侧“整盘初始化”建 GPT 分区并挂载）
-                                </div>
-                              ) : (
-                                parts.map((p) => (
-                                  <div
-                                    key={p.path}
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      justifyContent: "space-between",
-                                      padding: "4px 10px 4px 20px",
-                                      borderBottom: "1px solid #f1f5f9",
-                                      background: "#ffffff",
-                                      fontSize: 11.5,
-                                      gap: 6,
-                                    }}
-                                  >
-                                    <Space wrap size={5} style={{ minWidth: 0, flex: 1 }}>
-                                      <Typography.Text
-                                        code
-                                        style={{ fontSize: 11, margin: 0 }}
-                                        title={p.uuid ? `UUID=${p.uuid}` : "无 UUID"}
-                                      >
-                                        {p.path}
-                                      </Typography.Text>
-                                      <span>{formatBytes(p.size_bytes)}</span>
-                                      {p.fstype ? (
-                                        <Tag color="purple" style={{ margin: 0, fontSize: 10.5 }}>
-                                          {p.fstype}
-                                        </Tag>
-                                      ) : (
-                                        <Tag style={{ margin: 0, fontSize: 10.5 }}>未格式化</Tag>
-                                      )}
-                                      {p.mountpoint ? (
-                                        <Tag color="green" style={{ margin: 0, fontSize: 10.5 }}>
-                                          已挂: {p.mountpoint}
-                                          {p.use_percent !== undefined ? ` (${p.use_percent}%)` : ""}
-                                        </Tag>
-                                      ) : (
-                                        <Tag style={{ margin: 0, fontSize: 10.5 }}>未挂载</Tag>
-                                      )}
-                                      {p.fstab_mountpoint && (
-                                        <Tooltip title={`fstab: ${p.fstab_mountpoint} (${p.fstab_options})`}>
-                                          <Tag color="cyan" style={{ margin: 0, fontSize: 10.5 }}>
-                                            开机挂载
-                                          </Tag>
-                                        </Tooltip>
-                                      )}
-                                      {p.is_system_protected && (
-                                        <Tooltip title={p.protection_reason}>
-                                          <Tag color="blue" style={{ margin: 0, fontSize: 10.5 }}>
-                                            保护
-                                          </Tag>
-                                        </Tooltip>
-                                      )}
-                                    </Space>
-                                    {!p.is_system_protected && (
-                                      <Space size={2}>
-                                        <Button
-                                          size="small"
-                                          type="link"
-                                          style={{ padding: "0 4px", fontSize: 11 }}
-                                          onClick={() => {
-                                            setStOpType("mount_or_format_part");
-                                            setStSelectedDev(p.path);
-                                            setStFormatBeforeMount(!p.fstype);
-                                            setStPartFstype(p.fstype || "ext4");
-                                            if (p.mountpoint && p.mountpoint !== "[SWAP]") {
-                                              setStPartMountpoint(p.mountpoint);
-                                            }
-                                          }}
-                                        >
-                                          挂载/格式化
-                                        </Button>
-                                        {p.mountpoint && (
-                                          <Popconfirm
-                                            title={`确定卸载 ${p.path} (${p.mountpoint}) 并移除 fstab 记录吗？`}
-                                            onConfirm={() => handleQuickUnmountPart(p.path)}
-                                          >
-                                            <Button
-                                              size="small"
-                                              type="link"
-                                              danger
-                                              loading={stUnmountingDev === p.path}
-                                              style={{ padding: "0 4px", fontSize: 11 }}
-                                            >
-                                              卸载
-                                            </Button>
-                                          </Popconfirm>
-                                        )}
-                                      </Space>
-                                    )}
-                                  </div>
-                                ))
-                              )}
-                            </div>
-                          );
-                        })}
-                      </Space>
-                    )}
-                  </div>
-                </div>
-              </Col>
-            </Row>
-          </Card>
-        </Col>
+        {renderDiskCard(false)}
 
         {/* 容器 10：开机自启脚本部署与启动编排（全宽，左配右读） */}
         <Col xs={24}>
@@ -5176,7 +5153,16 @@ export const HostConfigPage: React.FC<Props> = ({
             </Row>
           </Card>
         </Col>
+        </>
+        )}
       </Row>
+
+      <CommandPreviewModal
+        open={installPreviewOpen}
+        title={`裸机装机与首启初始化脚本预览 (${effectiveIso?.distro_pretty_name || ""})`}
+        steps={installPreviewSteps}
+        onClose={() => setInstallPreviewOpen(false)}
+      />
 
       <OsDiffMatrixModal
         open={osDiffOpen}

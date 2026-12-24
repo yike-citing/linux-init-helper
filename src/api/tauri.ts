@@ -15,7 +15,11 @@ import type {
   BundledLiveIsosStatus,
   DiscoveredMdnsHost,
   DryRunStepPreview,
+  EsxiDatastoreTaskSpec,
+  EsxiRulesetUpdateSpec,
   FirewallConfigReq,
+  WinFirewallConfigReq,
+  WinStorageTaskSpec,
   HostProbeInfo,
   InitTemplate,
   IsoInspectResult,
@@ -125,6 +129,20 @@ export const api = {
     invoke<HostProbeInfo>("refresh_tab_storage", { tabId }),
   applyTabStorageNow: (tabId: string, req: StorageConfigReq) =>
     invoke<HostProbeInfo>("apply_tab_storage_now", { tabId, req }),
+  applyTabWinFirewallNow: (tabId: string, req: WinFirewallConfigReq) =>
+    invoke<HostProbeInfo>("apply_tab_win_firewall_now", { tabId, req }),
+  applyTabWinStorageNow: (tabId: string, tasks: WinStorageTaskSpec[]) =>
+    invoke<HostProbeInfo>("apply_tab_win_storage_now", { tabId, tasks }),
+  removeTabWinTask: (tabId: string, taskName: string) =>
+    invoke<HostProbeInfo>("remove_tab_win_task", { tabId, taskName }),
+  applyTabEsxiFirewallNow: (tabId: string, rulesets: EsxiRulesetUpdateSpec[]) =>
+    invoke<HostProbeInfo>("apply_tab_esxi_firewall_now", { tabId, rulesets }),
+  applyTabEsxiStorageNow: (tabId: string, tasks: EsxiDatastoreTaskSpec[]) =>
+    invoke<HostProbeInfo>("apply_tab_esxi_storage_now", { tabId, tasks }),
+  removeTabEsxiLocalSh: (tabId: string, blockName: string) =>
+    invoke<HostProbeInfo>("remove_tab_esxi_local_sh", { tabId, blockName }),
+  previewTabBareMetalInstall: (tabId: string, req: BareMetalInstallReq) =>
+    invoke<DryRunStepPreview[]>("preview_tab_bare_metal_install", { tabId, req }),
 
   // Single-Tab Preview & Execution
   previewTabPlan: (tabId: string, plan: BatchInitPlan) =>
@@ -277,6 +295,15 @@ export const api = {
       title: title || "选择本地驱动目录",
       multiple: false,
       directory: true,
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+  pickVibFile: async (): Promise<string | null> => {
+    const selected = await open({
+      title: "选择 ESXi VIB 驱动或 Offline Bundle (.zip)",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "ESXi VIB / Bundle", extensions: ["vib", "zip"] }],
     });
     return typeof selected === "string" ? selected : null;
   },
