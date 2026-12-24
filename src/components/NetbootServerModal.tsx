@@ -73,9 +73,10 @@ export const NetbootServerModal: React.FC<Props> = ({
 
   const refreshAll = async () => {
     try {
-      const [nicList, st] = await Promise.all([
+      const [nicList, st, bundled] = await Promise.all([
         api.listNetbootNics(),
         api.getNetbootStatus(),
+        api.getBundledLiveIsos().catch(() => null),
       ]);
       setNics(nicList);
       onStatusChange(st);
@@ -83,6 +84,9 @@ export const NetbootServerModal: React.FC<Props> = ({
       else if (nicList.length > 0 && !bindIp) setBindIp(nicList[0].ip);
       if (st.http_port) setHttpPort(st.http_port);
       if (st.live_iso_path && !liveIsoPath) setLiveIsoPath(st.live_iso_path);
+      else if (!liveIsoPath && (bundled?.virt?.file_path || bundled?.standard?.file_path)) {
+        setLiveIsoPath(bundled.virt?.file_path || bundled.standard?.file_path || "");
+      }
     } catch {
       // ignore outside Tauri
     }

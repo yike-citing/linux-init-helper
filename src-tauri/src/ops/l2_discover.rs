@@ -193,6 +193,51 @@ pub fn ipv4_matches_any_local(ip: Ipv4Addr, subnets: &[(Ipv4Addr, u8)]) -> bool 
     subnets.iter().any(|(net, pfx)| ipv4_in_subnet(ip, *net, *pfx))
 }
 
+/// 根据 IPv4 地址与掩码前缀长度计算真实子网定向广播地址（如 `10.1.20.36/21` -> `10.1.23.255`）
+pub fn compute_subnet_broadcast(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    if prefix == 0 || prefix >= 31 {
+        return Ipv4Addr::BROADCAST;
+    }
+    let host_mask = u32::MAX >> prefix;
+    Ipv4Addr::from(u32::from(ip) | host_mask)
+}
+
+/// 判断是否为不应参与局域网/二层发现或 ProxyDHCP 的虚拟代理/TUN 网卡（Meta/Clash/Wintun/198.18.0.0/15）
+pub fn is_virtual_tunnel_adapter(
+    friendly_name: &str,
+    description: &str,
+    ipv4s: &[(Ipv4Addr, u8)],
+) -> bool {
+    let fname = friendly_name.to_lowercase();
+    let desc = description.to_lowercase();
+    let blocked_tokens = [
+        "meta",
+        "mihomo",
+        "clash",
+        "wintun",
+        "wireguard",
+        "sing-box",
+        "tailscale",
+        "zerotier",
+        "tap-windows",
+    ];
+    if blocked_tokens
+        .iter()
+        .any(|tok| fname.contains(tok) || desc.contains(tok))
+    {
+        return true;
+    }
+    if !ipv4s.is_empty()
+        && ipv4s.iter().all(|(ip, _)| {
+            let o = ip.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        })
+    {
+        return true;
+    }
+    false
+}
+
 // ==================== Win32 ABI Layouts (verified against Windows SDK 10.0.26100.0) ====================
 
 #[repr(C, align(4))]
@@ -248,6 +293,8 @@ mod win_net {
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
     const IF_OPER_STATUS_UP: i32 = 1;
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+    const IF_TYPE_TUNNEL: u32 = 131;
     const AF_INET: u16 = 2;
     const AF_INET6: u16 = 23;
 
@@ -355,6 +402,8 @@ mod win_net {
             let a = unsafe { &*cur };
             if a.oper_status == IF_OPER_STATUS_UP
                 && a.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+                && a.if_type != IF_TYPE_PROP_VIRTUAL
+                && a.if_type != IF_TYPE_TUNNEL
                 && a.physical_address_length == 6
             {
                 let mut mac = [0u8; 6];
@@ -365,6 +414,7 @@ mod win_net {
                     } else {
                         String::new()
                     };
+                    let description = unsafe { utf16_ptr_to_string(a.description) };
                     let friendly_name = unsafe { utf16_ptr_to_string(a.friendly_name) };
                     let mut ipv4_subnets = Vec::new();
                     let mut ipv6_ll = None;
@@ -421,6 +471,10 @@ mod win_net {
                     } else {
                         String::new()
                     };
+                    if is_virtual_tunnel_adapter(&friendly_name, &description, &ipv4_subnets) {
+                        cur = a.next;
+                        continue;
+                    }
                     result.push(LocalL2Nic {
                         if_index,
                         ipv4_if_index: a.if_index,

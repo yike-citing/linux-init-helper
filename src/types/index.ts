@@ -752,8 +752,26 @@ export interface IsoInspectResult {
   editions?: OsEditionEntry[];
 }
 
+export interface BundledLiveIsoEntry {
+  flavor: "virt" | "standard" | string;
+  file_name: string;
+  file_path: string;
+  size_bytes: number;
+}
+
+export interface BundledLiveIsosStatus {
+  virt?: BundledLiveIsoEntry | null;
+  standard?: BundledLiveIsoEntry | null;
+  search_dirs: string[];
+}
+
 export interface LiveIsoBuildReq {
-  base_source: "mirror_virt" | "mirror_standard" | "local_file";
+  base_source:
+    | "bundled_virt"
+    | "bundled_standard"
+    | "mirror_virt"
+    | "mirror_standard"
+    | "local_file";
   mirror_id: "tuna" | "aliyun" | "ustc" | "huawei" | string;
   local_base_iso_path?: string;
   output_iso_path: string;

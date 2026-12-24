@@ -21,7 +21,8 @@ mkdir -p "$LEASE_DIR"
 
 case "${1:-}" in
   deconfig)
-    ip addr flush dev "$interface" 2>/dev/null || true
+    # Flush IPv4 only — NEVER wipe IPv6 fe80:: link-local addresses needed for zero-DHCP L2 SSH!
+    ip -4 addr flush dev "$interface" 2>/dev/null || true
     ;;
   bound|renew)
     MASK="${subnet:-255.255.255.0}"
@@ -73,6 +74,18 @@ case "${1:-}" in
     fi
 
     echo "${interface}|${ip}/${PFX}|${GW}|${SRV}|${DNS_CSV}" > "${LEASE_DIR}/${interface}.lease"
+    # Immediately update tty1/issue banner and mDNS metadata without waiting for VLAN sweep
+    {
+      echo "LinuxInitLive ($(hostname 2>/dev/null || echo live)) — SSH :22 (root)"
+      echo "IPv4: ${interface} ${ip}/${PFX}  GW: ${GW:-none}"
+      FE80=$(ip -6 -o addr show dev "$interface" scope link 2>/dev/null | awk '{print $4; exit}' || true)
+      [ -n "$FE80" ] && echo "IPv6 L2: ${FE80}"
+      echo ""
+    } > /etc/issue 2>/dev/null || true
+    echo "[NET] ${interface} 已获取 IPv4: ${ip}/${PFX} (GW: ${GW:-none})" > /dev/tty1 2>/dev/null || true
+    if [ -x /usr/local/bin/linux-init-update-mdns ]; then
+      /usr/local/bin/linux-init-update-mdns >/dev/null 2>&1 &
+    fi
     ;;
 esac
 exit 0
@@ -91,7 +104,8 @@ REPORT_TSV="$STATE_DIR/vlan_report.tsv"
 REPORT_JSON="$STATE_DIR/vlan_report.json"
 
 mkdir -p "$LEASE_DIR"
-rm -f "$LEASE_DIR"/*.lease "$REPORT_TSV" "$REPORT_JSON"
+# Keep untagged leases obtained during fast bootstrap; only clear stale tagged VLAN leases & report
+rm -f "$LEASE_DIR"/*.*.lease "$REPORT_TSV" "$REPORT_JSON"
 
 modprobe 8021q 2>/dev/null || true
 
@@ -120,8 +134,26 @@ sleep 2
 
 echo "[VLAN-SCAN] Stage 1: 探测 Untagged 原生 DHCP (${{PHYS_NICS}})..." > /dev/tty1 2>/dev/null || true
 for nic in $PHYS_NICS; do
-  udhcpc -i "$nic" -n -q -t 2 -T 1 -s "$HOOK" >/dev/null 2>&1 || true
+  if ip -4 addr show dev "$nic" 2>/dev/null | grep -q 'inet ' && [ -f "${{LEASE_DIR}}/${{nic}}.lease" ]; then
+    echo "[VLAN-SCAN] 保留 $nic 已有租约，跳过重刷以防断流/丢 fe80::" > /dev/tty1 2>/dev/null || true
+    continue
+  fi
+  # Try fast foreground first; if switch STP/DHCP is slow, fork background udhcpc -b to keep retrying!
+  if ! udhcpc -i "$nic" -n -q -t 4 -T 1 -s "$HOOK" >/dev/null 2>&1; then
+    if ! ps w 2>/dev/null | grep -q "udhcpc -i ${{nic}} "; then
+      udhcpc -i "$nic" -t 4 -T 1 -A 3 -b -s "$HOOK" >/dev/null 2>&1 || true
+    fi
+  fi
 done
+
+# Immediate zero-DHCP APIPA (169.254.x.x) fallback without blocking behind VLAN sweep
+if ! ls "$LEASE_DIR"/*.lease >/dev/null 2>&1 && command -v zcip >/dev/null 2>&1 && [ -x /usr/local/libexec/linux-init-zcip-hook.sh ]; then
+  for nic in $PHYS_NICS; do
+    CARRIER=$(cat "/sys/class/net/${{nic}}/carrier" 2>/dev/null || echo 1)
+    [ "$CARRIER" = "0" ] && continue
+    ps w 2>/dev/null | grep -q "zcip .*${{nic}}" || zcip -q "$nic" /usr/local/libexec/linux-init-zcip-hook.sh >/dev/null 2>&1 &
+  done
+fi
 
 # Stage 2: Priority common enterprise VLANs first, then remaining 1..MAX_VLAN in 64-wide batches
 PRIORITY_LIST="2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 30 40 50 60 70 80 90 99 100 101 102 103 104 105 106 107 108 109 110 120 150 172 192 200 250 254 300 400 500 600 700 800 900 999 1000 1001 2000 3000 4000"
@@ -165,7 +197,7 @@ if [ "$MAX_VLAN" -ge 2 ]; then
     BATCH=""
     CNT=0
     for vid in $SNIFFED_VLANS $PRIORITY_LIST; do
-      [ "$vid" -gt "$MAX_VLAN" ] && continue
+      if [ "$MAX_VLAN" -lt 256 ] && [ "$vid" -gt "$MAX_VLAN" ]; then continue; fi
       grep -qx "$vid" "$SEEN_FILE" 2>/dev/null && continue
       echo "$vid" >> "$SEEN_FILE"
       BATCH="${{BATCH}}${{BATCH:+ }}$vid"

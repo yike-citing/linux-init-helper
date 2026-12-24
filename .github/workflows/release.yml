@@ -52,7 +52,10 @@ jobs:
       - name: Build slim standalone Windows EXE
         run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
 
-      - name: Package single-file EXE & U-disk portable bundle
+      - name: Pre-build bundled Minimal Live ISOs (virt + standard)
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml --lib build_release_bundled_live_isos -- --ignored --nocapture
+
+      - name: Package single-file EXE, U-disk portable bundle & Live ISOs
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
@@ -61,11 +64,15 @@ jobs:
 
           $singleExe = "release_dist/linux-init-helper-$tag-windows-x64-portable.exe"
           Copy-Item "src-tauri/target/release/linux-init-tool.exe" $singleExe -Force
+          Copy-Item "release/linux-init-live-x86_64-virt.iso" "release_dist/linux-init-live-x86_64-virt.iso" -Force
+          Copy-Item "release/linux-init-live-x86_64-standard.iso" "release_dist/linux-init-live-x86_64-standard.iso" -Force
 
           $stageDir = "release_dist/udisk_stage"
           New-Item -ItemType Directory -Force -Path "$stageDir/data" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stageDir/iso" | Out-Null
           Copy-Item "src-tauri/target/release/linux-init-tool.exe" "$stageDir/linux初始化助手.exe" -Force
-          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value "保留此 data 目录即启用 U 盘便携模式，保存的主机列表与自定义模板将存储于此目录，不会写入宿主电脑 C 盘或系统凭据管理器。"
+          Copy-Item "release/linux-init-live-x86_64-virt.iso" "$stageDir/iso/linux-init-live-x86_64-virt.iso" -Force
+          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value "保留此 data 目录即启用 U 盘便携模式，保存的主机列表与自定义模板将存储于此目录，不会写入宿主电脑 C 盘或系统凭据管理器。iso/ 目录已随盘预置 linux-init-live-x86_64-virt.iso（默认 root / linuxinit）。"
 
           $zipPath = "release_dist/linux-init-helper-$tag-windows-x64-udisk-portable.zip"
           Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
@@ -81,18 +88,24 @@ jobs:
         with:
           name: "linux初始化助手 ${{ github.ref_name }}"
           body: |
-            ### 更新亮点 (v0.3.0)
-            - **跨生态多系统裸机无人值守装机（Linux + Windows 10/11/Server + VMware ESXi 7/8）**：纯 Rust 解析 ISO9660/UDF/WIM/ESD 自动识别镜像家族与版本；Linux 支持 SquashFS + OverlayFS 多层合并 + `chroot` 全量初始化及 Kickstart/Preseed + `kexec`；Windows 支持单盘尾部 `WIN_STAGE` 暂存、`>3.8 GB install.wim` 自动切分 `.swm`、WinPE `DISM + BCDBOOT` 原生释放、`VirtIO/RAID` 驱动递归注入 `boot.wim` 与离线系统、精简版 PE 缺驱动预检防变砖、自动开启 RDP 与异步部署 OpenSSH Server + 公钥、进系统后自动删除暂存分区并将 C 盘在线扩满 100%；ESXi 支持单盘内存预载全部模块与 `KS.CFG` 自动化安装。
-            - **零侵入内置 PXE + UEFI HTTP Boot / iPXE 网络装机引擎**：内置 **ProxyDHCP (`UDP 67/4011`，不分配 IP、零改动现网路由器/机房 DHCP)** + **Mini-TFTP (`UDP 69`)** + **HTTP Range 高速流式镜像服务**，支持 `x86_64/arm64` BIOS & UEFI 自动分流与 **SMBIOS UUID/MAC 防循环重装放行**。
-            - **双层二层（L2）零三层发现与 `fe80::%if_index` 免配网 SSH 直连**：第一层零驱动支持多网卡 IPv6 Link-Local 多播（`ff02::1`/`ff02::fb`）、内核 ND/ARP 邻居表 `:22` 指纹探测、MAC OUI 硬件厂商识别、`169.254.x.x` APIPA 与 **`fe80::xxxx%if_index` 跨网段/无 DHCP 直接 SSH 连接与 NBD 挂载装机**；第二层支持动态按需加载 `Npcap` 原始以太网帧（`EtherType 0x88B5` 双层 VLAN 解包、SHA-256 签名二层临时配 IP、被动嗅探陌生网段存量盲盒 `ARP / 802.1Q / LLDP` 交换机端口）。
-            - **Minimal Live 引导盘无损瘦身（~62 MB）与高吞吐 SSH 隧道（~110 MB/s）**：Dropbear 4 MiB 窗口 + NBD 多连接管道优化，新增 SMBIOS `SN/MAC` CSV 批量资产自动绑定。
-            - **纯净单文件绿色版 & U 盘便携模式**：单个 `.exe` 双击即用，同级放置 `data/` 即开启宿主零残留便携模式。
+            ### 更新亮点 (v0.3.1)
+            - **随 Release 预打包提供开箱即用双引导镜像（零现场下载）**：直接附带 `linux-init-live-x86_64-virt.iso`（虚拟机极速瘦身版 ~62 MB）与 `linux-init-live-x86_64-standard.iso`（物理机全驱版 ~371 MB），默认账号 `root` / 密码 `linuxinit`；控制台会自动识别本地预置镜像，如需注入个人 SSH 私钥或自定义密码，仅需约 **1 秒离线重打包**。
+            - **全面修复自动发现与开机取 IP**：
+              - 修复引导盘 `UDP 53535` 响应器 `cat` 阻塞超时死锁（改为单报文 `dd` 立即回包），确保毫秒级响应发现探测；
+              - 修复非 `/24` 大子网（如 `/21`、`/20`）定向广播地址计算（按真实掩码前缀发往 `10.1.23.255` 等）；
+              - 自动过滤 `Meta / Mihomo / Clash / Wintun / WireGuard` 及 `198.18.0.0/15` 虚拟代理网卡，并强制绑定 `IP_UNICAST_IF` 与共享 `:5353` 多播接收；
+              - 修复 `udhcpc deconfig` 未加 `-4` 误删 IPv6 `fe80::` 地址与覆盖已有租约的问题，新增后台 `udhcpc -b` 持续重试（兼容交换机 STP 延迟）与 `/etc/issue` 实时状态展示。
+            - **ISO Joliet Level 3 (UTF-16BE, BFS 路径表) + `initramfs` 内置 Dropbear/socat 兜底种子**：全面兼容虚拟机光驱、Rufus（FAT32 普通模式与 DD 模式）、UltraISO、Ventoy 与慢速 IPMI 虚拟光驱，确保任何引导方式开机必有 SSH 与发现服务。
 
             ### 产物说明
             - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）
-            - `*-windows-x64-udisk-portable.zip`：U 盘便携完整包（内置 `linux初始化助手.exe` 与 `data/` 目录）
-            - `SHA256SUMS.txt`：产物校验和
+            - `*-windows-x64-udisk-portable.zip`：U 盘便携完整包（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`）
+            - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，默认 `root` / `linuxinit`）
+            - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，默认 `root` / `linuxinit`）
+            - `SHA256SUMS.txt`：全部产物 SHA-256 校验和
           files: |
             release_dist/linux-init-helper-*-windows-x64-portable.exe
             release_dist/linux-init-helper-*-windows-x64-udisk-portable.zip
+            release_dist/linux-init-live-x86_64-virt.iso
+            release_dist/linux-init-live-x86_64-standard.iso
             release_dist/SHA256SUMS.txt

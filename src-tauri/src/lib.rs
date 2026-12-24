@@ -622,6 +622,11 @@ fn inspect_local_iso_file(file_path: String) -> Result<IsoInspectResult, String>
 }
 
 #[tauri::command]
+fn get_bundled_live_isos() -> BundledLiveIsosStatus {
+    ops::live_iso_builder::find_bundled_live_isos()
+}
+
+#[tauri::command]
 async fn build_minimal_live_iso(
     req: LiveIsoBuildReq,
     app: tauri::AppHandle,
@@ -948,6 +953,7 @@ pub fn run() {
             assign_l2_temp_ip,
             scan_tab_vlans,
             inspect_local_iso_file,
+            get_bundled_live_isos,
             build_minimal_live_iso,
             mount_tab_iso_via_tunnel,
             unmount_tab_tunnel_iso,
@@ -3591,5 +3597,359 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
         assert_eq!(merged[0].ssh_banner, "SSH-2.0-OpenSSH_9.6p1");
         assert_eq!(merged[0].l2_channels.len(), 2);
         let _ = nics;
+    }
+
+    #[test]
+    fn test_v031_subnet_broadcast_tun_filter_dhcp_and_udp_fixes() {
+        use crate::ops::{l2_discover, live_iso_builder, vlan_scan};
+        use std::net::Ipv4Addr;
+
+        // 1. Real directed broadcast calculation (/21, /24, /16, /32)
+        assert_eq!(
+            l2_discover::compute_subnet_broadcast(Ipv4Addr::new(10, 1, 20, 36), 21),
+            Ipv4Addr::new(10, 1, 23, 255)
+        );
+        assert_eq!(
+            l2_discover::compute_subnet_broadcast(Ipv4Addr::new(192, 168, 1, 10), 24),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            l2_discover::compute_subnet_broadcast(Ipv4Addr::new(172, 16, 5, 9), 16),
+            Ipv4Addr::new(172, 16, 255, 255)
+        );
+        assert_eq!(
+            l2_discover::compute_subnet_broadcast(Ipv4Addr::new(10, 0, 0, 1), 32),
+            Ipv4Addr::BROADCAST
+        );
+
+        // 2. Meta/Clash/Wintun/198.18.x.x TUN exclusion
+        assert!(l2_discover::is_virtual_tunnel_adapter(
+            "Meta",
+            "Meta Tunnel",
+            &[(Ipv4Addr::new(198, 18, 0, 1), 30)]
+        ));
+        assert!(l2_discover::is_virtual_tunnel_adapter(
+            "Unknown Tunnel",
+            "Some Adapter",
+            &[(Ipv4Addr::new(198, 19, 1, 2), 24)]
+        ));
+        assert!(!l2_discover::is_virtual_tunnel_adapter(
+            "vEthernet (lan)",
+            "Hyper-V Virtual Ethernet Adapter",
+            &[(Ipv4Addr::new(10, 1, 20, 36), 21)]
+        ));
+
+        // 3. dhcp_hook MUST only flush IPv4 (never wipe IPv6 fe80::) & main_scanner keeps untagged lease
+        let (hook, scanner) = vlan_scan::build_boot_vlan_scanner_scripts(256);
+        assert!(hook.contains("ip -4 addr flush dev \"$interface\""));
+        assert!(!hook.contains("\n    ip addr flush dev \"$interface\""));
+        assert!(scanner.contains("udhcpc -i \"$nic\" -t 4 -T 1 -A 3 -b"));
+        assert!(scanner.contains("rm -f \"$LEASE_DIR\"/*.*.lease"));
+
+        // 4. udp_reply_sh MUST use single-datagram dd read (never blocking cat!)
+        let req = LiveIsoBuildReq {
+            base_source: "local_file".into(),
+            mirror_id: "tuna".into(),
+            local_base_iso_path: None,
+            output_iso_path: "unused.iso".into(),
+            root_password: "linuxinit".into(),
+            inject_ssh_public_key: None,
+            private_key_path_for_pub: None,
+            passphrase: None,
+            hostname_prefix: "linux-init-live".into(),
+            enable_vlan_scan: true,
+            vlan_scan_max: 256,
+            enable_mdns: true,
+            bundle_offline_apks: true,
+            embedded_payload_isos: vec![],
+            slim_image: true,
+            include_fallback_grub: false,
+        };
+        let ovl_gz = live_iso_builder::build_apkovl_tar_gz(&req, None).unwrap();
+        let mut dec = flate2::read::MultiGzDecoder::new(&ovl_gz[..]);
+        let mut tar_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut tar_bytes).unwrap();
+        let tar_txt = String::from_utf8_lossy(&tar_bytes);
+        assert!(tar_txt.contains("REQ=$(dd bs=512 count=1"));
+        assert!(!tar_txt.contains("REQ=$(cat 2>/dev/null"));
+        assert!(tar_txt.contains("version=0.3.1"));
+        assert!(tar_txt.contains("/linux-init-seed-apks/*.apk"));
+    }
+
+    #[test]
+    fn test_v031_joliet_svd_and_lowercase_filenames_roundtrip() {
+        use crate::ops::live_iso_builder;
+        let tmp_dir = std::env::temp_dir().join(format!("linit_joliet_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let base_iso = tmp_dir.join("base.iso");
+        let out_iso = tmp_dir.join("out.iso");
+
+        // Create a tiny valid ISO9660 base image with 1 file using raw sectors
+        let mut base = vec![0u8; 32 * 2048];
+        // PVD at 16
+        base[16 * 2048] = 1;
+        base[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        base[16 * 2048 + 6] = 1;
+        let vlb = b"ALPINE_TEST";
+        base[16 * 2048 + 40..16 * 2048 + 40 + vlb.len()].copy_from_slice(vlb);
+        base[16 * 2048 + 80..16 * 2048 + 84].copy_from_slice(&32u32.to_le_bytes());
+        base[16 * 2048 + 128..16 * 2048 + 130].copy_from_slice(&2048u16.to_le_bytes());
+        // Root dir record in PVD pointing to sector 20
+        let rr = 16 * 2048 + 156;
+        base[rr] = 34;
+        base[rr + 2..rr + 6].copy_from_slice(&20u32.to_le_bytes());
+        base[rr + 10..rr + 14].copy_from_slice(&2048u32.to_le_bytes());
+        base[rr + 25] = 0x02;
+        base[rr + 32] = 1;
+        base[rr + 33] = 0;
+        // VDST at 17
+        base[17 * 2048] = 255;
+        base[17 * 2048 + 1..17 * 2048 + 6].copy_from_slice(b"CD001");
+        base[17 * 2048 + 6] = 1;
+        // Root dir at 20: dot, dotdot, and file "BOOT.TEST" at sector 22
+        let d = 20 * 2048;
+        base[d] = 34;
+        base[d + 2..d + 6].copy_from_slice(&20u32.to_le_bytes());
+        base[d + 10..d + 14].copy_from_slice(&2048u32.to_le_bytes());
+        base[d + 25] = 0x02;
+        base[d + 32] = 1;
+        base[d + 33] = 0;
+        base[d + 34] = 34;
+        base[d + 36..d + 40].copy_from_slice(&20u32.to_le_bytes());
+        base[d + 44..d + 48].copy_from_slice(&2048u32.to_le_bytes());
+        base[d + 59] = 0x02;
+        base[d + 66] = 1;
+        base[d + 67] = 1;
+        let f_off = d + 68;
+        let fname = b"README.TXT;1";
+        base[f_off] = (33 + fname.len() + 1) as u8;
+        base[f_off + 2..f_off + 6].copy_from_slice(&22u32.to_le_bytes());
+        base[f_off + 10..f_off + 14].copy_from_slice(&5u32.to_le_bytes());
+        base[f_off + 32] = fname.len() as u8;
+        base[f_off + 33..f_off + 33 + fname.len()].copy_from_slice(fname);
+        base[22 * 2048..22 * 2048 + 5].copy_from_slice(b"hello");
+        std::fs::write(&base_iso, &base).unwrap();
+
+        let (sz, _sha) = live_iso_builder::repack_minimal_live_iso_with_opts(
+            &base_iso,
+            &out_iso,
+            b"fake-ovl".to_vec(),
+            &[("dropbear-2026.95-r0.apk".into(), b"apk".to_vec())],
+            &[],
+            "LINUX_INIT_LIVE",
+            true,
+        )
+        .unwrap();
+        assert!(sz > 20 * 2048);
+
+        // Verify Joliet Level 3 SVD at sector 18 contains UCS-2BE escape "%/E" and lowercase names in Joliet dir
+        let out_bytes = std::fs::read(&out_iso).unwrap();
+        assert_eq!(out_bytes[18 * 2048], 2);
+        assert_eq!(&out_bytes[18 * 2048 + 1..18 * 2048 + 6], b"CD001");
+        assert_eq!(&out_bytes[18 * 2048 + 88..18 * 2048 + 91], &[0x25, 0x2F, 0x45]);
+        let needle: Vec<u8> = "headless.apkovl.tar.gz;1"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert!(
+            out_bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "Joliet directory must contain exact lowercase UCS-2BE headless.apkovl.tar.gz;1"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn build_release_bundled_live_isos() {
+        use crate::ops::live_iso_builder;
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let rel_dir = repo_root.join("release");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+
+        for (src, fname) in [
+            ("mirror_virt", "linux-init-live-x86_64-virt.iso"),
+            ("mirror_standard", "linux-init-live-x86_64-standard.iso"),
+        ] {
+            let out_iso = rel_dir.join(fname);
+            let req = LiveIsoBuildReq {
+                base_source: src.into(),
+                mirror_id: "tuna".into(),
+                local_base_iso_path: None,
+                output_iso_path: out_iso.to_string_lossy().to_string(),
+                root_password: "linuxinit".into(),
+                inject_ssh_public_key: None,
+                private_key_path_for_pub: None,
+                passphrase: None,
+                hostname_prefix: "linux-init-live".into(),
+                enable_vlan_scan: true,
+                vlan_scan_max: 256,
+                enable_mdns: true,
+                bundle_offline_apks: true,
+                embedded_payload_isos: vec![],
+                slim_image: true,
+                include_fallback_grub: false,
+            };
+            let res = live_iso_builder::build_minimal_live_iso_blocking(req, None).unwrap();
+            println!(
+                "BUILT {} => {:.2} MB, apks={}, sha256={}",
+                res.output_iso_path,
+                res.size_bytes as f64 / (1024.0 * 1024.0),
+                res.bundled_apks_count,
+                res.sha256
+            );
+            assert!(res.bundled_apks_count >= 15, "expected bundled offline APKs");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_live_iso_hyperv_e2e_discovery_and_dual_auth() {
+        use crate::ops::{live_iso_builder, mdns_discover, probe};
+        use crate::ssh::{keys, ActiveSshSession};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mode = std::env::var("LINIT_VERIFY_MODE").unwrap_or_else(|_| "direct".into());
+        let key_path = std::env::var("LINIT_VERIFY_KEY").ok();
+
+        if mode == "build_offline_key_iso" {
+            let out_iso = std::env::var("LINIT_VERIFY_OUT_ISO").unwrap();
+            let kp = key_path.clone().unwrap();
+            let t0 = std::time::Instant::now();
+            let req = LiveIsoBuildReq {
+                base_source: "bundled_virt".into(),
+                mirror_id: "tuna".into(),
+                local_base_iso_path: None,
+                output_iso_path: out_iso.clone(),
+                root_password: "linuxinit".into(),
+                inject_ssh_public_key: None,
+                private_key_path_for_pub: Some(kp),
+                passphrase: None,
+                hostname_prefix: "linux-init-live".into(),
+                enable_vlan_scan: true,
+                vlan_scan_max: 256,
+                enable_mdns: true,
+                bundle_offline_apks: true,
+                embedded_payload_isos: vec![],
+                slim_image: true,
+                include_fallback_grub: false,
+            };
+            let res = live_iso_builder::build_minimal_live_iso_blocking(req, None).unwrap();
+            println!(
+                "OFFLINE_REPACK_OK elapsed={:.2}s size={:.2}MB apks={}",
+                t0.elapsed().as_secs_f64(),
+                res.size_bytes as f64 / (1024.0 * 1024.0),
+                res.bundled_apks_count
+            );
+            return;
+        }
+
+        if mode == "gen_key" {
+            let kp = key_path.unwrap();
+            let p = std::path::Path::new(&kp);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let sk = ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+            let pem = sk.to_openssh(ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(p, pem.as_bytes()).unwrap();
+            let pub_s = sk.public_key().to_openssh().unwrap();
+            std::fs::write(p.with_extension("pub"), format!("{}\n", pub_s)).unwrap();
+            let _ = keys::inspect_local_private_key(&kp, None).unwrap();
+            println!("GEN_KEY_OK {}", kp);
+            return;
+        }
+
+        rt.block_on(async {
+            let mut found = None;
+            for attempt in 1..=6 {
+                let rep = mdns_discover::discover_l2_and_lan_hosts(2600).await.unwrap();
+                println!(
+                    "SCAN attempt={} scanned_nics={:?} total_hosts={}",
+                    attempt,
+                    rep.scanned_nics,
+                    rep.hosts.len()
+                );
+                for h in &rep.hosts {
+                    println!(
+                        "  HOST: {} ip={} ipv4={} fe80={} mac={} live={} via={:?}",
+                        h.hostname, h.ip, h.ipv4_addr, h.ipv6_link_local, h.mac, h.is_live_installer, h.l2_channels
+                    );
+                }
+                if let Some(h) = rep
+                    .hosts
+                    .into_iter()
+                    .find(|h| h.hostname.starts_with("linux-init-live"))
+                {
+                    found = Some(h);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let host = found.expect("FAILED: linux-init-live host was NOT discovered!");
+            assert!(!host.ipv4_addr.is_empty(), "expected IPv4 DHCP address on discovered Live VM");
+            assert!(!host.ipv6_link_local.is_empty(), "expected fe80:: link-local retained after DHCP!");
+            println!("DISCOVER_OK ipv4={} fe80={}", host.ipv4_addr, host.ipv6_link_local);
+
+            // 1. Verify password login (root / linuxinit) over IPv4
+            let pwd_cfg = SshConnectionConfig {
+                host: host.ipv4_addr.clone(),
+                port: 22,
+                username: "root".into(),
+                auth_method: SshAuthMethod::Password,
+                password: Some("linuxinit".into()),
+                private_key_path: None,
+                passphrase: None,
+                sudo_password: None,
+            };
+            let s_pwd = ActiveSshSession::connect(pwd_cfg, None).await.unwrap();
+            let p_info = probe::run_system_probe(&s_pwd).await.unwrap();
+            let ip6_out = s_pwd
+                .exec_privileged("ip -6 -o addr show scope link | head -n 5; ls -la /etc/issue", None, "验证")
+                .await
+                .unwrap();
+            println!(
+                "PWD_LOGIN_OK is_live={} os={} ip6_and_issue={}",
+                p_info.is_live_installer,
+                p_info.os_pretty_name,
+                ip6_out.stdout.replace('\n', " | ")
+            );
+            assert!(p_info.is_live_installer, "expected is_live_installer == true");
+
+            // 2. Verify private-key login (if key provided) over BOTH IPv4 and scoped IPv6 fe80::%if_index!
+            if let Some(kp) = key_path {
+                let key_cfg = SshConnectionConfig {
+                    host: host.ipv4_addr.clone(),
+                    port: 22,
+                    username: "root".into(),
+                    auth_method: SshAuthMethod::PrivateKey,
+                    password: None,
+                    private_key_path: Some(kp.clone()),
+                    passphrase: None,
+                    sudo_password: None,
+                };
+                let s_key = ActiveSshSession::connect(key_cfg, None).await.unwrap();
+                let o1 = s_key.exec_unprivileged("echo KEY_IPV4_OK", None).await.unwrap();
+                assert!(o1.stdout.contains("KEY_IPV4_OK"));
+                println!("KEY_IPV4_LOGIN_OK");
+
+                let key_v6_cfg = SshConnectionConfig {
+                    host: host.ipv6_link_local.clone(),
+                    port: 22,
+                    username: "root".into(),
+                    auth_method: SshAuthMethod::PrivateKey,
+                    password: None,
+                    private_key_path: Some(kp),
+                    passphrase: None,
+                    sudo_password: None,
+                };
+                let s_v6 = ActiveSshSession::connect(key_v6_cfg, None).await.unwrap();
+                let o2 = s_v6.exec_unprivileged("echo KEY_FE80_OK", None).await.unwrap();
+                assert!(o2.stdout.contains("KEY_FE80_OK"));
+                println!("KEY_FE80_LOGIN_OK {}", host.ipv6_link_local);
+            }
+        });
     }
 }

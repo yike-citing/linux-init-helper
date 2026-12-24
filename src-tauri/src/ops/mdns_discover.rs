@@ -388,14 +388,25 @@ fn parse_udp_discover_reply_any(
     None
 }
 
-fn enumerate_local_ipv4_addrs(nics: &[l2_discover::LocalL2Nic]) -> Vec<(Ipv4Addr, u32, String)> {
-    let mut map: HashMap<Ipv4Addr, (u32, String)> = HashMap::new();
+fn enumerate_local_ipv4_addrs(
+    nics: &[l2_discover::LocalL2Nic],
+) -> Vec<(Ipv4Addr, u8, u32, u32, String)> {
+    let mut map: HashMap<Ipv4Addr, (u8, u32, u32, String)> = HashMap::new();
     for nic in nics {
-        for (ip, _) in &nic.ipv4_subnets {
-            if !ip.is_loopback() && !ip.is_unspecified() {
-                map.entry(*ip)
-                    .or_insert_with(|| (nic.if_index, nic.friendly_name.clone()));
+        for (ip, pfx) in &nic.ipv4_subnets {
+            let o = ip.octets();
+            if ip.is_loopback() || ip.is_unspecified() || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            {
+                continue;
             }
+            map.entry(*ip).or_insert_with(|| {
+                (
+                    if *pfx > 0 && *pfx <= 32 { *pfx } else { 24 },
+                    nic.if_index,
+                    nic.ipv4_if_index,
+                    nic.friendly_name.clone(),
+                )
+            });
         }
     }
     // Keep 169.254.x.x APIPA link-local adapters so zero-DHCP direct-cable hosts participate!
@@ -407,20 +418,53 @@ fn enumerate_local_ipv4_addrs(nics: &[l2_discover::LocalL2Nic]) -> Vec<(Ipv4Addr
                     if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
                         let ip = *local.ip();
                         if !ip.is_loopback() && !ip.is_unspecified() {
-                            map.entry(ip).or_insert_with(|| (0, String::new()));
+                            map.entry(ip).or_insert_with(|| (24, 0, 0, String::new()));
                         }
                     }
                 }
             }
         }
     }
-    let mut list: Vec<(Ipv4Addr, u32, String)> = map
+    let mut list: Vec<(Ipv4Addr, u8, u32, u32, String)> = map
         .into_iter()
-        .map(|(ip, (idx, name))| (ip, idx, name))
+        .map(|(ip, (pfx, idx6, idx4, name))| (ip, pfx, idx6, idx4, name))
         .collect();
-    list.sort_by_key(|(ip, _, _)| *ip);
+    list.sort_by_key(|(ip, _, _, _, _)| *ip);
     list
 }
+
+#[cfg(target_os = "windows")]
+fn force_ipv4_unicast_if(sock: &Socket, ipv4_if_index: u32) {
+    if ipv4_if_index == 0 {
+        return;
+    }
+    use std::os::windows::io::AsRawSocket;
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    // Winsock expects IP_UNICAST_IF in network byte order (big-endian)
+    let val = ipv4_if_index.to_be_bytes();
+    unsafe {
+        let _ = setsockopt(
+            sock.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            val.as_ptr(),
+            val.len() as i32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn force_ipv4_unicast_if(_sock: &Socket, _ipv4_if_index: u32) {}
 
 fn push_channel(host: &mut DiscoveredMdnsHost, ch: &str) {
     if !ch.is_empty() && !host.l2_channels.iter().any(|c| c == ch) {
@@ -884,28 +928,46 @@ fn discover_udp_and_v6_blocking(
     let query_qm = build_mdns_ptr_query(&services, false);
 
     let local_v4s = enumerate_local_ipv4_addrs(nics);
-    let mut v4_sockets: Vec<(Ipv4Addr, u32, String, UdpSocket)> = Vec::new();
-    for (lip, if_idx, nic_name) in local_v4s {
+    let mut v4_sockets: Vec<(Ipv4Addr, u8, u32, String, UdpSocket)> = Vec::new();
+    for (lip, pfx, if_idx6, if_idx4, nic_name) in &local_v4s {
         let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
             continue;
         };
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_broadcast(true);
         let _ = sock.set_nonblocking(true);
-        if sock.bind(&SocketAddrV4::new(lip, 0).into()).is_err() {
+        if sock.bind(&SocketAddrV4::new(*lip, 0).into()).is_err() {
             continue;
         }
-        let _ = sock.set_multicast_if_v4(&lip);
-        let _ = sock.join_multicast_v4(&MDNS_MULTICAST_V4, &lip);
+        force_ipv4_unicast_if(&sock, *if_idx4);
+        let _ = sock.set_multicast_if_v4(lip);
+        let _ = sock.join_multicast_v4(&MDNS_MULTICAST_V4, lip);
         let _ = sock.set_multicast_ttl_v4(255);
-        v4_sockets.push((lip, if_idx, nic_name, sock.into()));
+        v4_sockets.push((*lip, *pfx, *if_idx6, nic_name.clone(), sock.into()));
     }
+    // Only use an unbound 0.0.0.0 socket when no per-NIC sockets could be created
+    // (avoids Meta/Clash TUN hijacking limited broadcast probes).
+    if v4_sockets.is_empty() {
+        if let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+            let _ = sock.set_reuse_address(true);
+            let _ = sock.set_broadcast(true);
+            let _ = sock.set_nonblocking(true);
+            if sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()).is_ok() {
+                v4_sockets.push((Ipv4Addr::UNSPECIFIED, 24, 0, String::new(), sock.into()));
+            }
+        }
+    }
+
+    // Optional shared SO_REUSEADDR :5353 multicast listeners to capture QM mDNS responses
+    let mut rx_only_v4_5353: Option<UdpSocket> = None;
     if let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
         let _ = sock.set_reuse_address(true);
-        let _ = sock.set_broadcast(true);
         let _ = sock.set_nonblocking(true);
-        if sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()).is_ok() {
-            v4_sockets.push((Ipv4Addr::UNSPECIFIED, 0, String::new(), sock.into()));
+        if sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into()).is_ok() {
+            for (lip, _, _, _, _) in &local_v4s {
+                let _ = sock.join_multicast_v4(&MDNS_MULTICAST_V4, lip);
+            }
+            rx_only_v4_5353 = Some(sock.into());
         }
     }
 
@@ -928,25 +990,37 @@ fn discover_udp_and_v6_blocking(
         v6_sockets.push((nic.if_index, nic.friendly_name.clone(), sock.into()));
     }
 
+    let mut rx_only_v6_5353: Option<UdpSocket> = None;
+    if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        let _ = sock.set_reuse_address(true);
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.set_only_v6(true);
+        if sock.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, MDNS_PORT, 0, 0).into()).is_ok() {
+            for nic in nics {
+                let _ = sock.join_multicast_v6(&MDNS_MULTICAST_V6, nic.if_index);
+            }
+            rx_only_v6_5353 = Some(sock.into());
+        }
+    }
+
     if v4_sockets.is_empty() && v6_sockets.is_empty() {
         return Err("无法创建局域网/二层 UDP 发现套接字".to_string());
     }
 
-    let send_probes = |v4s: &[(Ipv4Addr, u32, String, UdpSocket)], v6s: &[(u32, String, UdpSocket)]| {
+    let send_probes = |v4s: &[(Ipv4Addr, u8, u32, String, UdpSocket)], v6s: &[(u32, String, UdpSocket)]| {
         let mdns_dest = SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT);
         let bcast_dest = SocketAddrV4::new(Ipv4Addr::BROADCAST, UDP_DISCOVER_PORT);
-        for (lip, _, _, s) in v4s {
+        for (lip, pfx, _, _, s) in v4s {
             let _ = s.send_to(&query_qu, mdns_dest);
             let _ = s.send_to(&query_qm, mdns_dest);
             let _ = s.send_to(UDP_DISCOVER_MAGIC, bcast_dest);
             let _ = s.send_to(UDP_DISCOVER_MAGIC_V2, bcast_dest);
             if !lip.is_unspecified() {
-                let oct = lip.octets();
-                let subnet_bcast = SocketAddrV4::new(
-                    Ipv4Addr::new(oct[0], oct[1], oct[2], 255),
-                    UDP_DISCOVER_PORT,
-                );
+                // Compute TRUE directed broadcast address using real subnet prefix (e.g. /21 -> 10.1.23.255!)
+                let dir_bcast_ip = l2_discover::compute_subnet_broadcast(*lip, *pfx);
+                let subnet_bcast = SocketAddrV4::new(dir_bcast_ip, UDP_DISCOVER_PORT);
                 let _ = s.send_to(UDP_DISCOVER_MAGIC, subnet_bcast);
+                let _ = s.send_to(UDP_DISCOVER_MAGIC_V2, subnet_bcast);
             }
         }
         for (if_idx, _, s) in v6s {
@@ -979,7 +1053,7 @@ fn discover_udp_and_v6_blocking(
             second_probe_sent = true;
         }
         let mut any_data = false;
-        for (_, if_idx, nic_name, sock) in &v4_sockets {
+        for (_, _, if_idx, nic_name, sock) in &v4_sockets {
             loop {
                 match sock.recv_from(&mut buf) {
                     Ok((n, src)) => {
@@ -1072,6 +1146,99 @@ fn discover_udp_and_v6_blocking(
                                 if l2_discover::is_ipv6_link_local(ip6) {
                                     host_to_ip6
                                         .insert(host.to_lowercase(), (ip6, *if_idx, nic_name.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(ref sock) = rx_only_v4_5353 {
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        any_data = true;
+                        let SocketAddr::V4(v4) = src else { continue };
+                        let pkt = &buf[..n];
+                        let (if_idx, nic_name) = nics
+                            .iter()
+                            .find(|nic| l2_discover::ipv4_matches_any_local(*v4.ip(), &nic.ipv4_subnets))
+                            .map(|nic| (nic.if_index, nic.friendly_name.as_str()))
+                            .unwrap_or((0, ""));
+                        if let Some(parsed) = parse_mdns_packet_any(pkt, IpAddr::V4(*v4.ip())) {
+                            for (svc, inst) in parsed.ptr_targets {
+                                let k = inst.to_lowercase();
+                                inst_to_svc.insert(k.clone(), svc.to_lowercase());
+                                inst_fallback_ip
+                                    .entry(k)
+                                    .or_insert((IpAddr::V4(*v4.ip()), if_idx, nic_name.to_string()));
+                            }
+                            for (inst, target, port) in parsed.srv_records {
+                                let k = inst.to_lowercase();
+                                inst_to_srv.insert(k.clone(), (target, port));
+                                inst_fallback_ip
+                                    .entry(k)
+                                    .or_insert((IpAddr::V4(*v4.ip()), if_idx, nic_name.to_string()));
+                            }
+                            for (inst, kv) in parsed.txt_records {
+                                inst_to_txt.entry(inst.to_lowercase()).or_default().extend(kv);
+                            }
+                            for (host, ip) in parsed.a_records {
+                                host_to_ip.insert(host.to_lowercase(), ip);
+                            }
+                            for (host, ip6) in parsed.aaaa_records {
+                                if l2_discover::is_ipv6_link_local(ip6) {
+                                    host_to_ip6
+                                        .insert(host.to_lowercase(), (ip6, if_idx, nic_name.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(ref sock) = rx_only_v6_5353 {
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        any_data = true;
+                        let SocketAddr::V6(v6) = src else { continue };
+                        let pkt = &buf[..n];
+                        let if_idx = v6.scope_id();
+                        let nic_name = nics
+                            .iter()
+                            .find(|nic| nic.if_index == if_idx)
+                            .map(|nic| nic.friendly_name.as_str())
+                            .unwrap_or("");
+                        if let Some(parsed) = parse_mdns_packet_any(pkt, IpAddr::V6(*v6.ip())) {
+                            for (svc, inst) in parsed.ptr_targets {
+                                let k = inst.to_lowercase();
+                                inst_to_svc.insert(k.clone(), svc.to_lowercase());
+                                inst_fallback_ip
+                                    .entry(k)
+                                    .or_insert((IpAddr::V6(*v6.ip()), if_idx, nic_name.to_string()));
+                            }
+                            for (inst, target, port) in parsed.srv_records {
+                                let k = inst.to_lowercase();
+                                inst_to_srv.insert(k.clone(), (target, port));
+                                inst_fallback_ip
+                                    .entry(k)
+                                    .or_insert((IpAddr::V6(*v6.ip()), if_idx, nic_name.to_string()));
+                            }
+                            for (inst, kv) in parsed.txt_records {
+                                inst_to_txt.entry(inst.to_lowercase()).or_default().extend(kv);
+                            }
+                            for (host, ip) in parsed.a_records {
+                                host_to_ip.insert(host.to_lowercase(), ip);
+                            }
+                            for (host, ip6) in parsed.aaaa_records {
+                                if l2_discover::is_ipv6_link_local(ip6) {
+                                    host_to_ip6
+                                        .insert(host.to_lowercase(), (ip6, if_idx, nic_name.to_string()));
                                 }
                             }
                         }

@@ -1,6 +1,6 @@
 # linux初始化助手 (linux-init-helper)
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.3.1-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64%20单文件%20~6.5MB-0078d4.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
 [![Multi-OS](https://img.shields.io/badge/裸机装机-Linux%20%2F%20Windows%20%2F%20ESXi-ff6b00.svg)](#功能清单速查)
 [![Footprint](https://img.shields.io/badge/目标机-零Agent驻留%20%2F%20零Python依赖-2da44e.svg)](#相比现有开源工程优势在哪)
@@ -97,7 +97,7 @@
 ![多台异构主机多线程并发执行](./docs/images/05-multi-host-batch.png)
 
 ### 5. 空盘裸机 / 跨 VLAN / 无 DHCP 环境从 0 到 1 跨系统装机（三步闭环）
-1. **引导目标机（ISO 或一键网启）**：点击「制作装机引导 ISO」生成约 **62 MB**（虚拟机极速瘦身版，含 Linux/Windows/ESXi 全套工具链与 39 个离线包）或 **210 MB**（物理机全驱版）双引导 ISO；或者直接点击「网络引导 PXE/HTTP」一键开启内置 **ProxyDHCP + Mini-TFTP + HTTP Range** 零侵入网启（不改现网 DHCP，装完按 UUID/MAC 自动放行硬盘）。
+1. **引导目标机（预置 ISO 开箱即用，或一键网启）**：**`release/` 与 GitHub Releases 已直接提供预打包好的两款引导镜像**（`linux-init-live-x86_64-virt.iso` 虚拟机极速版 ~62 MB、`linux-init-live-x86_64-standard.iso` 物理机全驱版 ~371 MB，默认账号 **`root`** / 密码 **`linuxinit`**），支持虚拟机光驱、Rufus（普通 FAT32 与 DD 模式）、UltraISO、Ventoy 直接启动，无需现场联网下载；如需预置个人 SSH 私钥或修改密码，打开「制作装机引导 ISO」会自动复用本地预置镜像，约 **1 秒离线完成定制**。也可直接点击「网络引导 PXE/HTTP」开启内置 **ProxyDHCP + Mini-TFTP + HTTP Range** 零侵入网启。
 2. **二层 L2 / mDNS 自动发现与资产绑定**：引导系统自动扫描 `Untagged` 与 `VLAN 1~4094`，无 DHCP 时自动回退 `IPv6 Link-Local` / `169.254.x.x` 并响应 `0x88B5` 二层探测；在控制台一键扫描即可批量发现并直连（支持 `fe80::%if_index` 免配网直连与 `SN/MAC` CSV 自动匹配目标 IP/主机名）。
 3. **SSH 加密隧道直挂装机（~110 MB/s）**：选中 Windows 本机上的 **Linux（Ubuntu/Debian/Rocky/openEuler/Arch/Alpine）**、**Windows 10/11/Server** 或 **VMware ESXi 7/8** 的 `.iso`，通过 SSH 反向隧道直挂远端 `/dev/nbd0`（零多 GB 内存上传、零额外入站防火墙），一键完成驱动注入、分区、系统写入与初始化，重启即交付成品系统。
 
@@ -216,9 +216,11 @@ linux-init-helper/
 ### 方式一：直接下载单文件绿色版（推荐）
 
 - Windows 10 / 11 (x64) 用户直接前往 [GitHub Releases](https://github.com/yike-citing/linux-init-helper/releases/latest) 下载：
-  - `linux-init-helper-v0.3.0-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
-  - `linux-init-helper-v0.3.0-windows-x64-udisk-portable.zip`：**U 盘便携版**（内置 `data/` 目录；解压至 U 盘后所有主机列表、自定义模板与引导缓存均随盘携带，在他人电脑 C 盘和系统凭据管理器零残留）
-  - `SHA256SUMS.txt`：产物校验和
+  - `linux-init-helper-v0.3.1-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
+  - `linux-init-helper-v0.3.1-windows-x64-udisk-portable.zip`：**U 盘便携版**（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`；解压至 U 盘即随盘携带，在他人电脑 C 盘和系统凭据管理器零残留）
+  - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，默认 **`root` / `linuxinit`**，支持 Joliet + `initramfs` 兜底种子）
+  - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，含完整物理网卡/NVMe/RAID 驱动，默认 **`root` / `linuxinit`**）
+  - `SHA256SUMS.txt`：全部产物校验和
 
 > **关于可选依赖 `Npcap`**：第一层二层发现（`IPv6 Link-Local` 多播、`ND/ARP` 邻居表探测、`MAC OUI` 识别以及 `fe80::xxxx%if_index` 免 DHCP 直接 SSH 连接）**无需任何驱动，开箱即用**。仅当你需要在纯陌生网段被动嗅探盲盒设备（`ARP / 802.1Q / LLDP`）或使用自定义 `EtherType 0x88B5` 原始以太网帧二层配 IP 时，才需在 Windows 本机按需安装 `Npcap`。
 

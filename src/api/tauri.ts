@@ -12,6 +12,7 @@ import type {
   BatchHostPingResult,
   BatchHostStatusEvent,
   BatchInitPlan,
+  BundledLiveIsosStatus,
   DiscoveredMdnsHost,
   DryRunStepPreview,
   FirewallConfigReq,
@@ -176,6 +177,8 @@ export const api = {
     invoke<void>("unmount_tab_tunnel_iso", { tabId }),
   getTabTunnelIsoStatus: (tabId: string) =>
     invoke<TunnelIsoStatus>("get_tab_tunnel_iso_status", { tabId }),
+  getBundledLiveIsos: () =>
+    invoke<BundledLiveIsosStatus>("get_bundled_live_isos"),
   executeTabBareMetalInstall: (tabId: string, req: BareMetalInstallReq) =>
     invoke<BareMetalInstallResult>("execute_tab_bare_metal_install", {
       tabId,

@@ -1186,7 +1186,7 @@ fn default_live_hostname_prefix() -> String {
 }
 
 fn default_vlan_max() -> u16 {
-    4094
+    256
 }
 
 fn default_data_mount() -> String {
@@ -1240,6 +1240,24 @@ pub struct LiveIsoBuildProgressEvent {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundledLiveIsoEntry {
+    pub flavor: String, // "virt" | "standard"
+    pub file_name: String,
+    pub file_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BundledLiveIsosStatus {
+    #[serde(default)]
+    pub virt: Option<BundledLiveIsoEntry>,
+    #[serde(default)]
+    pub standard: Option<BundledLiveIsoEntry>,
+    #[serde(default)]
+    pub search_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

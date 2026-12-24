@@ -1,7 +1,7 @@
 {
   "name": "linux-init-helper",
   "private": false,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "GPL-3.0-only",
   "description": "linux初始化助手 — 跨生态裸机网络装机 (Linux/Windows/ESXi)、二层零 IP 发现直连与跨发行版可视化批量初始化工具",
   "type": "module",

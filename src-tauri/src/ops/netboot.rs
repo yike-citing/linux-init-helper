@@ -421,7 +421,18 @@ pub fn list_local_netboot_nics() -> Vec<LocalNicCandidate> {
                             .trim_end_matches("(首选)")
                             .trim();
                         if let Ok(ip) = cand.parse::<Ipv4Addr>() {
-                            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            let oct = ip.octets();
+                            let is_benchmark_tun = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+                            let adapter_lc = cur_adapter.to_lowercase();
+                            let is_tun_name = ["meta", "mihomo", "clash", "wintun", "wireguard", "sing-box", "tailscale"]
+                                .iter()
+                                .any(|tok| adapter_lc.contains(tok));
+                            if !ip.is_loopback()
+                                && !ip.is_unspecified()
+                                && !ip.is_link_local()
+                                && !is_benchmark_tun
+                                && !is_tun_name
+                            {
                                 let s = ip.to_string();
                                 if seen.insert(s.clone()) {
                                     out.push(LocalNicCandidate {

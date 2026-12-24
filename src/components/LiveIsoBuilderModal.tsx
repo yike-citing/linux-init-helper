@@ -28,6 +28,7 @@ import {
 } from "@ant-design/icons";
 import { api } from "../api/tauri";
 import type {
+  BundledLiveIsosStatus,
   IsoInspectResult,
   LiveIsoBuildProgressEvent,
   LiveIsoBuildResult,
@@ -60,8 +61,15 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
   onClose,
 }) => {
   const [baseSource, setBaseSource] = useState<
-    "mirror_virt" | "mirror_standard" | "local_file"
+    | "bundled_virt"
+    | "bundled_standard"
+    | "mirror_virt"
+    | "mirror_standard"
+    | "local_file"
   >("mirror_virt");
+  const [bundledIsos, setBundledIsos] = useState<BundledLiveIsosStatus | null>(
+    null
+  );
   const [mirrorId, setMirrorId] = useState<string>("tuna");
   const [localBaseIso, setLocalBaseIso] = useState<string>("");
   const [outputIsoPath, setOutputIsoPath] = useState<string>("");
@@ -74,7 +82,7 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
   const [hostnamePrefix, setHostnamePrefix] = useState<string>("linux-init-live");
 
   const [enableVlanScan, setEnableVlanScan] = useState<boolean>(true);
-  const [vlanScanMax, setVlanScanMax] = useState<number>(4094);
+  const [vlanScanMax, setVlanScanMax] = useState<number>(256);
   const [enableMdns, setEnableMdns] = useState<boolean>(true);
   const [bundleApks, setBundleApks] = useState<boolean>(true);
   const [slimImage, setSlimImage] = useState<boolean>(true);
@@ -89,6 +97,21 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open) return;
+    api
+      .getBundledLiveIsos()
+      .then((st) => {
+        setBundledIsos(st);
+        if (st.virt) {
+          setBaseSource((prev) =>
+            prev === "mirror_virt" ? "bundled_virt" : prev
+          );
+        } else if (st.standard) {
+          setBaseSource((prev) =>
+            prev === "mirror_virt" ? "bundled_standard" : prev
+          );
+        }
+      })
+      .catch(() => {});
     let unlisten: (() => void) | undefined;
     api
       .onLiveIsoProgress((ev) => {
@@ -219,10 +242,22 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
     >
       <Space direction="vertical" style={{ width: "100%" }} size={12}>
         <Alert
-          type="info"
+          type={bundledIsos?.virt || bundledIsos?.standard ? "success" : "info"}
           showIcon
-          message="通用跨生态轻量装机引导盘（无损瘦身版实测约 62 MB，支持 Linux / Windows / VMware ESXi 裸机装机与二层零 IP 直连）"
-          description="启动后自动并发扫描 Untagged 与 VLAN 1~4094 DHCP，为每个连通 VLAN 配置源策略路由防回包丢失，并支持 IPv6 Link-Local (fe80::) 与二层 0x88B5 零 DHCP 直连，通过内嵌 mDNS (_linux-init._tcp.local) 与 UDP 广播暴露 SMBIOS SN/UUID 硬件身份。内置 ntfs-3g、wimlib、efibootmgr 与 Dropbear SSH，支持 Linux / Windows / ESXi 统一装机。"
+          message={
+            bundledIsos?.virt || bundledIsos?.standard
+              ? "已检测到随包预置引导镜像（免下载开箱即用，默认 root / linuxinit）"
+              : "通用跨生态轻量装机引导盘（无损瘦身版实测约 62 MB，支持 Linux / Windows / VMware ESXi 裸机装机与二层零 IP 直连）"
+          }
+          description={
+            bundledIsos?.virt || bundledIsos?.standard
+              ? `可直接将 release/ 目录下的预置 ISO 挂载或写入 U 盘启动；如需注入本机 SSH 私钥或修改临时密码，在下方点选「立即生成」即可 100% 离线秒级重打包！${
+                  bundledIsos?.virt ? ` | 虚拟机版: ${bundledIsos.virt.file_name}` : ""
+                }${
+                  bundledIsos?.standard ? ` | 物理机全驱版: ${bundledIsos.standard.file_name}` : ""
+                }`
+              : "启动后自动并发扫描 Untagged 与 VLAN 1~256 及常用企业 VLAN DHCP，为每个连通 VLAN 配置源策略路由防回包丢失，并支持 IPv6 Link-Local (fe80::) 与二层 0x88B5 零 DHCP 直连，通过内嵌 mDNS 与 UDP 广播暴露 SMBIOS SN/UUID 硬件身份。"
+          }
         />
 
         <div>
@@ -233,18 +268,34 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
               onChange={(e) => setBaseSource(e.target.value)}
             >
               <Space direction="vertical" size={4}>
+                {bundledIsos?.virt && (
+                  <Radio value="bundled_virt">
+                    随包预置：虚拟机极速版 ({bundledIsos.virt.file_name} ·{" "}
+                    {fmtSize(bundledIsos.virt.size_bytes)}，离线秒级定制，推荐 Hyper-V / VMware / PVE / KVM)
+                  </Radio>
+                )}
+                {bundledIsos?.standard && (
+                  <Radio value="bundled_standard">
+                    随包预置：物理机全驱版 ({bundledIsos.standard.file_name} ·{" "}
+                    {fmtSize(bundledIsos.standard.size_bytes)}，含完整物理网卡/NVMe/RAID 驱动，离线秒级定制)
+                  </Radio>
+                )}
                 <Radio value="mirror_virt">
-                  轻量虚拟机极速版 (Alpine Virt 基础盘，合成无损瘦身版约 62 MB，推荐 Hyper-V / VMware / PVE / KVM)
+                  {bundledIsos?.virt
+                    ? "在线镜像源：重新拉取最新虚拟机极速版 (Alpine Virt)"
+                    : "轻量虚拟机极速版 (Alpine Virt 基础盘，合成无损瘦身版约 62 MB，推荐 Hyper-V / VMware / PVE / KVM)"}
                 </Radio>
                 <Radio value="mirror_standard">
-                  物理服务器全驱版 (Alpine Standard ~210 MB，含完整网卡/NVMe/RAID驱动)
+                  {bundledIsos?.standard
+                    ? "在线镜像源：重新拉取最新物理机全驱版 (Alpine Standard)"
+                    : "物理服务器全驱版 (Alpine Standard ~210 MB，含完整网卡/NVMe/RAID驱动)"}
                 </Radio>
-                <Radio value="local_file">使用本地已有 Alpine ISO（完全离线合成）</Radio>
+                <Radio value="local_file">使用本地已有 Alpine / Live ISO（完全离线合成）</Radio>
               </Space>
             </Radio.Group>
           </div>
 
-          {baseSource !== "local_file" ? (
+          {baseSource === "mirror_virt" || baseSource === "mirror_standard" ? (
             <Row gutter={10} style={{ marginTop: 8 }}>
               <Col span={10}>
                 <Select
@@ -261,7 +312,7 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
                 />
               </Col>
             </Row>
-          ) : (
+          ) : baseSource === "local_file" ? (
             <Space.Compact style={{ width: "100%", marginTop: 8 }}>
               <Input
                 size="small"
@@ -277,7 +328,7 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
                 浏览
               </Button>
             </Space.Compact>
-          )}
+          ) : null}
         </div>
 
         <Divider style={{ margin: "4px 0" }} />
@@ -366,11 +417,11 @@ export const LiveIsoBuilderModal: React.FC<Props> = ({
                 max={4094}
                 disabled={!enableVlanScan}
                 value={vlanScanMax}
-                onChange={(v) => setVlanScanMax(Number(v || 4094))}
+                onChange={(v) => setVlanScanMax(Number(v || 256))}
                 style={{ width: 80 }}
               />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                DHCP 与网关/外网连通性（自动配置多 VLAN 策略路由）
+                DHCP 与连通性（默认 256 + 常见企业 VLAN 极速扫完，可按需调至 4094）
               </Typography.Text>
             </Space>
             <Checkbox
