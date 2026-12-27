@@ -17,17 +17,27 @@ import type {
   DryRunStepPreview,
   EsxiDatastoreTaskSpec,
   EsxiRulesetUpdateSpec,
+  EsxiSoapBootstrapReq,
+  EsxiSoapBootstrapRes,
   FirewallConfigReq,
   WinFirewallConfigReq,
+  WinRmBootstrapReq,
+  WinRmBootstrapRes,
   WinStorageTaskSpec,
+  HostPreflightReport,
   HostProbeInfo,
   InitTemplate,
+  IpxeHttpIsoBuildReq,
+  IpxeHttpIsoBuildRes,
   IsoInspectResult,
+  KnownHostEntry,
   L2DiscoveryReport,
   L2TempIpReq,
   LiveIsoBuildProgressEvent,
   LiveIsoBuildReq,
   LiveIsoBuildResult,
+  LiveIsoSlotPatchReq,
+  LiveIsoSlotPatchRes,
   LocalKeyFileCandidate,
   LocalKeyInspectResult,
   LocalNicCandidate,
@@ -41,6 +51,7 @@ import type {
   NetbootShareEntry,
   NetbootStartReq,
   NetbootStatus,
+  NetworkRollbackConfirmRes,
   RemotePackageEntry,
   SavedHostProfile,
   SshConnectionConfig,
@@ -48,7 +59,9 @@ import type {
   StorageConfigReq,
   TabLogEventPayload,
   TabProgressEventPayload,
+  TemplateSaveResult,
   TunnelIsoStatus,
+  VaultStatus,
 } from "../types";
 
 export const api = {
@@ -87,6 +100,8 @@ export const api = {
   getInitTemplates: () => invoke<InitTemplate[]>("get_init_templates"),
   saveInitTemplate: (template: InitTemplate) =>
     invoke<InitTemplate[]>("save_init_template", { template }),
+  saveTemplateWithReport: (template: InitTemplate) =>
+    invoke<TemplateSaveResult>("save_template_with_report", { template }),
   removeInitTemplate: (templateId: string) =>
     invoke<InitTemplate[]>("remove_init_template", { templateId }),
   exportTemplatesToFile: (filePath: string) =>
@@ -135,8 +150,16 @@ export const api = {
     invoke<HostProbeInfo>("apply_tab_win_storage_now", { tabId, tasks }),
   removeTabWinTask: (tabId: string, taskName: string) =>
     invoke<HostProbeInfo>("remove_tab_win_task", { tabId, taskName }),
-  applyTabEsxiFirewallNow: (tabId: string, rulesets: EsxiRulesetUpdateSpec[]) =>
-    invoke<HostProbeInfo>("apply_tab_esxi_firewall_now", { tabId, rulesets }),
+  applyTabEsxiFirewallNow: (
+    tabId: string,
+    rulesets: EsxiRulesetUpdateSpec[],
+    rollbackTimeoutSecs?: number
+  ) =>
+    invoke<HostProbeInfo>("apply_tab_esxi_firewall_now", {
+      tabId,
+      rulesets,
+      rollbackTimeoutSecs,
+    }),
   applyTabEsxiStorageNow: (tabId: string, tasks: EsxiDatastoreTaskSpec[]) =>
     invoke<HostProbeInfo>("apply_tab_esxi_storage_now", { tabId, tasks }),
   removeTabEsxiLocalSh: (tabId: string, blockName: string) =>
@@ -219,6 +242,54 @@ export const api = {
     invoke<NetbootStatus>("mark_netboot_host_provisioned", { hostId }),
   unmarkNetbootHostProvisioned: (hostId: string) =>
     invoke<NetbootStatus>("unmark_netboot_host_provisioned", { hostId }),
+
+  // v0.5.0: Encrypted Vault, Three-State TOFU, Host Preflight, Zero-SSH Bootstrap, Fast ISO & Rollback Guard
+  getVaultStatus: () => invoke<VaultStatus>("get_vault_status"),
+  initOrUnlockVault: (masterPassword: string) =>
+    invoke<VaultStatus>("init_or_unlock_vault", { masterPassword }),
+  lockVault: () => invoke<VaultStatus>("lock_vault"),
+  changeVaultMasterPassword: (oldPassword: string, newPassword: string) =>
+    invoke<VaultStatus>("change_vault_master_password", {
+      oldPassword,
+      newPassword,
+    }),
+
+  listKnownHosts: () => invoke<KnownHostEntry[]>("list_known_hosts"),
+  trustNewHostKey: (
+    host: string,
+    port: number,
+    algorithm: string,
+    fingerprintSha256: string,
+    isEphemeralLive = false
+  ) =>
+    invoke<KnownHostEntry>("trust_new_host_key", {
+      host,
+      port,
+      algorithm,
+      fingerprintSha256,
+      isEphemeralLive,
+    }),
+  removeKnownHost: (hostPort: string) =>
+    invoke<KnownHostEntry[]>("remove_known_host", { hostPort }),
+
+  runHostPreflight: () => invoke<HostPreflightReport>("run_host_preflight"),
+
+  bootstrapEsxiSshViaSoap: (req: EsxiSoapBootstrapReq) =>
+    invoke<EsxiSoapBootstrapRes>("bootstrap_esxi_ssh_via_soap", { req }),
+  bootstrapWindowsSshViaWinrm: (req: WinRmBootstrapReq) =>
+    invoke<WinRmBootstrapRes>("bootstrap_windows_ssh_via_winrm", { req }),
+  getWindowsEnableSshScript: () =>
+    invoke<string>("get_windows_enable_ssh_script"),
+
+  patchLiveIsoSlot: (req: LiveIsoSlotPatchReq) =>
+    invoke<LiveIsoSlotPatchRes>("patch_live_iso_slot", { req }),
+  buildIpxeHttpIso: (req: IpxeHttpIsoBuildReq) =>
+    invoke<IpxeHttpIsoBuildRes>("build_ipxe_http_iso", { req }),
+
+  confirmNetworkRollbackGuard: (tabId: string) =>
+    invoke<NetworkRollbackConfirmRes>("confirm_network_rollback_guard", {
+      tabId,
+    }),
 
   // Native File Dialogs
   pickPrivateKeyFile: async (defaultDir?: string): Promise<string | null> => {
@@ -339,4 +410,6 @@ export const api = {
     cb: (payload: NetbootClientEvent) => void
   ): Promise<UnlistenFn> =>
     listen<NetbootClientEvent>("netboot-event", (e) => cb(e.payload)),
+  onVaultLocked: (cb: (payload: VaultStatus) => void): Promise<UnlistenFn> =>
+    listen<VaultStatus>("vault-locked", (e) => cb(e.payload)),
 };

@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SshAuthMethod {
+    #[default]
     Password,
     PrivateKey,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SshConnectionConfig {
     pub host: String,
     pub port: u16,
@@ -17,6 +18,9 @@ pub struct SshConnectionConfig {
     pub password: Option<String>,
     #[serde(default)]
     pub private_key_path: Option<String>,
+    /// 便携模式下纯内存托管的 OpenSSH/PEM 私钥内容（优先级高于 private_key_path，零落盘残留）
+    #[serde(default)]
+    pub private_key_pem: Option<String>,
     #[serde(default)]
     pub passphrase: Option<String>,
     #[serde(default)]
@@ -801,7 +805,12 @@ fn default_true() -> bool {
 
 // ==================== Module 4: Network / Hostname / mDNS ====================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 死人开关默认回滚倒计时（秒）：60 秒内未收到前端确认自动回滚网络/防火墙改动；0 表示关闭回滚守卫
+pub fn default_rollback_secs() -> u32 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct IpConfigReq {
     pub nic_name: String,
     #[serde(default)]
@@ -817,6 +826,9 @@ pub struct IpConfigReq {
     pub dns_servers: Vec<String>,
     #[serde(default)]
     pub vlan_id: Option<u16>,
+    /// 60s 死人开关自动回滚倒计时（秒，0 表示禁用自动回滚）
+    #[serde(default = "default_rollback_secs")]
+    pub rollback_timeout_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -986,7 +998,7 @@ pub struct FirewallRuleSpec {
     pub comment: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FirewallConfigReq {
     /// "keep" | "enable" | "disable"
     #[serde(default = "default_keep")]
@@ -1005,6 +1017,9 @@ pub struct FirewallConfigReq {
     pub add_rules: Vec<FirewallRuleSpec>,
     #[serde(default)]
     pub remove_rule_ids: Vec<String>,
+    /// 60s 死人开关自动回滚倒计时（秒，0 表示禁用自动回滚）
+    #[serde(default = "default_rollback_secs")]
+    pub rollback_timeout_secs: u32,
 }
 
 // ==================== Module 6c: Disk Partition, Format & Mount Management ====================
@@ -1364,6 +1379,9 @@ pub struct WinFirewallConfigReq {
     pub add_rules: Vec<FirewallRuleSpec>,
     #[serde(default)]
     pub remove_rule_names: Vec<String>,
+    /// 60s 死人开关自动回滚倒计时（秒，0 表示禁用自动回滚）
+    #[serde(default = "default_rollback_secs")]
+    pub rollback_timeout_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1690,6 +1708,9 @@ pub struct EsxiInitPlan {
     pub enable_firewall_mgmt: bool,
     #[serde(default)]
     pub firewall_rulesets: Vec<EsxiRulesetUpdateSpec>,
+    /// 60s 死人开关自动回滚倒计时（秒，0 表示禁用自动回滚）
+    #[serde(default = "default_rollback_secs")]
+    pub rollback_timeout_secs: u32,
 
     // 6. VIB 驱动/组件与 local.sh 持久化开机脚本
     #[serde(default)]
@@ -1749,7 +1770,7 @@ pub struct StepProgressPayload {
 
 // ==================== Multi-Host Concurrent Batch Models ====================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatchHostItem {
     pub id: String,
     #[serde(default)]
@@ -1772,6 +1793,12 @@ pub struct BatchHostItem {
     pub target_static_ip: Option<String>,
     #[serde(default)]
     pub target_gateway: Option<String>,
+    #[serde(default)]
+    pub target_dns_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_vlan_id: Option<u16>,
+    #[serde(default)]
+    pub target_nic_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1849,7 +1876,7 @@ pub struct TabProgressEventPayload {
     pub new_target_ip: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatchConnectItem {
     pub tab_id: String,
     pub config: SshConnectionConfig,
@@ -1859,6 +1886,50 @@ pub struct BatchConnectItem {
     pub target_static_ip: Option<String>,
     #[serde(default)]
     pub target_gateway: Option<String>,
+    #[serde(default)]
+    pub target_dns_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_vlan_id: Option<u16>,
+    #[serde(default)]
+    pub target_nic_name: Option<String>,
+}
+
+/// 批量多标签页/多生态单机差异化覆写（主机名、静态 IP、网关、DNS、VLAN、网卡/端口组）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MultiTabHostOverride {
+    #[serde(default)]
+    pub tab_id: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub static_ip_cidr: Option<String>,
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub dns_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub vlan_id: Option<u16>,
+    #[serde(default)]
+    pub nic_name: Option<String>,
+}
+
+/// 批量装机/初始化目标主机单机覆写结构体
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchHostTarget {
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub static_ip_cidr: Option<String>,
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub dns_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub vlan_id: Option<u16>,
+    #[serde(default)]
+    pub nic_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1874,6 +1945,8 @@ pub struct BatchConnectResult {
 pub struct MultiTabExecItem {
     pub tab_id: String,
     pub plan: BatchInitPlan,
+    #[serde(default)]
+    pub host_override: Option<MultiTabHostOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1951,6 +2024,9 @@ pub struct DiscoveredMdnsHost {
     pub vlan_tag_hint: Option<u16>,
     #[serde(default)]
     pub l2_channels: Vec<String>,
+    /// Live 引导镜像凭据状态："default" 表示未额外改密的开箱默认镜像 (root / linuxinit)，"custom" 表示已通过槽位/U盘/构建参数自定义凭据，"" 表示未知/旧版
+    #[serde(default)]
+    pub live_auth_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2135,7 +2211,7 @@ pub struct TunnelIsoStatus {
     pub inspected: Option<IsoInspectResult>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BareMetalInstallReq {
     /// "tunnel" | "embedded"
     pub iso_source: String,
@@ -2191,6 +2267,15 @@ pub struct BareMetalInstallReq {
     pub c_drive_size_gb: Option<u32>,
     #[serde(default)]
     pub esxi_mgmt_vmnic: Option<String>,
+    /// 可选：Linux Cloud Image (.qcow2/.raw/.img) 直写路径（RHEL/Rocky/Debian/Ubuntu 云镜像秒装）
+    #[serde(default)]
+    pub linux_cloud_image_path: Option<String>,
+    /// ESXi 安装是否注入 `allowLegacyCPU=true` 以兼容老旧至强/消费级 CPU（默认 true）
+    #[serde(default = "default_true")]
+    pub esxi_allow_legacy_cpu: bool,
+    /// 优先使用带令牌校验的局域网 HTTP Range 传输通道（默认 true）
+    #[serde(default = "default_true")]
+    pub prefer_token_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2209,7 +2294,7 @@ pub struct LocalNicCandidate {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetbootStartReq {
     pub bind_ip: String,
     pub http_port: u16,
@@ -2219,7 +2304,13 @@ pub struct NetbootStartReq {
     pub enable_mini_tftp: bool,
     #[serde(default)]
     pub live_iso_path: Option<String>,
+    /// ProxyDHCP MAC 白名单（非空时仅响应列表内目标裸机，防误刷机房无关主机）
+    #[serde(default)]
+    pub mac_whitelist: Vec<String>,
 }
+
+/// 兼容 v0.5.0 契约别名
+pub type NetbootConfig = NetbootStartReq;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetbootShareEntry {
@@ -2275,4 +2366,168 @@ pub struct NetbootStatus {
     pub recent_events: Vec<NetbootClientEvent>,
     #[serde(default)]
     pub warning: Option<String>,
+    #[serde(default)]
+    pub rx_dhcp_packets: u64,
+    #[serde(default)]
+    pub tx_dhcp_offers: u64,
+    #[serde(default)]
+    pub active_tftp_transfers: usize,
+    #[serde(default)]
+    pub token_http_base_url: Option<String>,
+}
+
+// ==================== v0.5.0: Encrypted Vault, Three-State TOFU, Preflight, Zero-SSH Bootstrap & Fast ISO ====================
+
+/// 结构化主机密钥突变错误前缀：`[HOSTKEY_MISMATCH]|{host}:{port}|{old_fp}|{new_fp}|{algo}`
+pub const HOSTKEY_MISMATCH_PREFIX: &str = "[HOSTKEY_MISMATCH]";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VaultStatus {
+    pub is_portable: bool,
+    pub vault_exists: bool,
+    pub unlocked: bool,
+    pub portable_key_ready: bool,
+    pub auto_lock_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KnownHostEntry {
+    pub host_port: String,
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+    pub first_seen: String,
+    pub last_seen: String,
+    #[serde(default)]
+    pub is_ephemeral_live: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostNicPreflight {
+    pub name: String,
+    pub description: String,
+    pub ipv4: String,
+    pub ipv6_link_local: String,
+    pub mac: String,
+    pub gateway: String,
+    pub network_category: String,
+    pub is_up: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostPreflightReport {
+    pub is_elevated_admin: bool,
+    pub webview2_version: String,
+    pub portable_mode: bool,
+    pub nics: Vec<HostNicPreflight>,
+    pub firewall_public_active: bool,
+    pub firewall_inbound_rule_present: bool,
+    pub firewall_fix_cmd: String,
+    pub port_conflicts: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn default_https_port() -> u16 {
+    443
+}
+
+fn default_winrm_port() -> u16 {
+    5985
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EsxiSoapBootstrapReq {
+    pub host: String,
+    #[serde(default = "default_https_port")]
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub enable_ssh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EsxiSoapBootstrapRes {
+    pub ok: bool,
+    pub ssh_running: bool,
+    pub restricted_free_license: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WinRmBootstrapReq {
+    pub host: String,
+    #[serde(default = "default_winrm_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub use_https: bool,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinRmBootstrapRes {
+    pub ok: bool,
+    pub ssh_ready: bool,
+    pub message: String,
+    pub manual_script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveIsoSlotConfig {
+    #[serde(default)]
+    pub root_password_sha512: Option<String>,
+    #[serde(default)]
+    pub root_password_plain: Option<String>,
+    #[serde(default)]
+    pub ssh_authorized_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    pub passive_vlan_sniff: bool,
+    #[serde(default)]
+    pub vlan_allowlist: Vec<u16>,
+    #[serde(default)]
+    pub console_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveIsoSlotPatchReq {
+    pub base_iso_path: String,
+    pub output_iso_path: String,
+    pub config: LiveIsoSlotConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveIsoSlotPatchRes {
+    pub output_path: String,
+    pub slot_offset: u64,
+    pub elapsed_ms: u64,
+    pub payload_sha256: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpxeHttpIsoBuildReq {
+    pub output_iso_path: String,
+    pub console_http_url: String,
+    #[serde(default)]
+    pub fallback_ipxe_script: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IpxeHttpIsoBuildRes {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateSaveResult {
+    pub template: InitTemplate,
+    #[serde(default)]
+    pub stripped_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetworkRollbackConfirmRes {
+    pub confirmed: bool,
+    pub message: String,
 }

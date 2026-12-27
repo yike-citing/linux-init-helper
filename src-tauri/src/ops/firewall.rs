@@ -3,7 +3,7 @@ use crate::models::{
     HostProbeInfo, ListeningPortEntry,
 };
 use crate::ops::shell_util::sh_quote;
-use crate::ssh::ActiveSshSession;
+use crate::ssh::{ActiveSshSession, CancelHandle, DEFAULT_EXEC_TIMEOUT_SECS};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1125,6 +1125,202 @@ fn resolve_target_backend(probe: &HostProbeInfo, req: &FirewallConfigReq) -> Str
     "none".to_string()
 }
 
+fn emit_fw_rollback_pre_snapshot(lines: &mut Vec<String>, backend: &str) {
+    let snap = match backend {
+        "ufw" => {
+            "mkdir -p /run/linux-init-fw-bak/ufw\n\
+cp -a /etc/ufw/* /run/linux-init-fw-bak/ufw/ 2>/dev/null || true\n\
+if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi 'Status: active'; then echo 1 > /run/linux-init-fw-bak/ufw_active; else echo 0 > /run/linux-init-fw-bak/ufw_active; fi"
+        }
+        "firewalld" => {
+            "mkdir -p /run/linux-init-fw-bak/firewalld\n\
+cp -a /etc/firewalld/* /run/linux-init-fw-bak/firewalld/ 2>/dev/null || true\n\
+if (command -v systemctl >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1) || pgrep -x firewalld >/dev/null 2>&1; then echo 1 > /run/linux-init-fw-bak/fwd_active; else echo 0 > /run/linux-init-fw-bak/fwd_active; fi"
+        }
+        "fw4/uci" => "[ -f /etc/config/firewall ] && cp -a /etc/config/firewall /run/linux-init-fw-bak/uci_firewall || true",
+        "nftables" => {
+            "if nft list table inet linux_init_fw >/dev/null 2>&1; then\n\
+  echo 1 > /run/linux-init-fw-bak/nft_had_table\n\
+  nft list table inet linux_init_fw > /run/linux-init-fw-bak/linux_init_fw.nft 2>/dev/null || true\n\
+else\n\
+  echo 0 > /run/linux-init-fw-bak/nft_had_table\n\
+fi\n\
+[ -f /etc/nftables.d/99-linux-init-fw.nft ] && cp -a /etc/nftables.d/99-linux-init-fw.nft /run/linux-init-fw-bak/99-linux-init-fw.nft || true\n\
+[ -f /etc/nftables.conf ] && cp -a /etc/nftables.conf /run/linux-init-fw-bak/nftables.conf || true"
+        }
+        "iptables" => {
+            "command -v iptables-save >/dev/null 2>&1 && iptables-save > /run/linux-init-fw-bak/iptables.v4 2>/dev/null || true\n\
+command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /run/linux-init-fw-bak/ip6tables.v6 2>/dev/null || true\n\
+for _pf in /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/sysconfig/iptables /etc/sysconfig/ip6tables; do\n\
+  if [ -f \"$_pf\" ]; then\n\
+    mkdir -p \"/run/linux-init-fw-bak/persist$(dirname \"$_pf\")\"\n\
+    cp -a \"$_pf\" \"/run/linux-init-fw-bak/persist$_pf\" 2>/dev/null || true\n\
+  fi\n\
+done"
+        }
+        "SuSEfirewall2" => "[ -f /etc/sysconfig/SuSEfirewall2 ] && cp -a /etc/sysconfig/SuSEfirewall2 /run/linux-init-fw-bak/SuSEfirewall2 || true",
+        _ => "true",
+    };
+    lines.push(format!(
+        r#"if [ -f /run/linux-init-fw-watchdog.pid ]; then
+  OLD_FWD=$(cat /run/linux-init-fw-watchdog.pid 2>/dev/null || true)
+  [ -n "$OLD_FWD" ] && kill "$OLD_FWD" 2>/dev/null || true
+  rm -f /run/linux-init-fw-watchdog.pid
+fi
+rm -f /run/linux-init-confirm.ok
+rm -rf /run/linux-init-fw-bak
+mkdir -p /run/linux-init-fw-bak
+{snap}"#,
+        snap = snap
+    ));
+}
+
+fn emit_fw_rollback_watchdog(lines: &mut Vec<String>, backend: &str, timeout_secs: u32) {
+    if timeout_secs == 0 {
+        return;
+    }
+    let restore = match backend {
+        "ufw" => {
+            "cp -a /run/linux-init-fw-bak/ufw/* /etc/ufw/ 2>/dev/null || true\n\
+if [ \"$(cat /run/linux-init-fw-bak/ufw_active 2>/dev/null || echo 0)\" = \"1\" ]; then\n\
+  ufw --force enable >/dev/null 2>&1 || true\n\
+  ufw reload >/dev/null 2>&1 || true\n\
+else\n\
+  ufw disable >/dev/null 2>&1 || true\n\
+fi"
+        }
+        "firewalld" => {
+            "cp -a /run/linux-init-fw-bak/firewalld/* /etc/firewalld/ 2>/dev/null || true\n\
+if [ \"$(cat /run/linux-init-fw-bak/fwd_active 2>/dev/null || echo 0)\" = \"1\" ]; then\n\
+  firewall-cmd --reload >/dev/null 2>&1 || systemctl restart firewalld >/dev/null 2>&1 || true\n\
+else\n\
+  systemctl stop firewalld >/dev/null 2>&1 || true\n\
+fi"
+        }
+        "fw4/uci" => {
+            "[ -f /run/linux-init-fw-bak/uci_firewall ] && cp -a /run/linux-init-fw-bak/uci_firewall /etc/config/firewall\n\
+/etc/init.d/firewall reload >/dev/null 2>&1 || /etc/init.d/firewall restart >/dev/null 2>&1 || true"
+        }
+        "nftables" => {
+            "nft delete table inet linux_init_fw 2>/dev/null || true\n\
+if [ \"$(cat /run/linux-init-fw-bak/nft_had_table 2>/dev/null || echo 0)\" = \"1\" ] && [ -f /run/linux-init-fw-bak/linux_init_fw.nft ]; then\n\
+  nft -f /run/linux-init-fw-bak/linux_init_fw.nft 2>/dev/null || true\n\
+fi\n\
+if [ -f /run/linux-init-fw-bak/99-linux-init-fw.nft ]; then cp -a /run/linux-init-fw-bak/99-linux-init-fw.nft /etc/nftables.d/99-linux-init-fw.nft; else rm -f /etc/nftables.d/99-linux-init-fw.nft; fi\n\
+[ -f /run/linux-init-fw-bak/nftables.conf ] && cp -a /run/linux-init-fw-bak/nftables.conf /etc/nftables.conf || true"
+        }
+        "iptables" => {
+            "if [ -s /run/linux-init-fw-bak/iptables.v4 ] && command -v iptables-restore >/dev/null 2>&1; then\n\
+  iptables-restore < /run/linux-init-fw-bak/iptables.v4 2>/dev/null || true\n\
+elif command -v iptables >/dev/null 2>&1; then\n\
+  iptables -P INPUT ACCEPT 2>/dev/null || true\n\
+  iptables -P FORWARD ACCEPT 2>/dev/null || true\n\
+  iptables -P OUTPUT ACCEPT 2>/dev/null || true\n\
+  iptables -F INPUT 2>/dev/null || true\n\
+  iptables -F OUTPUT 2>/dev/null || true\n\
+fi\n\
+if [ -s /run/linux-init-fw-bak/ip6tables.v6 ] && command -v ip6tables-restore >/dev/null 2>&1; then\n\
+  ip6tables-restore < /run/linux-init-fw-bak/ip6tables.v6 2>/dev/null || true\n\
+elif command -v ip6tables >/dev/null 2>&1; then\n\
+  ip6tables -P INPUT ACCEPT 2>/dev/null || true\n\
+  ip6tables -P FORWARD ACCEPT 2>/dev/null || true\n\
+  ip6tables -P OUTPUT ACCEPT 2>/dev/null || true\n\
+  ip6tables -F INPUT 2>/dev/null || true\n\
+  ip6tables -F OUTPUT 2>/dev/null || true\n\
+fi\n\
+for _pf in /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/sysconfig/iptables /etc/sysconfig/ip6tables; do\n\
+  if [ -f \"/run/linux-init-fw-bak/persist$_pf\" ]; then\n\
+    cp -a \"/run/linux-init-fw-bak/persist$_pf\" \"$_pf\" 2>/dev/null || true\n\
+  fi\n\
+done\n\
+if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true; fi"
+        }
+        "SuSEfirewall2" => {
+            "[ -f /run/linux-init-fw-bak/SuSEfirewall2 ] && cp -a /run/linux-init-fw-bak/SuSEfirewall2 /etc/sysconfig/SuSEfirewall2\n\
+(rcSuSEfirewall2 restart || systemctl restart SuSEfirewall2) >/dev/null 2>&1 || true"
+        }
+        _ => "true",
+    };
+
+    lines.push(format!(
+        r#"cat << 'LINIT_FW_WD_EOF' > /tmp/linux-init-fw-watchdog.sh
+#!/bin/sh
+echo $$ > /run/linux-init-fw-watchdog.pid
+CONFIRMED=0
+ELAPSED=0
+while [ "$ELAPSED" -lt {secs} ]; do
+  if [ -f /run/linux-init-confirm.ok ]; then
+    CONFIRMED=1
+    break
+  fi
+  sleep 1
+  ELAPSED=$((ELAPSED + 1))
+done
+if [ "$CONFIRMED" = "1" ]; then
+  rm -rf /run/linux-init-fw-bak /run/linux-init-fw-watchdog.pid /tmp/linux-init-fw-watchdog.sh
+else
+  {restore}
+  logger -t linux-init-fw-watchdog "Unconfirmed after {secs}s, rolled back firewall ({backend})" 2>/dev/null || true
+  rm -rf /run/linux-init-fw-bak /run/linux-init-fw-watchdog.pid /tmp/linux-init-fw-watchdog.sh
+fi
+LINIT_FW_WD_EOF
+chmod 700 /tmp/linux-init-fw-watchdog.sh
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh /tmp/linux-init-fw-watchdog.sh </dev/null >/dev/null 2>&1 &
+elif command -v nohup >/dev/null 2>&1; then
+  nohup sh /tmp/linux-init-fw-watchdog.sh </dev/null >/dev/null 2>&1 &
+else
+  (trap '' HUP; sh /tmp/linux-init-fw-watchdog.sh) </dev/null >/dev/null 2>&1 &
+fi
+echo $! > /run/linux-init-fw-watchdog.pid
+echo '已启动 {secs}s 防火墙死人开关回滚看门狗：等待 /run/linux-init-confirm.ok，超时未确认将自动回滚原防火墙策略'"#,
+        secs = timeout_secs,
+        restore = restore,
+        backend = backend
+    ));
+}
+
+fn is_safe_uci_section(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("@rule[") {
+        if let Some(num) = rest.strip_suffix(']') {
+            return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
+        }
+        return false;
+    }
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_safe_ufw_raw_spec(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '<' | '>' | '(' | ')' | '\\'
+            )
+        })
+}
+
+fn is_safe_nft_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_safe_iptables_raw_spec(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '<' | '>' | '(' | ')' | '\\'
+            )
+        })
+}
+
 pub fn build_firewall_mgmt_script(
     probe: &HostProbeInfo,
     req: &FirewallConfigReq,
@@ -1260,15 +1456,15 @@ echo 'SuSEfirewall2 已关闭'"
         || probe.firewall_info.active
         || matches!(req.default_incoming_policy.as_str(), "deny" | "reject");
 
+    if req.rollback_timeout_secs > 0 {
+        emit_fw_rollback_pre_snapshot(&mut lines, &backend);
+    }
+
     match backend.as_str() {
         "ufw" => {
-            if need_ssh_guard {
-                lines.push(format!(
-                    "# 防锁死护栏：优先确保当前 SSH 端口 {p}/tcp 已放行\nufw allow {p}/tcp comment 'SSH-Protected' >/dev/null 2>&1 || ufw allow {p}/tcp",
-                    p = ssh_port
-                ));
-            }
-            // 删除按编号降序执行，避免前序删除导致后续编号偏移！
+            // 先按编号降序/规则 spec 执行删除，再补 SSH 防锁死护栏！
+            // 彻底杜绝先执行 `ufw allow` 导致既有规则编号整体偏移 +1 而误删相邻规则的致命 Bug！
+            // （受保护的 SSH 规则已在前置校验阶段拦截，绝不会被删）
             let mut num_dels: Vec<u32> = Vec::new();
             let mut add_dels: Vec<String> = Vec::new();
             for entry in &rules_to_remove {
@@ -1277,6 +1473,9 @@ echo 'SuSEfirewall2 已关闭'"
                         num_dels.push(n);
                     }
                 } else if entry.id.starts_with("ufw:add:") {
+                    if !is_safe_ufw_raw_spec(&entry.raw_spec) {
+                        return Err(format!("待删除 UFW 规则包含非法字符: {}", entry.raw_spec));
+                    }
                     add_dels.push(entry.raw_spec.clone());
                 }
             }
@@ -1287,6 +1486,13 @@ echo 'SuSEfirewall2 已关闭'"
             }
             for raw in add_dels {
                 lines.push(format!("ufw --force delete {} || true", raw));
+            }
+
+            if need_ssh_guard {
+                lines.push(format!(
+                    "# 防锁死护栏：删除旧规则后再补齐当前 SSH 端口 {p}/tcp 放行，避免规则序号偏移\nufw allow {p}/tcp comment 'SSH-Protected' >/dev/null 2>&1 || ufw allow {p}/tcp",
+                    p = ssh_port
+                ));
             }
 
             if matches!(req.default_incoming_policy.as_str(), "allow" | "deny" | "reject") {
@@ -1490,10 +1696,38 @@ fi",
                     p = ssh_port
                 ));
             }
+            // [Run-P1-8] OpenWrt uci delete 严格白名单校验 + sh_quote（按 @rule[N] 降序删除防下标偏移）
+            let mut uci_idx_dels: Vec<(u32, String)> = Vec::new();
+            let mut uci_named_dels: Vec<String> = Vec::new();
             for entry in &rules_to_remove {
-                if !entry.raw_spec.is_empty() {
-                    lines.push(format!("uci delete firewall.{} 2>/dev/null || true", entry.raw_spec));
+                let raw = entry.raw_spec.trim();
+                if raw.is_empty() {
+                    continue;
                 }
+                if !is_safe_uci_section(raw) {
+                    return Err(format!("安全拦截：待删除 OpenWrt UCI 防火墙节名称非法: '{}'", raw));
+                }
+                if let Some(num_s) = raw.strip_prefix("@rule[").and_then(|s| s.strip_suffix(']')) {
+                    if let Ok(idx) = num_s.parse::<u32>() {
+                        uci_idx_dels.push((idx, raw.to_string()));
+                        continue;
+                    }
+                }
+                uci_named_dels.push(raw.to_string());
+            }
+            uci_idx_dels.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            uci_idx_dels.dedup();
+            for (_, sec) in uci_idx_dels {
+                lines.push(format!(
+                    "uci delete {} 2>/dev/null || true",
+                    sh_quote(&format!("firewall.{}", sec))
+                ));
+            }
+            for sec in uci_named_dels {
+                lines.push(format!(
+                    "uci delete {} 2>/dev/null || true",
+                    sh_quote(&format!("firewall.{}", sec))
+                ));
             }
             if matches!(req.default_incoming_policy.as_str(), "allow" | "deny" | "reject") {
                 let uci_pol = match req.default_incoming_policy.as_str() {
@@ -1556,25 +1790,29 @@ echo 'OpenWrt 防火墙 (UCI/fw4) 已提交并重载'"
         }
 
         "nftables" => {
-            // 确保存在 inet filter input 基础表链
+            // 仅管理专属命名表 `table inet linux_init_fw`，绝不执行 `flush ruleset` 以免破坏 Docker / Kubernetes / CNI 表链！
             lines.push(
-                "if ! nft list table inet filter >/dev/null 2>&1; then\n\
-  nft add table inet filter\n\
-  nft 'add chain inet filter input { type filter hook input priority 0; policy accept; }'\n\
-  nft add rule inet filter input iif \"lo\" accept\n\
-  nft add rule inet filter input ct state established,related accept\n\
-fi"
-                .to_string(),
+                "nft add table inet linux_init_fw\n\
+nft 'add chain inet linux_init_fw input { type filter hook input priority 0; policy accept; }'\n\
+nft 'add chain inet linux_init_fw output { type filter hook output priority 0; policy accept; }'\n\
+nft list chain inet linux_init_fw input 2>/dev/null | grep -q 'iif \"lo\" accept' || nft insert rule inet linux_init_fw input iif \"lo\" accept\n\
+nft list chain inet linux_init_fw input 2>/dev/null | grep -q 'ct state established,related accept' || nft insert rule inet linux_init_fw input ct state established,related accept"
+                    .to_string(),
             );
             if need_ssh_guard {
                 lines.push(format!(
-                    "nft list chain inet filter input 2>/dev/null | grep -q 'tcp dport {p} accept' || nft insert rule inet filter input tcp dport {p} accept",
+                    "nft list chain inet linux_init_fw input 2>/dev/null | grep -q 'tcp dport {p} accept' || nft insert rule inet linux_init_fw input tcp dport {p} accept",
                     p = ssh_port
                 ));
             }
             for entry in &rules_to_remove {
                 let parts: Vec<&str> = entry.raw_spec.split_whitespace().collect();
-                if parts.len() == 4 {
+                if parts.len() == 4
+                    && is_safe_nft_token(parts[0])
+                    && is_safe_nft_token(parts[1])
+                    && is_safe_nft_token(parts[2])
+                    && parts[3].chars().all(|c| c.is_ascii_digit())
+                {
                     lines.push(format!(
                         "nft delete rule {} {} {} handle {} 2>/dev/null || true",
                         parts[0], parts[1], parts[2], parts[3]
@@ -1599,9 +1837,14 @@ fi"
                     format!("ip saddr {} ", src)
                 };
                 if proto == "icmp" {
+                    let icmp_expr = if src.contains(':') {
+                        "icmpv6 type echo-request"
+                    } else {
+                        "icmp type echo-request"
+                    };
                     lines.push(format!(
-                        "nft add rule inet filter {} {}icmp type echo-request {}",
-                        chain, src_clause, verdict
+                        "nft add rule inet linux_init_fw {} {}{} {}",
+                        chain, src_clause, icmp_expr, verdict
                     ));
                     continue;
                 }
@@ -1613,7 +1856,7 @@ fi"
                 };
                 for pr in protos {
                     lines.push(format!(
-                        "nft add rule inet filter {} {}{} dport {} {}",
+                        "nft add rule inet linux_init_fw {} {}{} dport {} {}",
                         chain, src_clause, pr, port_dash, verdict
                     ));
                 }
@@ -1625,16 +1868,33 @@ fi"
                     "drop"
                 };
                 lines.push(format!(
-                    "nft 'chain inet filter input {{ type filter hook input priority 0; policy {}; }}'",
+                    "nft 'chain inet linux_init_fw input {{ type filter hook input priority 0; policy {}; }}'",
                     np
                 ));
             }
-            // 持久化Ruleset
+            if matches!(req.default_outgoing_policy.as_str(), "allow" | "deny") {
+                let np = if req.default_outgoing_policy == "allow" {
+                    "accept"
+                } else {
+                    "drop"
+                };
+                lines.push(format!(
+                    "nft 'chain inet linux_init_fw output {{ type filter hook output priority 0; policy {}; }}'",
+                    np
+                ));
+            }
+            // 仅持久化专属表 `table inet linux_init_fw` 至 `/etc/nftables.d/99-linux-init-fw.nft`，绝不写 `flush ruleset`！
             lines.push(
-                "if [ -f /etc/nftables.conf ] || [ -d /etc ]; then\n\
-  [ -f /etc/nftables.conf ] && [ ! -f /etc/nftables.conf.initbackup.orig ] && cp -a /etc/nftables.conf /etc/nftables.conf.initbackup.orig || true\n\
-  printf '#!/usr/sbin/nft -f\\nflush ruleset\\n' > /etc/nftables.conf\n\
-  nft list ruleset >> /etc/nftables.conf 2>/dev/null || true\n\
+                "mkdir -p /etc/nftables.d\n\
+{\n\
+  printf 'table inet linux_init_fw\\ndelete table inet linux_init_fw\\n'\n\
+  nft list table inet linux_init_fw 2>/dev/null || true\n\
+} > /etc/nftables.d/99-linux-init-fw.nft\n\
+if [ -f /etc/nftables.conf ]; then\n\
+  [ ! -f /etc/nftables.conf.initbackup.orig ] && cp -a /etc/nftables.conf /etc/nftables.conf.initbackup.orig || true\n\
+  grep -Fq 'include \"/etc/nftables.d/*.nft\"' /etc/nftables.conf || printf '\\ninclude \"/etc/nftables.d/*.nft\"\\n' >> /etc/nftables.conf\n\
+elif [ -d /etc ]; then\n\
+  printf '#!/usr/sbin/nft -f\\ninclude \"/etc/nftables.d/*.nft\"\\n' > /etc/nftables.conf\n\
 fi"
                 .to_string(),
             );
@@ -1642,28 +1902,52 @@ fi"
                 lines.push(
                     "if command -v systemctl >/dev/null 2>&1; then systemctl enable --now nftables >/dev/null 2>&1 || true\n\
 elif command -v rc-update >/dev/null 2>&1; then rc-update add nftables default >/dev/null 2>&1 || true; fi\n\
-echo 'nftables 防火墙已启用并持久化'"
+echo 'nftables 专属表 (table inet linux_init_fw) 已启用并安全持久化'"
                         .to_string(),
                 );
             } else {
-                lines.push("echo 'nftables 规则已应用并持久化至 /etc/nftables.conf'".to_string());
+                lines.push(
+                    "echo 'nftables 专属表 (table inet linux_init_fw) 规则已应用并持久化至 /etc/nftables.d/99-linux-init-fw.nft'"
+                        .to_string(),
+                );
             }
         }
 
         "iptables" => {
             lines.push(
-                "iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT\n\
+                "IS_IPV6_SSH=0\n\
+case \"${SSH_CONNECTION:-}\" in\n\
+  *:*) IS_IPV6_SSH=1 ;;\n\
+esac\n\
+iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT\n\
 iptables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I INPUT 2 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I INPUT 2 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true"
                     .to_string(),
             );
             if need_ssh_guard {
                 lines.push(format!(
-                    "iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {p} -j ACCEPT",
+                    "iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {p} -j ACCEPT\n\
+# 若当前 SSH 通过 IPv6 接入（$SSH_CONNECTION 含 ':'）或 ip6tables 处于收紧态，同步对 ip6tables 注入防锁死护栏\n\
+if command -v ip6tables >/dev/null 2>&1; then\n\
+  if [ \"$IS_IPV6_SSH\" = \"1\" ] || ip6tables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)'; then\n\
+    ip6tables -C INPUT -i lo -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true\n\
+    ip6tables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || ip6tables -I INPUT 2 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true\n\
+    ip6tables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || true\n\
+  fi\n\
+fi",
+                    p = ssh_port
+                ));
+            } else {
+                lines.push(format!(
+                    "if [ \"$IS_IPV6_SSH\" = \"1\" ] && command -v ip6tables >/dev/null 2>&1; then\n\
+  ip6tables -C INPUT -i lo -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true\n\
+  ip6tables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || ip6tables -I INPUT 2 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true\n\
+  ip6tables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || true\n\
+fi",
                     p = ssh_port
                 ));
             }
             for entry in &rules_to_remove {
-                if !entry.raw_spec.is_empty() {
+                if !entry.raw_spec.is_empty() && is_safe_iptables_raw_spec(&entry.raw_spec) {
                     let chain = if entry.direction == "OUT" { "OUTPUT" } else { "INPUT" };
                     lines.push(format!("iptables -D {} {} 2>/dev/null || true", chain, entry.raw_spec));
                 }
@@ -1676,6 +1960,8 @@ iptables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/nu
                     _ => "DROP",
                 };
                 let src = validate_source_cidr(&spec.source)?;
+                let is_v6 = src.contains(':');
+                let ipt_bin = if is_v6 { "ip6tables" } else { "iptables" };
                 let src_arg = if src.is_empty() {
                     String::new()
                 } else {
@@ -1683,9 +1969,14 @@ iptables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/nu
                 };
                 let proto = spec.protocol.trim().to_ascii_lowercase();
                 if proto == "icmp" {
+                    let icmp_flag = if is_v6 {
+                        "-p ipv6-icmp --icmpv6-type echo-request"
+                    } else {
+                        "-p icmp --icmp-type echo-request"
+                    };
                     lines.push(format!(
-                        "iptables -A {} -p icmp --icmp-type echo-request{} -j {}",
-                        chain, src_arg, target
+                        "{} -A {} {}{} -j {}",
+                        ipt_bin, chain, icmp_flag, src_arg, target
                     ));
                     continue;
                 }
@@ -1697,8 +1988,8 @@ iptables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/nu
                 };
                 for pr in protos {
                     lines.push(format!(
-                        "iptables -A {} -p {} --dport {}{} -j {}",
-                        chain, pr, port_colon, src_arg, target
+                        "{} -A {} -p {} --dport {}{} -j {}",
+                        ipt_bin, chain, pr, port_colon, src_arg, target
                     ));
                 }
             }
@@ -1721,9 +2012,14 @@ iptables -C INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/nu
             lines.push(
                 "if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true\n\
 elif command -v service >/dev/null 2>&1 && service iptables save >/dev/null 2>&1; then true\n\
-elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then iptables-save > /etc/iptables/rules.v4 2>/dev/null || true\n\
-elif [ -d /etc/sysconfig ] && command -v iptables-save >/dev/null 2>&1; then iptables-save > /etc/sysconfig/iptables 2>/dev/null || true; fi\n\
-echo 'iptables 规则已应用并尝试持久化'"
+elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then\n\
+  iptables-save > /etc/iptables/rules.v4 2>/dev/null || true\n\
+  command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true\n\
+elif [ -d /etc/sysconfig ] && command -v iptables-save >/dev/null 2>&1; then\n\
+  iptables-save > /etc/sysconfig/iptables 2>/dev/null || true\n\
+  command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true\n\
+fi\n\
+echo 'iptables / ip6tables 规则已应用并尝试持久化'"
                     .to_string(),
             );
         }
@@ -1751,6 +2047,10 @@ echo 'SuSEfirewall2 配置已重载'"
         _ => {}
     }
 
+    if req.rollback_timeout_secs > 0 {
+        emit_fw_rollback_watchdog(&mut lines, &backend, req.rollback_timeout_secs);
+    }
+
     Ok(lines.join("\n"))
 }
 
@@ -1760,9 +2060,25 @@ pub async fn exec_firewall_mgmt(
     req: &FirewallConfigReq,
     app: Option<&tauri::AppHandle>,
 ) -> Result<()> {
+    exec_firewall_mgmt_with_cancel(session, probe, req, app, None).await
+}
+
+pub async fn exec_firewall_mgmt_with_cancel(
+    session: &ActiveSshSession,
+    probe: &HostProbeInfo,
+    req: &FirewallConfigReq,
+    app: Option<&tauri::AppHandle>,
+    cancel: Option<&CancelHandle>,
+) -> Result<()> {
     let script = build_firewall_mgmt_script(probe, req).map_err(anyhow::Error::msg)?;
     let out = session
-        .exec_privileged(&script, app, "防火墙管理")
+        .exec_privileged_with_cancel_timeout(
+            &script,
+            app,
+            "防火墙管理",
+            cancel,
+            DEFAULT_EXEC_TIMEOUT_SECS,
+        )
         .await
         .context("执行防火墙管理脚本失败")?;
     if out.exit_code != 0 {
@@ -1805,4 +2121,223 @@ pub async fn refresh_firewall_probe(
     updated.firewall_active = fw_info.active;
     updated.firewall_info = fw_info;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fw_probe(backend: &str, ssh_port: u16, rules: Vec<FirewallRuleEntry>) -> HostProbeInfo {
+        let mut p = crate::ops::probe::parse_probe_output(
+            "",
+            "10.0.0.10",
+            ssh_port,
+            "root",
+            true,
+            true,
+        )
+        .unwrap();
+        p.ssh_port = ssh_port;
+        p.firewall_type = backend.into();
+        p.firewall_active = true;
+        p.firewall_info = FirewallProbeInfo {
+            backend: backend.into(),
+            active: true,
+            enabled_on_boot: true,
+            default_incoming: "deny".into(),
+            default_outgoing: "allow".into(),
+            default_zone: String::new(),
+            available_zones: vec![],
+            rules,
+            listening_ports: vec![],
+        };
+        p
+    }
+
+    #[test]
+    fn test_ufw_delete_runs_before_ssh_guard_and_rollback_watchdog() {
+        let probe = make_fw_probe(
+            "ufw",
+            2222,
+            vec![
+                FirewallRuleEntry {
+                    id: "ufw:num:2".into(),
+                    backend: "ufw".into(),
+                    action: "ALLOW".into(),
+                    protocol: "tcp".into(),
+                    port_or_service: "80".into(),
+                    source: "Anywhere".into(),
+                    direction: "IN".into(),
+                    zone_or_chain: "ufw".into(),
+                    comment: String::new(),
+                    raw_spec: "2".into(),
+                    is_ssh_protected: false,
+                },
+                FirewallRuleEntry {
+                    id: "ufw:num:3".into(),
+                    backend: "ufw".into(),
+                    action: "ALLOW".into(),
+                    protocol: "tcp".into(),
+                    port_or_service: "443".into(),
+                    source: "Anywhere".into(),
+                    direction: "IN".into(),
+                    zone_or_chain: "ufw".into(),
+                    comment: String::new(),
+                    raw_spec: "3".into(),
+                    is_ssh_protected: false,
+                },
+            ],
+        );
+        let req = FirewallConfigReq {
+            service_action: "enable".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "deny".into(),
+            default_outgoing_policy: "allow".into(),
+            target_zone: String::new(),
+            add_rules: vec![],
+            remove_rule_ids: vec!["ufw:num:2".into(), "ufw:num:3".into()],
+            rollback_timeout_secs: 60,
+        };
+        let script = build_firewall_mgmt_script(&probe, &req).unwrap();
+        let pos3 = script.find("delete 3").unwrap();
+        let pos2 = script.find("delete 2").unwrap();
+        let pos_guard = script.find("ufw allow 2222/tcp").unwrap();
+        assert!(pos3 < pos2 && pos2 < pos_guard, "deletions must precede ssh guard to prevent index shift");
+        assert!(script.contains("/run/linux-init-fw-watchdog.pid"));
+        assert!(script.contains("/run/linux-init-confirm.ok"));
+    }
+
+    #[test]
+    fn test_nftables_uses_dedicated_table_without_flush_ruleset() {
+        let probe = make_fw_probe("nftables", 22, vec![]);
+        let req = FirewallConfigReq {
+            service_action: "enable".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "deny".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![FirewallRuleSpec {
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "8443".into(),
+                source: "10.0.0.0/8".into(),
+                direction: "in".into(),
+                zone: String::new(),
+                comment: String::new(),
+            }],
+            remove_rule_ids: vec![],
+            rollback_timeout_secs: 60,
+        };
+        let script = build_firewall_mgmt_script(&probe, &req).unwrap();
+        assert!(script.contains("table inet linux_init_fw"));
+        assert!(script.contains("nft add rule inet linux_init_fw input ip saddr 10.0.0.0/8 tcp dport 8443 accept"));
+        assert!(script.contains("/etc/nftables.d/99-linux-init-fw.nft"));
+        assert!(!script.contains("flush ruleset"), "must never flush ruleset and destroy Docker/K8s tables");
+    }
+
+    #[test]
+    fn test_iptables_protects_ipv6_ssh_and_routes_v6_source_to_ip6tables() {
+        let probe = make_fw_probe("iptables", 2222, vec![]);
+        let req = FirewallConfigReq {
+            service_action: "enable".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "deny".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![FirewallRuleSpec {
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "443".into(),
+                source: "2001:db8::/32".into(),
+                direction: "in".into(),
+                zone: String::new(),
+                comment: String::new(),
+            }],
+            remove_rule_ids: vec![],
+            rollback_timeout_secs: 60,
+        };
+        let script = build_firewall_mgmt_script(&probe, &req).unwrap();
+        assert!(script.contains("IS_IPV6_SSH=1"));
+        assert!(script.contains("ip6tables -I INPUT -p tcp --dport 2222 -j ACCEPT"));
+        assert!(script.contains("ip6tables -A INPUT -p tcp --dport 443 -s 2001:db8::/32 -j ACCEPT"));
+        assert!(script.contains("ip6tables-restore < /run/linux-init-fw-bak/ip6tables.v6"));
+        // [Run-P0-2] & [Run-P1-4] setsid 优先 + </dev/null + iptables 空表复位 ACCEPT + 还原持久化文件
+        assert!(script.contains("setsid sh /tmp/linux-init-fw-watchdog.sh </dev/null >/dev/null 2>&1 &"));
+        assert!(script.contains("iptables -P INPUT ACCEPT"));
+        assert!(script.contains("ip6tables -P INPUT ACCEPT"));
+        assert!(script.contains("/run/linux-init-fw-bak/persist"));
+    }
+
+    #[test]
+    fn test_openwrt_uci_delete_whitelist_and_quoting() {
+        let bad_probe = make_fw_probe(
+            "fw4/uci",
+            22,
+            vec![FirewallRuleEntry {
+                id: "uci:evil".into(),
+                backend: "fw4/uci".into(),
+                action: "ALLOW".into(),
+                protocol: "tcp".into(),
+                port_or_service: "8080".into(),
+                source: "Anywhere".into(),
+                direction: "IN".into(),
+                zone_or_chain: "wan".into(),
+                comment: String::new(),
+                raw_spec: "@rule[0]; rm -rf /".into(),
+                is_ssh_protected: false,
+            }],
+        );
+        let bad_req = FirewallConfigReq {
+            service_action: "keep".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "keep".into(),
+            default_outgoing_policy: "keep".into(),
+            target_zone: String::new(),
+            add_rules: vec![],
+            remove_rule_ids: vec!["uci:evil".into()],
+            rollback_timeout_secs: 0,
+        };
+        assert!(build_firewall_mgmt_script(&bad_probe, &bad_req).is_err());
+
+        let ok_probe = make_fw_probe(
+            "fw4/uci",
+            22,
+            vec![
+                FirewallRuleEntry {
+                    id: "uci:@rule[1]".into(),
+                    backend: "fw4/uci".into(),
+                    action: "ALLOW".into(),
+                    protocol: "tcp".into(),
+                    port_or_service: "8080".into(),
+                    source: "Anywhere".into(),
+                    direction: "IN".into(),
+                    zone_or_chain: "wan".into(),
+                    comment: String::new(),
+                    raw_spec: "@rule[1]".into(),
+                    is_ssh_protected: false,
+                },
+                FirewallRuleEntry {
+                    id: "uci:@rule[3]".into(),
+                    backend: "fw4/uci".into(),
+                    action: "ALLOW".into(),
+                    protocol: "tcp".into(),
+                    port_or_service: "8443".into(),
+                    source: "Anywhere".into(),
+                    direction: "IN".into(),
+                    zone_or_chain: "wan".into(),
+                    comment: String::new(),
+                    raw_spec: "@rule[3]".into(),
+                    is_ssh_protected: false,
+                },
+            ],
+        );
+        let ok_req = FirewallConfigReq {
+            remove_rule_ids: vec!["uci:@rule[1]".into(), "uci:@rule[3]".into()],
+            ..bad_req
+        };
+        let sh = build_firewall_mgmt_script(&ok_probe, &ok_req).unwrap();
+        let pos3 = sh.find("uci delete 'firewall.@rule[3]'").unwrap();
+        let pos1 = sh.find("uci delete 'firewall.@rule[1]'").unwrap();
+        assert!(pos3 < pos1, "UCI @rule[N] deletions must be descending");
+    }
 }

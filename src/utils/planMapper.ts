@@ -3,7 +3,6 @@ import type {
   EsxiInitPlan,
   FirewallRuleSpec,
   HostProbeInfo,
-  LogEventPayload,
   OsFamily,
   SshConnectionConfig,
   StepProgressPayload,
@@ -179,6 +178,7 @@ export interface HostFormState {
   ipGateway: string;
   ipDnsText: string;
   ipVlanId?: number;
+  ipRollbackTimeoutSecs: number;
 
   // ===== 容器 5: 克隆去重与 ARM SoC 专项 =====
   checkResetMachineId: boolean;
@@ -214,6 +214,7 @@ export interface HostFormState {
   fwTargetZone: string;
   fwAddRules: FirewallRuleSpec[];
   fwRemoveRuleIds: string[];
+  fwRollbackTimeoutSecs: number;
 
   // ===== 容器 9: 硬盘分区、格式化与挂载点管理 =====
   checkStorageMgmt: boolean;
@@ -270,7 +271,6 @@ export interface HostTabState {
   connectError: string | null;
   execStatus: "idle" | "running" | "success" | "error";
   progress: StepProgressPayload | null;
-  logs: LogEventPayload[];
   form: HostFormState;
 }
 
@@ -360,6 +360,7 @@ export function createDefaultFormState(
         ? primaryNic.dns.join(", ")
         : "223.5.5.5, 119.29.29.29",
     ipVlanId: undefined,
+    ipRollbackTimeoutSecs: 60,
 
     // 容器 5
     checkResetMachineId: false,
@@ -403,6 +404,7 @@ export function createDefaultFormState(
     fwTargetZone: probe?.firewall_info?.default_zone || "",
     fwAddRules: [],
     fwRemoveRuleIds: [],
+    fwRollbackTimeoutSecs: 60,
 
     checkStorageMgmt: false,
     storageAutoInstallTools: true,
@@ -507,7 +509,12 @@ export function applyProbeDefaultsToForm(
       probe.os_family === "windows"
         ? {
             ...prev.win,
-            computer_name: prev.win.computer_name || probe.hostname,
+            enable_computer_name:
+              prev.win.enable_computer_name || Boolean(prev.checkHostname && prev.newHostname.trim()),
+            computer_name:
+              prev.win.computer_name ||
+              (prev.checkHostname && prev.newHostname.trim()) ||
+              probe.hostname,
             workgroup:
               probe.windows_info && !probe.windows_info.is_domain_joined
                 ? probe.windows_info.workgroup_or_domain || "WORKGROUP"
@@ -516,6 +523,43 @@ export function applyProbeDefaultsToForm(
             rdp_port: probe.windows_info?.rdp_port || prev.win.rdp_port,
             rdp_nla_enabled: probe.windows_info?.rdp_nla_enabled ?? prev.win.rdp_nla_enabled,
             timezone: probe.timezone || prev.win.timezone,
+            enable_ip_change:
+              prev.win.enable_ip_change || Boolean(prev.checkIpConfig && prev.ipCidr.trim()),
+            ip_config: {
+              nic_name:
+                (prev.win.ip_config?.nic_name && prev.win.ip_config.nic_name !== "auto"
+                  ? prev.win.ip_config.nic_name
+                  : prev.ipNicName && prev.ipNicName !== "auto"
+                    ? prev.ipNicName
+                    : primaryNic?.name) || "auto",
+              mode:
+                prev.checkIpConfig && prev.ipCidr.trim()
+                  ? "static"
+                  : primaryNic?.is_dhcp
+                    ? "dhcp"
+                    : prev.win.ip_config?.mode || "static",
+              ipv4_cidr:
+                prev.win.ip_config?.ipv4_cidr ||
+                prev.ipCidr ||
+                primaryNic?.ipv4_cidr ||
+                "",
+              gateway:
+                prev.win.ip_config?.gateway ||
+                prev.ipGateway ||
+                primaryNic?.gateway ||
+                "",
+              dns_servers:
+                prev.win.ip_config?.dns_servers?.length
+                  ? prev.win.ip_config.dns_servers
+                  : primaryNic?.dns?.length
+                    ? primaryNic.dns
+                    : prev.ipDnsText
+                        .split(/[,;\s]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+              vlan_id: prev.win.ip_config?.vlan_id ?? prev.ipVlanId,
+              rollback_timeout_secs: prev.win.ip_config?.rollback_timeout_secs ?? 60,
+            },
             change_pwd: {
               username: prev.win.change_pwd?.username || probe.connected_user,
               new_password: prev.win.change_pwd?.new_password || "",
@@ -533,9 +577,46 @@ export function applyProbeDefaultsToForm(
       probe.os_family === "esxi"
         ? {
             ...prev.esxi,
-            fqdn_hostname: prev.esxi.fqdn_hostname || probe.hostname,
+            enable_hostname:
+              prev.esxi.enable_hostname || Boolean(prev.checkHostname && prev.newHostname.trim()),
+            fqdn_hostname:
+              prev.esxi.fqdn_hostname ||
+              (prev.checkHostname && prev.newHostname.trim()) ||
+              probe.hostname,
             mgmt_vmnic: probe.esxi_info?.vmnics?.[0]?.name || prev.esxi.mgmt_vmnic,
             acceptance_level: probe.esxi_info?.acceptance_level || prev.esxi.acceptance_level,
+            enable_ip_change:
+              prev.esxi.enable_ip_change || Boolean(prev.checkIpConfig && prev.ipCidr.trim()),
+            ip_config: {
+              nic_name: prev.esxi.ip_config?.nic_name || primaryNic?.name || "vmk0",
+              mode:
+                prev.checkIpConfig && prev.ipCidr.trim()
+                  ? "static"
+                  : primaryNic?.is_dhcp
+                    ? "dhcp"
+                    : prev.esxi.ip_config?.mode || "static",
+              ipv4_cidr:
+                prev.esxi.ip_config?.ipv4_cidr ||
+                prev.ipCidr ||
+                primaryNic?.ipv4_cidr ||
+                "",
+              gateway:
+                prev.esxi.ip_config?.gateway ||
+                prev.ipGateway ||
+                primaryNic?.gateway ||
+                "",
+              dns_servers:
+                prev.esxi.ip_config?.dns_servers?.length
+                  ? prev.esxi.ip_config.dns_servers
+                  : primaryNic?.dns?.length
+                    ? primaryNic.dns
+                    : prev.ipDnsText
+                        .split(/[,;\s]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+              vlan_id: prev.esxi.ip_config?.vlan_id ?? prev.ipVlanId,
+              rollback_timeout_secs: prev.esxi.ip_config?.rollback_timeout_secs ?? 60,
+            },
           }
         : prev.esxi,
   };
@@ -547,15 +628,80 @@ export function applyTemplateToFormState(
   probe: HostProbeInfo | null
 ): HostFormState {
   if (plan.target_os_family === "windows" && plan.windows_plan) {
+    const clonedWin = structuredClone(plan.windows_plan);
+    const curIp = current.win.ip_config;
+    const tplIp = clonedWin.ip_config;
+    if (tplIp) {
+      const hasNicOnHost =
+        tplIp.nic_name &&
+        tplIp.nic_name !== "auto" &&
+        probe?.nics.some((n) => n.name === tplIp.nic_name);
+      clonedWin.ip_config = {
+        ...curIp,
+        ...tplIp,
+        nic_name: hasNicOnHost ? tplIp.nic_name : curIp?.nic_name || tplIp.nic_name || "auto",
+        ipv4_cidr:
+          tplIp.mode === "static"
+            ? tplIp.ipv4_cidr?.trim() || curIp?.ipv4_cidr || ""
+            : undefined,
+        gateway:
+          tplIp.mode === "static"
+            ? tplIp.gateway?.trim() || curIp?.gateway || ""
+            : undefined,
+        dns_servers:
+          tplIp.dns_servers && tplIp.dns_servers.length > 0
+            ? tplIp.dns_servers
+            : curIp?.dns_servers || [],
+        vlan_id: tplIp.vlan_id,
+        rollback_timeout_secs:
+          tplIp.rollback_timeout_secs ?? curIp?.rollback_timeout_secs ?? 60,
+      };
+    }
+    if (clonedWin.firewall_mgmt) {
+      clonedWin.firewall_mgmt = {
+        ...clonedWin.firewall_mgmt,
+        rollback_timeout_secs:
+          clonedWin.firewall_mgmt.rollback_timeout_secs ??
+          current.win.firewall_mgmt?.rollback_timeout_secs ??
+          60,
+      };
+    }
     return {
       ...current,
-      win: { ...current.win, ...structuredClone(plan.windows_plan) },
+      win: { ...current.win, ...clonedWin },
     };
   }
   if (plan.target_os_family === "esxi" && plan.esxi_plan) {
+    const clonedEsxi = structuredClone(plan.esxi_plan);
+    const curIp = current.esxi.ip_config;
+    const tplIp = clonedEsxi.ip_config;
+    if (tplIp) {
+      clonedEsxi.ip_config = {
+        ...curIp,
+        ...tplIp,
+        nic_name: tplIp.nic_name || curIp?.nic_name || "vmk0",
+        ipv4_cidr:
+          tplIp.mode === "static"
+            ? tplIp.ipv4_cidr?.trim() || curIp?.ipv4_cidr || ""
+            : undefined,
+        gateway:
+          tplIp.mode === "static"
+            ? tplIp.gateway?.trim() || curIp?.gateway || ""
+            : undefined,
+        dns_servers:
+          tplIp.dns_servers && tplIp.dns_servers.length > 0
+            ? tplIp.dns_servers
+            : curIp?.dns_servers || [],
+        vlan_id: tplIp.vlan_id,
+        rollback_timeout_secs:
+          tplIp.rollback_timeout_secs ?? curIp?.rollback_timeout_secs ?? 60,
+      };
+    }
+    clonedEsxi.rollback_timeout_secs =
+      clonedEsxi.rollback_timeout_secs ?? current.esxi.rollback_timeout_secs ?? 60;
     return {
       ...current,
-      esxi: { ...current.esxi, ...structuredClone(plan.esxi_plan) },
+      esxi: { ...current.esxi, ...clonedEsxi },
     };
   }
   const next: HostFormState = { ...current };
@@ -576,6 +722,15 @@ export function applyTemplateToFormState(
     next.modifyNewUsername = plan.modify_user.new_username;
     next.modifyMoveHome = plan.modify_user.move_home;
     next.modifyRenameGroup = plan.modify_user.rename_group;
+    if (plan.modify_user.shell !== undefined) {
+      next.modifyShell = plan.modify_user.shell || "/bin/bash";
+    }
+    if (plan.modify_user.grant_sudo !== undefined) {
+      next.modifyGrantSudo = plan.modify_user.grant_sudo;
+    }
+    if (plan.modify_user.nopasswd_sudo !== undefined) {
+      next.modifyNopasswdSudo = plan.modify_user.nopasswd_sudo;
+    }
   }
   next.checkChangePwd =
     !!plan.enable_change_user_pwd || !!plan.enable_change_root_pwd;
@@ -592,7 +747,7 @@ export function applyTemplateToFormState(
     next.deleteRemoveHome = plan.delete_user.remove_home;
   }
 
-  // 容器 2
+  // 容器 2（完整恢复 local_ssh_alias 与三态密码/Root登录策略语义）
   next.checkSshKey = !!plan.enable_ssh_key;
   if (plan.ssh_key) {
     next.sshTargetUsername =
@@ -607,37 +762,39 @@ export function applyTemplateToFormState(
     next.sshOverwriteAuthKeys = plan.ssh_key.overwrite_authorized_keys;
     next.sshUploadPrivateKeyToRemote = plan.ssh_key.upload_private_key_to_remote;
     next.sshWriteLocalConfig = plan.ssh_key.write_local_ssh_config;
-    if (plan.ssh_key.disable_password_login) {
-      next.checkSshPasswordAuth = true;
-      next.passwordAuthAction = "no";
-    } else {
-      next.checkSshPasswordAuth = false;
+    if (plan.ssh_key.local_ssh_alias !== undefined) {
+      next.sshLocalAlias = plan.ssh_key.local_ssh_alias;
     }
-    if (
-      plan.ssh_key.permit_root_login === "prohibit-password" ||
-      plan.ssh_key.permit_root_login === "yes" ||
-      plan.ssh_key.permit_root_login === "no"
-    ) {
-      next.checkPermitRoot = true;
-      next.permitRootLogin = plan.ssh_key.permit_root_login;
-    } else {
-      next.checkPermitRoot = false;
-    }
-  } else if (plan.enable_sshd_policy_only) {
-    next.checkSshPasswordAuth =
-      plan.sshd_password_auth === "no" || plan.sshd_password_auth === "yes";
-    if (plan.sshd_password_auth === "no" || plan.sshd_password_auth === "yes") {
-      next.passwordAuthAction = plan.sshd_password_auth;
-    }
-    next.checkPermitRoot =
-      plan.sshd_permit_root === "prohibit-password" ||
-      plan.sshd_permit_root === "yes" ||
-      plan.sshd_permit_root === "no";
-    if (next.checkPermitRoot && plan.sshd_permit_root) {
-      next.permitRootLogin = plan.sshd_permit_root as "prohibit-password" | "yes" | "no";
-    }
+  }
+
+  // 三态 SSH 密码登录策略：优先读取显式三态字段 sshd_password_auth ("keep" | "no" | "yes")
+  if (plan.sshd_password_auth === "no" || plan.sshd_password_auth === "yes") {
+    next.checkSshPasswordAuth = true;
+    next.passwordAuthAction = plan.sshd_password_auth;
+  } else if (plan.enable_ssh_key && plan.ssh_key?.disable_password_login) {
+    // 兼容旧版模板（未写 sshd_password_auth 但勾选了 disable_password_login）
+    next.checkSshPasswordAuth = true;
+    next.passwordAuthAction = "no";
   } else {
     next.checkSshPasswordAuth = false;
+  }
+
+  // 三态 PermitRootLogin 策略
+  const rawPermitRoot =
+    plan.sshd_permit_root === "prohibit-password" ||
+    plan.sshd_permit_root === "yes" ||
+    plan.sshd_permit_root === "no"
+      ? plan.sshd_permit_root
+      : plan.enable_ssh_key &&
+          (plan.ssh_key?.permit_root_login === "prohibit-password" ||
+            plan.ssh_key?.permit_root_login === "yes" ||
+            plan.ssh_key?.permit_root_login === "no")
+        ? plan.ssh_key.permit_root_login
+        : undefined;
+  if (rawPermitRoot) {
+    next.checkPermitRoot = true;
+    next.permitRootLogin = rawPermitRoot;
+  } else {
     next.checkPermitRoot = false;
   }
 
@@ -651,7 +808,7 @@ export function applyTemplateToFormState(
     next.mirrorRefreshCache = plan.mirror.refresh_cache;
   }
 
-  // 容器 4
+  // 容器 4（完整恢复 DHCP / VLAN / DNS / 网卡 / 回滚策略，不因静态 IP 脱敏丢弃 DHCP/VLAN/DNS）
   next.checkHostname = !!plan.enable_hostname;
   if (plan.hostname?.new_hostname) {
     next.newHostname = plan.hostname.new_hostname;
@@ -667,13 +824,36 @@ export function applyTemplateToFormState(
   }
   next.checkIpConfig = !!plan.enable_ip_change;
   if (plan.ip_config) {
-    next.ipMode = plan.ip_config.mode;
-    if (plan.ip_config.ipv4_cidr) next.ipCidr = plan.ip_config.ipv4_cidr;
-    if (plan.ip_config.gateway) next.ipGateway = plan.ip_config.gateway;
-    if (plan.ip_config.dns_servers.length > 0) {
-      next.ipDnsText = plan.ip_config.dns_servers.join(", ");
+    next.ipMode = plan.ip_config.mode || current.ipMode;
+    if (plan.ip_config.nic_name) {
+      if (plan.ip_config.nic_name === "auto") {
+        next.ipNicName = "auto";
+        next.ipConnectionName = undefined;
+      } else {
+        const matchedNic = probe?.nics.find(
+          (n) => n.name === plan.ip_config!.nic_name
+        );
+        if (matchedNic) {
+          next.ipNicName = matchedNic.name;
+          next.ipConnectionName = matchedNic.connection_name || undefined;
+        }
+      }
+    }
+    if (plan.ip_config.ipv4_cidr && plan.ip_config.ipv4_cidr.trim()) {
+      next.ipCidr = plan.ip_config.ipv4_cidr;
+    }
+    if (plan.ip_config.gateway && plan.ip_config.gateway.trim()) {
+      next.ipGateway = plan.ip_config.gateway;
+    }
+    if (plan.ip_config.dns_servers) {
+      if (plan.ip_config.dns_servers.length > 0 || plan.enable_ip_change) {
+        next.ipDnsText = plan.ip_config.dns_servers.join(", ");
+      }
     }
     next.ipVlanId = plan.ip_config.vlan_id;
+    if (plan.ip_config.rollback_timeout_secs !== undefined) {
+      next.ipRollbackTimeoutSecs = plan.ip_config.rollback_timeout_secs;
+    }
   }
 
   // 容器 5
@@ -695,13 +875,18 @@ export function applyTemplateToFormState(
   if (bl) next.enableNtp = bl.enable_ntp;
   if (bl?.ntp_server) next.ntpServer = bl.ntp_server;
 
-  next.checkPackages = !!(
+  const hasPkgOps = !!(
     blOn &&
     (bl.packages.length > 0 || (bl.remove_packages?.length ?? 0) > 0)
   );
-  if (bl && bl.packages.length > 0) next.packages = bl.packages;
-  if (bl) {
-    next.removePackages = bl.remove_packages || [];
+  next.checkPackages = hasPkgOps;
+  if (hasPkgOps && bl) {
+    next.packages = [...bl.packages];
+    next.removePackages = [...(bl.remove_packages || [])];
+    next.purgePackageConfigs = bl.purge_package_configs ?? true;
+  } else if (bl) {
+    if (bl.packages.length > 0) next.packages = [...bl.packages];
+    next.removePackages = [...(bl.remove_packages || [])];
     next.purgePackageConfigs = bl.purge_package_configs ?? true;
   }
 
@@ -715,6 +900,9 @@ export function applyTemplateToFormState(
     next.fwTargetZone = plan.firewall_mgmt.target_zone || next.fwTargetZone;
     next.fwAddRules = plan.firewall_mgmt.add_rules || [];
     next.fwRemoveRuleIds = plan.firewall_mgmt.remove_rule_ids || [];
+    if (plan.firewall_mgmt.rollback_timeout_secs !== undefined) {
+      next.fwRollbackTimeoutSecs = plan.firewall_mgmt.rollback_timeout_secs;
+    }
     next.checkFirewall = false;
   } else if (
     blOn &&
@@ -837,10 +1025,132 @@ export function applyTemplateToFormState(
   return next;
 }
 
+export interface DestructiveDiskSummary {
+  targetDevice: string;
+  descriptions: string[];
+}
+
+export function findDestructiveDiskTasks(
+  plan: BatchInitPlan,
+  osFamily?: OsFamily
+): DestructiveDiskSummary | null {
+  const eco: OsFamily = osFamily || plan.target_os_family || "linux";
+
+  if (eco === "windows") {
+    const wp = plan.windows_plan;
+    if (!wp || !wp.enable_storage_mgmt || !wp.storage_tasks?.length) {
+      return null;
+    }
+    const destructive = wp.storage_tasks.filter(
+      (t) => t.op_type === "init_disk" || t.op_type === "format_volume"
+    );
+    if (destructive.length === 0) return null;
+    return {
+      targetDevice: `Disk ${destructive[0].disk_number}`,
+      descriptions: destructive.map(
+        (t) =>
+          `Disk ${t.disk_number} (${
+            t.op_type === "init_disk"
+              ? "GPT 整盘初始化"
+              : `格式化分区 P${t.partition_number ?? 1}`
+          } -> ${t.drive_letter || "?"}: ${t.fs_type})`
+      ),
+    };
+  }
+
+  if (eco === "esxi") {
+    const ep = plan.esxi_plan;
+    if (!ep || !ep.enable_storage_mgmt || !ep.datastore_tasks?.length) {
+      return null;
+    }
+    const destructive = ep.datastore_tasks.filter(
+      (t) => t.op_type === "create_vmfs6"
+    );
+    if (destructive.length === 0) return null;
+    return {
+      targetDevice: destructive[0].device_id || destructive[0].new_name,
+      descriptions: destructive.map(
+        (t) => `${t.device_id} -> 新建 VMFS-6 数据存储 ${t.new_name}`
+      ),
+    };
+  }
+
+  if (!plan.enable_storage_mgmt || !plan.storage_mgmt?.tasks?.length) {
+    return null;
+  }
+  const destructive = plan.storage_mgmt.tasks.filter(
+    (t) =>
+      t.op_type === "init_disk" ||
+      t.op_type === "wipe_disk" ||
+      (t.op_type === "mount_or_format_part" && t.format_before_mount)
+  );
+  if (destructive.length === 0) return null;
+  return {
+    targetDevice: destructive[0].device_path,
+    descriptions: destructive.map((t) =>
+      t.op_type === "wipe_disk"
+        ? `擦除磁盘签名 ${t.device_path}`
+        : t.op_type === "init_disk"
+          ? `整盘初始化分区并格式化 ${t.device_path}`
+          : `格式化分区 ${t.device_path} (${t.fstype || "auto"})`
+    ),
+  };
+}
+
 export function formStateToBatchPlan(
   form: HostFormState,
   targetOsFamily: OsFamily = "linux"
 ): BatchInitPlan {
+  if (targetOsFamily === "windows") {
+    return {
+      enable_clone_dedup: false,
+      enable_mirror: false,
+      enable_baseline: false,
+      enable_create_user: false,
+      enable_change_root_pwd: false,
+      enable_change_user_pwd: false,
+      enable_modify_user: false,
+      enable_delete_user: false,
+      enable_ssh_key: false,
+      ssh_key: undefined,
+      enable_sshd_policy_only: false,
+      enable_hostname: false,
+      enable_mdns: false,
+      enable_ip_change: false,
+      enable_boot_script: false,
+      enable_firewall_mgmt: false,
+      enable_storage_mgmt: false,
+      target_os_family: "windows",
+      windows_plan: form.win,
+      esxi_plan: undefined,
+    };
+  }
+
+  if (targetOsFamily === "esxi") {
+    return {
+      enable_clone_dedup: false,
+      enable_mirror: false,
+      enable_baseline: false,
+      enable_create_user: false,
+      enable_change_root_pwd: false,
+      enable_change_user_pwd: false,
+      enable_modify_user: false,
+      enable_delete_user: false,
+      enable_ssh_key: false,
+      ssh_key: undefined,
+      enable_sshd_policy_only: false,
+      enable_hostname: false,
+      enable_mdns: false,
+      enable_ip_change: false,
+      enable_boot_script: false,
+      enable_firewall_mgmt: false,
+      enable_storage_mgmt: false,
+      target_os_family: "esxi",
+      windows_plan: undefined,
+      esxi_plan: form.esxi,
+    };
+  }
+
   const enableClone =
     form.checkResetMachineId ||
     form.checkRegenSshHostKeys ||
@@ -948,21 +1258,23 @@ export function formStateToBatchPlan(
     },
 
     enable_ssh_key: form.checkSshKey,
-    ssh_key: {
-      target_username: form.sshTargetUsername,
-      auto_generate_key: form.sshAutoGenerateKey,
-      private_key_path: form.sshPrivateKeyPath,
-      passphrase: form.sshPassphrase || undefined,
-      generate_algorithm: form.sshGenerateAlgorithm,
-      generate_key_name: form.sshGenerateKeyName || undefined,
-      overwrite_authorized_keys: form.sshOverwriteAuthKeys,
-      upload_private_key_to_remote: form.sshUploadPrivateKeyToRemote,
-      write_local_ssh_config: form.sshWriteLocalConfig,
-      local_ssh_alias: form.sshLocalAlias || undefined,
-      disable_password_login:
-        form.checkSshPasswordAuth && form.passwordAuthAction === "no",
-      permit_root_login: form.checkPermitRoot ? form.permitRootLogin : "keep",
-    },
+    ssh_key: form.checkSshKey
+      ? {
+          target_username: form.sshTargetUsername,
+          auto_generate_key: form.sshAutoGenerateKey,
+          private_key_path: form.sshPrivateKeyPath,
+          passphrase: form.sshPassphrase || undefined,
+          generate_algorithm: form.sshGenerateAlgorithm,
+          generate_key_name: form.sshGenerateKeyName || undefined,
+          overwrite_authorized_keys: form.sshOverwriteAuthKeys,
+          upload_private_key_to_remote: form.sshUploadPrivateKeyToRemote,
+          write_local_ssh_config: form.sshWriteLocalConfig,
+          local_ssh_alias: form.sshLocalAlias || undefined,
+          disable_password_login:
+            form.checkSshPasswordAuth && form.passwordAuthAction === "no",
+          permit_root_login: form.checkPermitRoot ? form.permitRootLogin : "keep",
+        }
+      : undefined,
 
     enable_sshd_policy_only:
       !form.checkSshKey && (form.checkSshPasswordAuth || form.checkPermitRoot),
@@ -995,6 +1307,7 @@ export function formStateToBatchPlan(
       gateway: form.ipMode === "static" ? form.ipGateway : undefined,
       dns_servers: dnsServers,
       vlan_id: form.ipVlanId && form.ipVlanId >= 1 && form.ipVlanId <= 4094 ? form.ipVlanId : undefined,
+      rollback_timeout_secs: form.ipRollbackTimeoutSecs,
     },
 
     enable_boot_script: form.checkBootScript,
@@ -1027,6 +1340,7 @@ export function formStateToBatchPlan(
       target_zone: form.fwTargetZone,
       add_rules: form.fwAddRules,
       remove_rule_ids: form.fwRemoveRuleIds,
+      rollback_timeout_secs: form.fwRollbackTimeoutSecs,
     },
 
     enable_storage_mgmt: form.checkStorageMgmt && form.storageTasks.length > 0,
@@ -1035,9 +1349,9 @@ export function formStateToBatchPlan(
       tasks: form.storageTasks,
     },
 
-    target_os_family: targetOsFamily,
-    windows_plan: form.win,
-    esxi_plan: form.esxi,
+    target_os_family: "linux",
+    windows_plan: undefined,
+    esxi_plan: undefined,
   };
 }
 
@@ -1076,4 +1390,128 @@ export function countCheckedItems(
     form.checkBootScript,
   ];
   return flags.filter(Boolean).length;
+}
+
+export function summarizeKeptTemplateItems(
+  plan: BatchInitPlan,
+  osFamily: OsFamily = "linux"
+): string[] {
+  const kept: string[] = [];
+  if (osFamily === "windows" && plan.windows_plan) {
+    const wp = plan.windows_plan;
+    if (wp.enable_create_user && wp.create_user) {
+      kept.push(`创建本地用户 ${wp.create_user.username}（安全组: ${wp.create_user.groups.join(", ")}）`);
+    }
+    if (wp.enable_builtin_admin_policy) kept.push(`内置 Administrator 策略 (${wp.builtin_admin_action})`);
+    if (wp.enable_uac_policy) kept.push(`UAC 策略 (${wp.uac_mode})`);
+    if (wp.enable_ssh_key) kept.push(`OpenSSH 公钥免密 (${wp.ssh_key?.target_username || "Administrator"})`);
+    if (wp.enable_ssh_password_policy) kept.push(`SSH 密码策略 (${wp.ssh_password_auth})`);
+    if (wp.enable_ssh_default_shell) kept.push(`OpenSSH 默认 Shell (${wp.ssh_default_shell})`);
+    if (wp.enable_rdp_config) kept.push(`RDP 配置 (${wp.rdp_enabled ? `开启:${wp.rdp_port}` : "关闭"})`);
+    if (wp.enable_winrm_config) kept.push(`WinRM 远程管理 (${wp.winrm_enabled ? "开启" : "关闭"})`);
+    if (wp.enable_computer_name && wp.computer_name) kept.push(`计算机名 (${wp.computer_name})`);
+    if (wp.enable_workgroup && wp.workgroup) kept.push(`工作组 (${wp.workgroup})`);
+    if (wp.ip_config) {
+      const parts: string[] = [`模式=${wp.ip_config.mode}`];
+      if (wp.ip_config.vlan_id) parts.push(`VLAN=${wp.ip_config.vlan_id}`);
+      if (wp.ip_config.dns_servers?.length) parts.push(`DNS=${wp.ip_config.dns_servers.join(",")}`);
+      if (wp.enable_ip_change || wp.ip_config.vlan_id || wp.ip_config.dns_servers?.length) {
+        kept.push(`网络策略 (${parts.join(" · ")}${wp.enable_ip_change ? " · 已启用" : ""})`);
+      }
+    }
+    if (wp.enable_timezone_ntp) kept.push(`时区/NTP (${wp.timezone})`);
+    if (wp.enable_power_policy) kept.push("高性能电源与防休眠策略");
+    if (wp.enable_update_policy) kept.push(`Windows Update (${wp.windows_update_policy})`);
+    if (wp.enable_ui_tweaks) kept.push("运维界面体验优化");
+    if (wp.enable_features_mgmt) kept.push(`Windows 可选功能 (+${wp.enable_features.length} / -${wp.disable_features.length})`);
+    if (wp.enable_winget_mgmt) kept.push(`Winget 软件管理 (+${wp.install_packages.length} / -${wp.remove_packages.length})`);
+    if (wp.enable_firewall_mgmt) kept.push(`Defender 防火墙 (${wp.firewall_mgmt?.add_rules.length || 0} 条规则)`);
+    if (wp.enable_pagefile) kept.push(`虚拟内存 Pagefile (${wp.pagefile_mode})`);
+    if (wp.enable_scheduled_task && wp.scheduled_task) kept.push(`开机计划任务 (${wp.scheduled_task.name})`);
+    if (wp.enable_custom_ps_script) kept.push("自定义 PowerShell 后置脚本");
+    return kept;
+  }
+
+  if (osFamily === "esxi" && plan.esxi_plan) {
+    const ep = plan.esxi_plan;
+    if (ep.enable_create_account && ep.create_account) {
+      kept.push(`创建 ESXi 账户 ${ep.create_account.username} (${ep.create_account.role})`);
+    }
+    if (ep.relax_password_policy) kept.push("放宽 PAM 密码复杂度限制");
+    if (ep.enable_lockout_policy) kept.push(`锁定策略 (${ep.account_lock_failures}次/${ep.account_unlock_time_sec}s)`);
+    if (ep.enable_ssh_key) kept.push(`ESXi 持久化 SSH 公钥 (${ep.ssh_key?.target_username || "root"})`);
+    if (ep.enable_ssh_password_policy) kept.push(`SSH 密码策略 (${ep.ssh_password_auth})`);
+    if (ep.enable_services_policy) kept.push(`TSM-SSH 服务策略 (${ep.ssh_service_action})`);
+    if (ep.suppress_shell_warning) kept.push("抑制 Web UI SSH 黄色告警");
+    if (ep.enable_hostname && ep.fqdn_hostname) kept.push(`FQDN 主机名 (${ep.fqdn_hostname})`);
+    if (ep.enable_ntp) kept.push(`NTP 校时 (${ep.ntp_servers.join(", ")})`);
+    if (ep.enable_portgroups) kept.push(`vSwitch 端口组 (+${ep.add_portgroups.length})`);
+    if (ep.ip_config) {
+      const parts: string[] = [`模式=${ep.ip_config.mode}`];
+      if (ep.ip_config.vlan_id !== undefined) parts.push(`VLAN=${ep.ip_config.vlan_id}`);
+      if (ep.ip_config.dns_servers?.length) parts.push(`DNS=${ep.ip_config.dns_servers.join(",")}`);
+      if (ep.enable_ip_change || ep.ip_config.vlan_id !== undefined || ep.ip_config.dns_servers?.length) {
+        kept.push(`vmk0 管理网络策略 (${parts.join(" · ")}${ep.enable_ip_change ? " · 已启用" : ""})`);
+      }
+    }
+    if (ep.enable_firewall_mgmt) kept.push(`ESXi 防火墙 Rulesets (${ep.firewall_rulesets.length} 项)`);
+    if (ep.enable_acceptance_level) kept.push(`软件验收级别 (${ep.acceptance_level})`);
+    if (ep.enable_vib_ops) kept.push("VIB 驱动/组件管理");
+    if (ep.enable_local_sh && ep.local_sh) kept.push(`local.sh 持久化脚本 (${ep.local_sh.name})`);
+    return kept;
+  }
+
+  // Linux
+  if (plan.enable_create_user && plan.create_user) {
+    kept.push(`创建用户 ${plan.create_user.username} (shell=${plan.create_user.shell}, sudo=${plan.create_user.grant_sudo ? "是" : "否"})`);
+  }
+  if (plan.enable_modify_user && plan.modify_user) {
+    kept.push(`修改用户 ${plan.modify_user.old_username || "*"} (shell=${plan.modify_user.shell || "保持"}, sudo=${plan.modify_user.grant_sudo ? "是" : "否"})`);
+  }
+  if (plan.enable_delete_user && plan.delete_user) {
+    kept.push(`删除用户 ${plan.delete_user.username}`);
+  }
+  if (plan.enable_ssh_key && plan.ssh_key) {
+    kept.push(`SSH 公钥免密 (${plan.ssh_key.target_username}${plan.ssh_key.local_ssh_alias ? ` · 别名:${plan.ssh_key.local_ssh_alias}` : ""})`);
+  }
+  if (plan.sshd_password_auth === "no" || plan.sshd_password_auth === "yes") {
+    kept.push(`SSH 密码登录策略 (${plan.sshd_password_auth === "no" ? "关闭密码" : "允许密码"})`);
+  }
+  if (plan.sshd_permit_root && plan.sshd_permit_root !== "keep") {
+    kept.push(`Root SSH 策略 (${plan.sshd_permit_root})`);
+  }
+  if (plan.enable_mirror && plan.mirror) kept.push(`一键换源 (${plan.mirror.mirror_id})`);
+  if (plan.enable_hostname && plan.hostname) kept.push(`主机名配置 (${plan.hostname.new_hostname || "保留模板项"})`);
+  if (plan.enable_mdns && plan.mdns) kept.push(`mDNS (.local ${plan.mdns.enable ? "开启" : "停用"})`);
+  if (plan.ip_config) {
+    const parts: string[] = [`模式=${plan.ip_config.mode}`];
+    if (plan.ip_config.vlan_id) parts.push(`VLAN=${plan.ip_config.vlan_id}`);
+    if (plan.ip_config.dns_servers?.length) parts.push(`DNS=${plan.ip_config.dns_servers.join(",")}`);
+    if (plan.enable_ip_change || plan.ip_config.mode === "dhcp" || plan.ip_config.vlan_id) {
+      kept.push(`网络策略 (${parts.join(" · ")}${plan.enable_ip_change ? " · 已启用" : ""})`);
+    }
+  }
+  if (plan.enable_clone_dedup) kept.push("克隆部署去重 / 根分区扩容");
+  if (plan.enable_baseline && plan.baseline) {
+    const bl = plan.baseline;
+    if (bl.timezone || bl.enable_ntp) kept.push(`时区/NTP (${bl.timezone || "默认"})`);
+    if (bl.packages.length || bl.remove_packages?.length) {
+      kept.push(`软件包变更 (+${bl.packages.length} / -${bl.remove_packages?.length || 0})`);
+    }
+    if (bl.selinux_target && bl.selinux_target !== "keep") kept.push(`SELinux (${bl.selinux_target})`);
+    if (bl.swap_action && bl.swap_action !== "keep") kept.push(`Swap (${bl.swap_action})`);
+    if (bl.optimize_limits_nofile || bl.disable_sleep_suspend || bl.enable_bbr || bl.enable_ipv4_forward) {
+      kept.push("内核与防休眠调优");
+    }
+    if (bl.limit_journal_size) kept.push("限制 journal 日志 64MB");
+    if (bl.cpu_governor && bl.cpu_governor !== "keep") kept.push(`CPU 调频 (${bl.cpu_governor})`);
+    if (bl.custom_post_script?.trim()) kept.push("自定义后置 Shell 脚本");
+  }
+  if (plan.enable_firewall_mgmt && plan.firewall_mgmt) {
+    kept.push(`防火墙策略 (+${plan.firewall_mgmt.add_rules.length} 条规则 / -${plan.firewall_mgmt.remove_rule_ids.length} 条)`);
+  }
+  if (plan.enable_boot_script && plan.boot_script) {
+    kept.push(`开机自启脚本 (${plan.boot_script.name})`);
+  }
+  return kept;
 }

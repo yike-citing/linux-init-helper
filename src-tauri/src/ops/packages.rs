@@ -44,6 +44,10 @@ const CRITICAL_PROTECTED_PACKAGES: &[&str] = &[
 fn is_valid_pkg_name(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 128
+        && !p.starts_with('-')
+        && !p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.contains("..")
         && p.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.' | '/' | ':')
         })
@@ -124,13 +128,15 @@ pub fn validate_safe_uninstall_packages(remove_pkgs: &[String]) -> Result<(), St
             continue;
         }
         if !is_valid_pkg_name(p) {
-            return Err(format!("无效的卸载包名: {}", p));
+            return Err(format!("无效的卸载包名（禁止以 - 开头或含特殊字符）: {}", p));
         }
         let lower = p.to_lowercase();
         let short_name = lower.rsplit('/').next().unwrap_or(&lower);
         if CRITICAL_PROTECTED_PACKAGES
             .iter()
-            .any(|crit| *crit == lower || *crit == short_name || short_name.starts_with("linux-image-"))
+            .any(|crit| {
+                *crit == lower || *crit == short_name || short_name.starts_with("linux-image-")
+            })
         {
             return Err(format!(
                 "安全拦截：禁止卸载核心依赖包 '{}'（否则将导致 SSH 断连或系统无法启动！）",
@@ -141,7 +147,7 @@ pub fn validate_safe_uninstall_packages(remove_pkgs: &[String]) -> Result<(), St
     Ok(())
 }
 
-/// 生成跨 16 种包管理器的安装 + 卸载合并执行脚本
+/// 生成跨 16 种包管理器的安装 + 卸载合并执行脚本（禁止 `-` 开头包名 + `--` 隔断选项注入 + `autoremove` 避开关键基础包）
 pub fn build_package_ops_script(
     probe: &HostProbeInfo,
     install_pkgs: &[String],
@@ -157,7 +163,7 @@ pub fn build_package_ops_script(
             continue;
         }
         if !is_valid_pkg_name(p) {
-            return Err(format!("无效的安装包名: {}", p));
+            return Err(format!("无效的安装包名（禁止以 - 开头或含特殊字符）: {}", p));
         }
         let mapped = map_package_for_host(p, probe).to_string();
         if !clean_install.contains(&mapped) {
@@ -187,29 +193,41 @@ pub fn build_package_ops_script(
     ];
 
     let mgr = probe.pkg_manager.trim();
-    let inst_joined = clean_install.join(" ");
-    let rem_joined = clean_remove.join(" ");
+    let inst_joined = clean_install
+        .iter()
+        .map(|s| sh_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rem_quoted = clean_remove
+        .iter()
+        .map(|s| sh_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
 
     match mgr {
         "apt" => {
             if !clean_install.is_empty() {
                 lines.push(format!(
-                    "apt-get update\napt-get install -y {}",
+                    "apt-get update\napt-get install -y -- {}",
                     inst_joined
                 ));
             }
             if !clean_remove.is_empty() {
-                let mut parts = Vec::new();
-                for rp in &clean_remove {
-                    parts.push(sh_quote(rp));
-                }
-                let q_list = parts.join(" ");
                 let op = if purge_configs { "purge" } else { "remove" };
+                let safe_autoremove = if purge_configs {
+                    "  if apt-get -s autoremove 2>/dev/null | grep -Eq '^Remv (openssh-server|openssh-client|ssh|dropbear|systemd|systemd-sysv|init|sudo|bash|libc6|apt|dpkg|iproute2|netplan\\.io|network-manager|ifupdown|isc-dhcp-client|dhcpcd5|ufw|ca-certificates|linux-image-)'; then\n\
+    echo '警告: 检测到 apt-get autoremove 将波及核心基础包，已安全跳过自动清理'\n\
+  else\n\
+    apt-get autoremove -y\n\
+  fi"
+                } else {
+                    "  true"
+                };
                 lines.push(format!(
-                    "TO_REM=\"\"\nfor p in {ql}; do\n  if dpkg-query -W -f='${{Status}}' \"$p\" 2>/dev/null | grep -q 'install ok installed'; then TO_REM=\"$TO_REM $p\"; fi\ndone\nif [ -n \"$TO_REM\" ]; then\n  apt-get {op} -y $TO_REM\n  {auto_rm}\nelse\n  echo '所选待卸载软件包均未安装，已跳过'\nfi",
-                    ql = q_list,
+                    "TO_REM=\"\"\nfor p in {ql}; do\n  if dpkg-query -W -f='${{Status}}' \"$p\" 2>/dev/null | grep -q 'install ok installed'; then TO_REM=\"$TO_REM $p\"; fi\ndone\nif [ -n \"$TO_REM\" ]; then\n  apt-get {op} -y -- $TO_REM\n{auto_rm}\nelse\n  echo '所选待卸载软件包均未安装，已跳过'\nfi",
+                    ql = rem_quoted,
                     op = op,
-                    auto_rm = if purge_configs { "apt-get autoremove -y" } else { "true" }
+                    auto_rm = safe_autoremove
                 ));
             }
         }
@@ -222,13 +240,13 @@ pub fn build_package_ops_script(
                 "yum"
             };
             if !clean_install.is_empty() {
-                lines.push(format!("{cmd} install -y {inst}", cmd = cmd, inst = inst_joined));
+                lines.push(format!("{cmd} install -y -- {inst}", cmd = cmd, inst = inst_joined));
             }
             if !clean_remove.is_empty() {
                 let sub = if mgr == "tdnf" { "erase" } else { "remove" };
                 lines.push(format!(
-                    "for p in {rem}; do\n  if rpm -q \"$p\" >/dev/null 2>&1; then {cmd} {sub} -y \"$p\"; fi\ndone",
-                    rem = rem_joined,
+                    "for p in {rem}; do\n  if rpm -q -- \"$p\" >/dev/null 2>&1; then {cmd} {sub} -y -- \"$p\"; fi\ndone",
+                    rem = rem_quoted,
                     cmd = cmd,
                     sub = sub
                 ));
@@ -237,15 +255,15 @@ pub fn build_package_ops_script(
         "zypper" => {
             if !clean_install.is_empty() {
                 lines.push(format!(
-                    "zypper --non-interactive install -y {}",
+                    "zypper --non-interactive install -y -- {}",
                     inst_joined
                 ));
             }
             if !clean_remove.is_empty() {
                 let clean_deps = if purge_configs { "-u " } else { "" };
                 lines.push(format!(
-                    "for p in {rem}; do\n  if rpm -q \"$p\" >/dev/null 2>&1; then zypper --non-interactive remove {cd}-y \"$p\"; fi\ndone",
-                    rem = rem_joined,
+                    "for p in {rem}; do\n  if rpm -q -- \"$p\" >/dev/null 2>&1; then zypper --non-interactive remove {cd}-y -- \"$p\"; fi\ndone",
+                    rem = rem_quoted,
                     cd = clean_deps
                 ));
             }
@@ -253,53 +271,53 @@ pub fn build_package_ops_script(
         "pacman" => {
             if !clean_install.is_empty() {
                 lines.push(format!(
-                    "pacman -Sy --noconfirm --needed {}",
+                    "pacman -Sy --noconfirm --needed -- {}",
                     inst_joined
                 ));
             }
             if !clean_remove.is_empty() {
                 let flags = if purge_configs { "-Rns" } else { "-R" };
                 lines.push(format!(
-                    "for p in {rem}; do\n  if pacman -Qi \"$p\" >/dev/null 2>&1; then pacman {fl} --noconfirm \"$p\"; fi\ndone",
-                    rem = rem_joined,
+                    "for p in {rem}; do\n  if pacman -Qi -- \"$p\" >/dev/null 2>&1; then pacman {fl} --noconfirm -- \"$p\"; fi\ndone",
+                    rem = rem_quoted,
                     fl = flags
                 ));
             }
         }
         "apk" => {
             if !clean_install.is_empty() {
-                lines.push(format!("apk add --no-cache {}", inst_joined));
+                lines.push(format!("apk add --no-cache -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
                 let purge_f = if purge_configs { "--purge " } else { "" };
                 lines.push(format!(
-                    "for p in {rem}; do\n  if apk info -e \"$p\" >/dev/null 2>&1; then apk del {pf}\"$p\"; fi\ndone",
-                    rem = rem_joined,
+                    "for p in {rem}; do\n  if apk info -e -- \"$p\" >/dev/null 2>&1; then apk del {pf}-- \"$p\"; fi\ndone",
+                    rem = rem_quoted,
                     pf = purge_f
                 ));
             }
         }
         "xbps" => {
             if !clean_install.is_empty() {
-                lines.push(format!("xbps-install -Sy {}", inst_joined));
+                lines.push(format!("xbps-install -Sy -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
                 let rec = if purge_configs { "-Ry" } else { "-y" };
                 lines.push(format!(
-                    "for p in {rem}; do\n  if xbps-query \"$p\" >/dev/null 2>&1; then xbps-remove {rec} \"$p\"; fi\ndone",
-                    rem = rem_joined,
+                    "for p in {rem}; do\n  if xbps-query -- \"$p\" >/dev/null 2>&1; then xbps-remove {rec} -- \"$p\"; fi\ndone",
+                    rem = rem_quoted,
                     rec = rec
                 ));
             }
         }
         "emerge" => {
             if !clean_install.is_empty() {
-                lines.push(format!("emerge --ask=n --noreplace {}", inst_joined));
+                lines.push(format!("emerge --ask=n --noreplace -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
                 lines.push(format!(
-                    "emerge --ask=n --depclean {} || true",
-                    rem_joined
+                    "emerge --ask=n --depclean -- {} || true",
+                    rem_quoted
                 ));
             }
         }
@@ -311,58 +329,61 @@ pub fn build_package_ops_script(
                 let auto = if purge_configs { "--autoremove " } else { "" };
                 lines.push(format!(
                     "for p in {rem}; do opkg remove {ar}\"$p\" >/dev/null 2>&1 || true; done",
-                    rem = rem_joined,
+                    rem = rem_quoted,
                     ar = auto
                 ));
             }
         }
         "urpmi" => {
             if !clean_install.is_empty() {
-                lines.push(format!("urpmi --auto {}", inst_joined));
+                lines.push(format!("urpmi --auto -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
-                lines.push(format!("urpme --auto {} || true", rem_joined));
+                lines.push(format!("urpme --auto -- {} || true", rem_quoted));
             }
         }
         "eopkg" => {
             if !clean_install.is_empty() {
-                lines.push(format!("eopkg install -y {}", inst_joined));
+                lines.push(format!("eopkg install -y -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
-                lines.push(format!("eopkg remove -y {} || true", rem_joined));
+                lines.push(format!("eopkg remove -y -- {} || true", rem_quoted));
             }
         }
         "swupd" => {
             if !clean_install.is_empty() {
-                lines.push(format!("swupd bundle-add {}", inst_joined));
+                lines.push(format!("swupd bundle-add -- {}", inst_joined));
             }
             if !clean_remove.is_empty() {
-                lines.push(format!("swupd bundle-remove {} || true", rem_joined));
+                lines.push(format!("swupd bundle-remove -- {} || true", rem_quoted));
             }
         }
         "slapt-get" | "slackpkg" => {
             if !clean_install.is_empty() {
                 if mgr == "slapt-get" {
-                    lines.push(format!("slapt-get --update && slapt-get --install -y {}", inst_joined));
+                    lines.push(format!("slapt-get --update && slapt-get --install -y -- {}", inst_joined));
                 } else {
                     lines.push(format!("slackpkg -batch=on -default_answer=y install {} || true", inst_joined));
                 }
             }
             if !clean_remove.is_empty() {
                 if mgr == "slapt-get" {
-                    lines.push(format!("slapt-get --remove -y {} || true", rem_joined));
+                    lines.push(format!("slapt-get --remove -y -- {} || true", rem_quoted));
                 } else {
-                    lines.push(format!("slackpkg -batch=on -default_answer=y remove {} || true", rem_joined));
+                    lines.push(format!("slackpkg -batch=on -default_answer=y remove {} || true", rem_quoted));
                 }
             }
         }
         "nix" => {
             if !clean_install.is_empty() {
-                let attrs: Vec<String> = clean_install.iter().map(|p| format!("nixpkgs.{}", p)).collect();
-                lines.push(format!("nix-env -iA {}", attrs.join(" ")));
+                let attrs: Vec<String> = clean_install
+                    .iter()
+                    .map(|p| sh_quote(&format!("nixpkgs.{}", p)))
+                    .collect();
+                lines.push(format!("nix-env -iA -- {}", attrs.join(" ")));
             }
             if !clean_remove.is_empty() {
-                lines.push(format!("nix-env -e {} || true", rem_joined));
+                lines.push(format!("nix-env -e -- {} || true", rem_quoted));
             }
         }
         _ => {
@@ -411,7 +432,7 @@ pub async fn list_installed_packages(
         "head -n 500".to_string()
     } else {
         let kw_q = sh_quote(&kw);
-        format!("grep -Fi {kw} | head -n 500", kw = kw_q)
+        format!("grep -Fi -- {kw} | head -n 500", kw = kw_q)
     };
 
     let cmd = match probe.pkg_manager.as_str() {
@@ -482,4 +503,47 @@ pub async fn list_installed_packages(
         });
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_packages_reject_leading_dash_option_injection_and_protect_autoremove() {
+        let probe = crate::ops::probe::parse_probe_output(
+            "===SECTION:OS===\nID=ubuntu\n===SECTION:SOC_ENV===\nPKG_MGR=apt\n",
+            "10.0.0.1",
+            22,
+            "root",
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert!(build_package_ops_script(&probe, &["-oAPT::Update::Pre-Invoke::=id".into()], &[], false).is_err());
+        assert!(build_package_ops_script(&probe, &["--allow-unauthenticated".into()], &[], false).is_err());
+        assert!(validate_safe_uninstall_packages(&["-y".into()]).is_err());
+
+        let s = build_package_ops_script(&probe, &["htop".into()], &["snapd".into()], true).unwrap();
+        assert!(s.contains("apt-get install -y -- 'htop'"));
+        assert!(s.contains("apt-get purge -y -- $TO_REM"));
+        assert!(s.contains("apt-get -s autoremove"));
+        assert!(s.contains("openssh-server"));
+
+        // [Run-P1-8] opkg 与 slackpkg 不支持 -- 选项终止符（但仍强拒 '-' 开头包名）
+        let mut p_opkg = probe.clone();
+        p_opkg.pkg_manager = "opkg".into();
+        let s_opkg = build_package_ops_script(&p_opkg, &["htop".into()], &["nano".into()], false).unwrap();
+        assert!(s_opkg.contains("opkg install 'htop'"));
+        assert!(!s_opkg.contains("opkg install --"));
+        assert!(!s_opkg.contains("opkg remove --"));
+
+        let mut p_slack = probe;
+        p_slack.pkg_manager = "slackpkg".into();
+        let s_slack = build_package_ops_script(&p_slack, &["htop".into()], &["nano".into()], false).unwrap();
+        assert!(s_slack.contains("install 'htop'"));
+        assert!(!s_slack.contains("install --"));
+        assert!(!s_slack.contains("remove --"));
+    }
 }

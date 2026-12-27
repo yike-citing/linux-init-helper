@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -8,6 +8,7 @@ import {
   Divider,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Row,
   Select,
@@ -19,14 +20,18 @@ import {
 import {
   AppstoreOutlined,
   DeleteOutlined,
+  DownOutlined,
+  ExclamationCircleFilled,
   FolderOpenOutlined,
   GlobalOutlined,
   HddOutlined,
   KeyOutlined,
+  LockOutlined,
   OrderedListOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RightOutlined,
   SafetyCertificateOutlined,
   ToolOutlined,
   UserOutlined,
@@ -47,9 +52,11 @@ interface Props {
   plan: WindowsInitPlan;
   localKeys: LocalKeyFileCandidate[];
   localSshDir: string;
+  templateAppliedSeq?: number;
   onChange: (next: WindowsInitPlan) => void;
   onRefreshProbe: () => void;
   onProbeUpdated: (p: HostProbeInfo) => void;
+  onStartRollbackGuard?: (secs: number) => void;
 }
 
 const WIN_GROUPS = [
@@ -113,12 +120,36 @@ export const WindowsWorkspace: React.FC<Props> = ({
   plan,
   localKeys,
   localSshDir,
+  templateAppliedSeq = 0,
   onChange,
   onRefreshProbe,
   onProbeUpdated,
+  onStartRollbackGuard,
 }) => {
   const wi = probe.windows_info;
   const patch = (p: Partial<WindowsInitPlan>) => onChange({ ...plan, ...p });
+
+  // 重型 Day-2 容器默认折叠为单行摘要条，展开时按需懒加载
+  const [openFeatures, setOpenFeatures] = useState(false);
+  const [openFirewall, setOpenFirewall] = useState(false);
+  const [openStorage, setOpenStorage] = useState(false);
+  const [openTasks, setOpenTasks] = useState(false);
+
+  useEffect(() => {
+    if (templateAppliedSeq <= 0) return;
+    if (plan.enable_features_mgmt || plan.enable_winget_mgmt) {
+      setOpenFeatures(true);
+    }
+    if (plan.enable_firewall_mgmt) {
+      setOpenFirewall(true);
+    }
+    if ((plan.enable_storage_mgmt && plan.storage_tasks.length > 0) || plan.enable_pagefile) {
+      setOpenStorage(true);
+    }
+    if (plan.enable_scheduled_task) {
+      setOpenTasks(true);
+    }
+  }, [templateAppliedSeq]);
 
   // Firewall rule builder state
   const [fwPort, setFwPort] = useState("");
@@ -129,13 +160,33 @@ export const WindowsWorkspace: React.FC<Props> = ({
   const [fwBusy, setFwBusy] = useState(false);
 
   // Storage task builder state
+  const usableDataDisks = useMemo(
+    () => (wi?.disks || []).filter((d) => !d.is_boot && !d.is_system),
+    [wi?.disks]
+  );
+  const firstDataDiskNum = useMemo<number | undefined>(() => {
+    return usableDataDisks.length > 0 ? usableDataDisks[0].number : undefined;
+  }, [usableDataDisks]);
   const [stOp, setStOp] = useState<"init_disk" | "format_volume" | "change_letter">("init_disk");
-  const [stDiskNum, setStDiskNum] = useState<number>(1);
+  const [stDiskNum, setStDiskNum] = useState<number | undefined>(firstDataDiskNum);
   const [stPartNum, setStPartNum] = useState<number>(1);
   const [stFs, setStFs] = useState<"NTFS" | "ReFS" | "exFAT" | "FAT32">("NTFS");
   const [stLetter, setStLetter] = useState("D");
   const [stLabel, setStLabel] = useState("DATA");
   const [stBusy, setStBusy] = useState(false);
+  const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
+  const [wipeConfirmInput, setWipeConfirmInput] = useState("");
+
+  useEffect(() => {
+    if (wi && wi.disks.length > 0) {
+      if (
+        stDiskNum === undefined ||
+        !usableDataDisks.some((d) => d.number === stDiskNum)
+      ) {
+        setStDiskNum(firstDataDiskNum);
+      }
+    }
+  }, [wi, usableDataDisks, firstDataDiskNum, stDiskNum]);
 
   // Winget custom package
   const [customPkg, setCustomPkg] = useState("");
@@ -147,6 +198,7 @@ export const WindowsWorkspace: React.FC<Props> = ({
     icmp_ping_action: "keep" as const,
     add_rules: [],
     remove_rule_names: [],
+    rollback_timeout_secs: 60,
   };
 
   const addFwRule = (r: FirewallRuleSpec) => {
@@ -161,7 +213,20 @@ export const WindowsWorkspace: React.FC<Props> = ({
     try {
       const updated = await api.applyTabWinFirewallNow(tabId, fwCfg);
       onProbeUpdated(updated);
-      message.success("已立即应用 Windows Defender 防火墙策略");
+      patch({
+        enable_firewall_mgmt: false,
+        firewall_mgmt: {
+          ...fwCfg,
+          profile_action: "keep",
+          icmp_ping_action: "keep",
+          add_rules: [],
+          remove_rule_names: [],
+        },
+      });
+      if ((fwCfg.rollback_timeout_secs ?? 60) > 0 && onStartRollbackGuard) {
+        onStartRollbackGuard(fwCfg.rollback_timeout_secs ?? 60);
+      }
+      message.success("已立即应用 Windows Defender 防火墙策略并清空暂存队列");
     } catch (e) {
       message.error(String(e));
     } finally {
@@ -169,13 +234,28 @@ export const WindowsWorkspace: React.FC<Props> = ({
     }
   };
 
-  const handleApplyStorageNow = async () => {
+  const destructiveWinTasks = useMemo(
+    () =>
+      plan.storage_tasks.filter(
+        (t) => t.op_type === "init_disk" || t.op_type === "format_volume"
+      ),
+    [plan.storage_tasks]
+  );
+
+  const requiredWinConfirmTarget = useMemo(() => {
+    if (destructiveWinTasks.length === 0) return "";
+    return `Disk ${destructiveWinTasks[0].disk_number}`;
+  }, [destructiveWinTasks]);
+
+  const executeWinStorageNow = async () => {
     if (plan.storage_tasks.length === 0) return;
     setStBusy(true);
     try {
       const updated = await api.applyTabWinStorageNow(tabId, plan.storage_tasks);
       onProbeUpdated(updated);
       patch({ storage_tasks: [], enable_storage_mgmt: false });
+      setWipeConfirmOpen(false);
+      setWipeConfirmInput("");
       message.success("Windows 磁盘与盘符任务已执行完毕");
     } catch (e) {
       message.error(String(e));
@@ -184,7 +264,30 @@ export const WindowsWorkspace: React.FC<Props> = ({
     }
   };
 
+  const handleApplyStorageClick = () => {
+    if (plan.storage_tasks.length === 0) return;
+    if (destructiveWinTasks.length > 0) {
+      setWipeConfirmInput("");
+      setWipeConfirmOpen(true);
+    } else {
+      executeWinStorageNow();
+    }
+  };
+
   const handleAddWinStorageTask = () => {
+    if (stDiskNum === undefined || !Number.isInteger(stDiskNum)) {
+      message.warning("当前主机没有可用的非系统数据盘，无法加入磁盘任务队列");
+      return;
+    }
+    const matchedDisk = wi?.disks.find((d) => d.number === stDiskNum);
+    if (wi && wi.disks.length > 0 && !matchedDisk) {
+      message.error(`目标磁盘 Disk ${stDiskNum} 不存在`);
+      return;
+    }
+    if (matchedDisk && (matchedDisk.is_boot || matchedDisk.is_system)) {
+      message.error(`系统/引导盘硬锁：禁止对 Disk ${matchedDisk.number} (${matchedDisk.friendly_name}) 执行危险操作！`);
+      return;
+    }
     const task: WinStorageTaskSpec = {
       op_type: stOp,
       disk_number: stDiskNum,
@@ -843,6 +946,31 @@ export const WindowsWorkspace: React.FC<Props> = ({
                   </Col>
                 </>
               )}
+              {!isLiveInstallMode && (
+                <Col span={24}>
+                  <Space size={6}>
+                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      60s 死人开关自动回滚倒计时 (0=关闭):
+                    </Typography.Text>
+                    <InputNumber
+                      size="small"
+                      min={0}
+                      max={600}
+                      addonAfter="s"
+                      style={{ width: 92 }}
+                      value={ipCfg.rollback_timeout_secs ?? 60}
+                      onChange={(v) =>
+                        patch({
+                          ip_config: {
+                            ...ipCfg,
+                            rollback_timeout_secs: Number(v ?? 60),
+                          },
+                        })
+                      }
+                    />
+                  </Space>
+                </Col>
+              )}
             </Row>
           </Space>
         </Card>
@@ -1012,23 +1140,44 @@ export const WindowsWorkspace: React.FC<Props> = ({
         </Card>
       </Col>
 
-      {/* 容器 5：Windows 可选功能与 Winget 软件管理 */}
+      {/* 容器 5：Windows 可选功能与 Winget 软件管理（Day-2 默认折叠懒加载） */}
       <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openFeatures ? "day2-collapsed-body" : ""} ${
+            plan.enable_features_mgmt || plan.enable_winget_mgmt ? "day2-card-active" : ""
+          }`}
           title={
-            <Space>
+            <div
+              className="day2-card-title-trigger"
+              onClick={() => setOpenFeatures((v) => !v)}
+            >
+              {openFeatures ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <AppstoreOutlined style={{ color: "#1677ff" }} />
               <span>5. Windows 可选功能/角色与 Winget 软件管理</span>
-            </Space>
+              <Tag
+                color={plan.enable_features_mgmt || plan.enable_winget_mgmt ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_features_mgmt || plan.enable_winget_mgmt ? "已纳入执行" : "未启用"}
+              </Tag>
+              <Tag color={wi?.has_winget ? "success" : "gold"} style={{ margin: 0, fontSize: 11 }}>
+                Winget: {wi?.has_winget ? "就绪" : "未预装"}
+              </Tag>
+              {(plan.enable_features.length > 0 || plan.disable_features.length > 0 || plan.install_packages.length > 0 || plan.remove_packages.length > 0) && (
+                <Tag color={plan.enable_features_mgmt || plan.enable_winget_mgmt ? "blue" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                  功能+{plan.enable_features.length}/-{plan.disable_features.length} · 软件+{plan.install_packages.length}/-{plan.remove_packages.length}
+                </Tag>
+              )}
+            </div>
           }
           extra={
-            <Tag color={wi?.has_winget ? "success" : "gold"}>
-              Winget: {wi?.has_winget ? "就绪" : "未预装"}
-            </Tag>
+            <Button size="small" type="link" onClick={() => setOpenFeatures((v) => !v)}>
+              {openFeatures ? "折叠" : "展开配置"}
+            </Button>
           }
         >
+          {openFeatures && (
           <Row gutter={16}>
             <Col xs={24} lg={11}>
               <Checkbox
@@ -1205,28 +1354,43 @@ export const WindowsWorkspace: React.FC<Props> = ({
               </div>
             </Col>
           </Row>
+          )}
         </Card>
       </Col>
 
-      {/* 容器 6：Windows Defender 防火墙 */}
+      {/* 容器 6：Windows Defender 防火墙（Day-2 默认折叠懒加载） */}
       <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openFirewall ? "day2-collapsed-body" : ""} ${
+            plan.enable_firewall_mgmt ? "day2-card-active" : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenFirewall((v) => !v)}>
+              {openFirewall ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <SafetyCertificateOutlined style={{ color: "#1677ff" }} />
-              <span>6. Windows Defender 防火墙（三大 Profile · 端口规则 · 防 SSH/RDP 锁死）</span>
-            </Space>
-          }
-          extra={
-            <Space size={6}>
+              <span>6. Windows Defender 防火墙（三大 Profile · 端口规则 · 60s 死人开关回滚）</span>
+              <Tag
+                color={plan.enable_firewall_mgmt ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_firewall_mgmt ? "已纳入执行" : "未启用"}
+              </Tag>
               {wi?.firewall_profiles.map((fp) => (
-                <Tag key={fp.name} color={fp.enabled ? "success" : "warning"} style={{ margin: 0 }}>
+                <Tag key={fp.name} color={fp.enabled ? "success" : "warning"} style={{ margin: 0, fontSize: 11 }}>
                   {fp.name}: {fp.enabled ? "开" : "关"}
                 </Tag>
               ))}
-              {!isLiveInstallMode && (
+              {fwCfg.add_rules.length > 0 && (
+                <Tag color={plan.enable_firewall_mgmt ? "green" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                  +{fwCfg.add_rules.length}
+                </Tag>
+              )}
+            </div>
+          }
+          extra={
+            <Space size={6}>
+              {!isLiveInstallMode && openFirewall && (
                 <>
                   <Button size="small" icon={<ReloadOutlined />} onClick={onRefreshProbe}>
                     重读
@@ -1242,18 +1406,47 @@ export const WindowsWorkspace: React.FC<Props> = ({
                   </Button>
                 </>
               )}
+              <Button size="small" type="link" onClick={() => setOpenFirewall((v) => !v)}>
+                {openFirewall ? "折叠" : "展开配置"}
+              </Button>
             </Space>
           }
         >
+          {openFirewall && (
           <Row gutter={14}>
             <Col xs={24} lg={11}>
               <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                <Checkbox
-                  checked={plan.enable_firewall_mgmt}
-                  onChange={(e) => patch({ enable_firewall_mgmt: e.target.checked })}
-                >
-                  <Typography.Text strong>纳入初始化计划</Typography.Text>
-                </Checkbox>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <Checkbox
+                    checked={plan.enable_firewall_mgmt}
+                    onChange={(e) => patch({ enable_firewall_mgmt: e.target.checked })}
+                  >
+                    <Typography.Text strong>纳入初始化计划</Typography.Text>
+                  </Checkbox>
+                  {!isLiveInstallMode && (
+                    <Space size={4}>
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        死人开关回滚:
+                      </Typography.Text>
+                      <InputNumber
+                        size="small"
+                        min={0}
+                        max={600}
+                        addonAfter="s"
+                        style={{ width: 82 }}
+                        value={fwCfg.rollback_timeout_secs ?? 60}
+                        onChange={(v) =>
+                          patch({
+                            firewall_mgmt: {
+                              ...fwCfg,
+                              rollback_timeout_secs: Number(v ?? 60),
+                            },
+                          })
+                        }
+                      />
+                    </Space>
+                  )}
+                </div>
                 <Row gutter={6}>
                   <Col span={12}>
                     <Select
@@ -1436,37 +1629,72 @@ export const WindowsWorkspace: React.FC<Props> = ({
               </div>
             </Col>
           </Row>
+          )}
         </Card>
       </Col>
 
-      {/* 容器 7：磁盘分区、盘符 C:/D:、NTFS/ReFS 与 Pagefile */}
+      {/* 容器 7：磁盘分区、盘符 C:/D:、NTFS/ReFS 与 Pagefile（Day-2 默认折叠懒加载 + 强防呆） */}
       <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openStorage ? "day2-collapsed-body" : ""} ${
+            destructiveWinTasks.length > 0
+              ? "day2-card-danger"
+              : (plan.enable_storage_mgmt && plan.storage_tasks.length > 0) || plan.enable_pagefile
+                ? "day2-card-active"
+                : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenStorage((v) => !v)}>
+              {openStorage ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <HddOutlined style={{ color: "#1677ff" }} />
               <span>7. 磁盘分区、盘符分配 (C:~Z:)、NTFS/ReFS 与虚拟内存 Pagefile</span>
-            </Space>
+              <Tag
+                color={
+                  (plan.enable_storage_mgmt && plan.storage_tasks.length > 0) || plan.enable_pagefile
+                    ? "success"
+                    : "default"
+                }
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {(plan.enable_storage_mgmt && plan.storage_tasks.length > 0) || plan.enable_pagefile
+                  ? "已纳入执行"
+                  : "未启用"}
+              </Tag>
+              {wi && <Tag style={{ margin: 0, fontSize: 11 }}>磁盘: {wi.disks.length}</Tag>}
+              {plan.storage_tasks.length > 0 && (
+                <Tag color="warning" style={{ margin: 0, fontSize: 11 }}>待执行: {plan.storage_tasks.length}</Tag>
+              )}
+              {destructiveWinTasks.length > 0 && (
+                <Tag color="error" style={{ margin: 0, fontSize: 11, fontWeight: 600 }}>
+                  含高危抹盘任务
+                </Tag>
+              )}
+            </div>
           }
           extra={
-            !isLiveInstallMode ? (
-              <Button
-                size="small"
-                type="primary"
-                danger={plan.storage_tasks.length > 0}
-                loading={stBusy}
-                disabled={plan.storage_tasks.length === 0}
-                onClick={handleApplyStorageNow}
-              >
-                立即执行磁盘任务 ({plan.storage_tasks.length})
+            <Space size={6}>
+              {!isLiveInstallMode && openStorage ? (
+                <Button
+                  size="small"
+                  type="primary"
+                  danger={destructiveWinTasks.length > 0}
+                  loading={stBusy}
+                  disabled={plan.storage_tasks.length === 0}
+                  onClick={handleApplyStorageClick}
+                >
+                  立即执行磁盘任务 ({plan.storage_tasks.length})
+                </Button>
+              ) : isLiveInstallMode ? (
+                <Tag color="purple" style={{ margin: 0 }}>支持装机期 C:/D: 拆分</Tag>
+              ) : null}
+              <Button size="small" type="link" onClick={() => setOpenStorage((v) => !v)}>
+                {openStorage ? "折叠" : "展开配置"}
               </Button>
-            ) : (
-              <Tag color="purple">支持装机期 C:/D: 拆分</Tag>
-            )
+            </Space>
           }
         >
+          {openStorage && (
           <Row gutter={14}>
             <Col xs={24} lg={11}>
               <Space direction="vertical" size={8} style={{ width: "100%" }}>
@@ -1506,19 +1734,47 @@ export const WindowsWorkspace: React.FC<Props> = ({
                       ]}
                     />
                   </Col>
-                  <Col span={5}>
-                    <InputNumber
-                      size="small"
-                      min={0}
-                      max={64}
-                      addonBefore="Disk"
-                      style={{ width: "100%" }}
-                      value={stDiskNum}
-                      onChange={(v) => setStDiskNum(Number(v ?? 1))}
-                    />
+                  <Col span={7}>
+                    {wi && wi.disks.length > 0 ? (
+                      <Select
+                        size="small"
+                        style={{ width: "100%" }}
+                        placeholder={
+                          usableDataDisks.length === 0
+                            ? "无可用非系统数据盘"
+                            : "选择副数据盘"
+                        }
+                        value={stDiskNum}
+                        onChange={(v) => setStDiskNum(Number(v))}
+                        options={wi.disks.map((dk) => ({
+                          value: dk.number,
+                          disabled: dk.is_boot || dk.is_system,
+                          label: (
+                            <Space size={4}>
+                              {(dk.is_boot || dk.is_system) && <LockOutlined style={{ color: "#cf1322" }} />}
+                              <span>Disk {dk.number} ({fmtBytes(dk.size_bytes)})</span>
+                              {(dk.is_boot || dk.is_system) && <Tag color="red" style={{ margin: 0, fontSize: 10 }}>系统盘禁用</Tag>}
+                            </Space>
+                          ),
+                        }))}
+                      />
+                    ) : (
+                      <InputNumber
+                        size="small"
+                        min={1}
+                        max={64}
+                        addonBefore="Disk"
+                        placeholder="盘号"
+                        style={{ width: "100%" }}
+                        value={stDiskNum}
+                        onChange={(v) =>
+                          setStDiskNum(v !== null && v !== undefined ? Number(v) : undefined)
+                        }
+                      />
+                    )}
                   </Col>
                   {stOp !== "init_disk" && (
-                    <Col span={5}>
+                    <Col span={4}>
                       <InputNumber
                         size="small"
                         min={1}
@@ -1530,7 +1786,7 @@ export const WindowsWorkspace: React.FC<Props> = ({
                       />
                     </Col>
                   )}
-                  <Col span={5}>
+                  <Col span={4}>
                     <Select
                       size="small"
                       style={{ width: "100%" }}
@@ -1564,7 +1820,18 @@ export const WindowsWorkspace: React.FC<Props> = ({
                     />
                   </Col>
                   <Col span={8}>
-                    <Button size="small" block type="primary" ghost icon={<PlusOutlined />} onClick={handleAddWinStorageTask}>
+                    <Button
+                      size="small"
+                      block
+                      type="primary"
+                      ghost
+                      icon={<PlusOutlined />}
+                      disabled={
+                        stDiskNum === undefined ||
+                        (Boolean(wi && wi.disks.length > 0) && usableDataDisks.length === 0)
+                      }
+                      onClick={handleAddWinStorageTask}
+                    >
                       加入任务队列
                     </Button>
                   </Col>
@@ -1653,26 +1920,45 @@ export const WindowsWorkspace: React.FC<Props> = ({
               </div>
             </Col>
           </Row>
+          )}
         </Card>
       </Col>
 
-      {/* 容器 8：开机计划任务 (.ps1 / .bat) */}
+      {/* 容器 8：开机计划任务 (.ps1 / .bat)（Day-2 默认折叠懒加载） */}
       <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openTasks ? "day2-collapsed-body" : ""} ${
+            plan.enable_scheduled_task ? "day2-card-active" : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenTasks((v) => !v)}>
+              {openTasks ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <OrderedListOutlined style={{ color: "#1677ff" }} />
               <span>8. 开机计划任务部署 (Scheduled Tasks · .ps1 / .bat · SYSTEM 无登录后台启动)</span>
-            </Space>
+              <Tag
+                color={plan.enable_scheduled_task ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_scheduled_task ? "已纳入执行" : "未启用"}
+              </Tag>
+              {wi && <Tag style={{ margin: 0, fontSize: 11 }}>已预读: {wi.scheduled_tasks.length}</Tag>}
+            </div>
           }
           extra={
-            <Button size="small" icon={<FolderOpenOutlined />} onClick={handlePickScript}>
-              选择本地 .ps1 / .bat 脚本
-            </Button>
+            <Space size={6}>
+              {openTasks && (
+                <Button size="small" icon={<FolderOpenOutlined />} onClick={handlePickScript}>
+                  选择本地 .ps1 / .bat 脚本
+                </Button>
+              )}
+              <Button size="small" type="link" onClick={() => setOpenTasks((v) => !v)}>
+                {openTasks ? "折叠" : "展开配置"}
+              </Button>
+            </Space>
           }
         >
+          {openTasks && (
           <Row gutter={14}>
             <Col xs={24} lg={13}>
               <Checkbox
@@ -1806,8 +2092,69 @@ export const WindowsWorkspace: React.FC<Props> = ({
               </div>
             </Col>
           </Row>
+          )}
         </Card>
       </Col>
+
+      {/* 高危磁盘擦除/格式化：输入目标设备名二次强防呆弹窗 */}
+      <Modal
+        open={wipeConfirmOpen}
+        onCancel={() => !stBusy && setWipeConfirmOpen(false)}
+        closable={!stBusy}
+        maskClosable={false}
+        title={
+          <Space>
+            <ExclamationCircleFilled style={{ color: "#ef4444" }} />
+            <span style={{ color: "#cf1322", fontWeight: 700 }}>
+              高危抹盘/格式化二次确认（输入设备名解锁）
+            </span>
+          </Space>
+        }
+        footer={[
+          <Button key="cancel" disabled={stBusy} onClick={() => setWipeConfirmOpen(false)}>
+            取消操作
+          </Button>,
+          <Button
+            key="confirm"
+            type="primary"
+            danger
+            loading={stBusy}
+            disabled={wipeConfirmInput.trim() !== requiredWinConfirmTarget}
+            onClick={executeWinStorageNow}
+          >
+            确认永久擦除并执行 ({plan.storage_tasks.length} 项)
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+          <Alert
+            type="error"
+            showIcon
+            message="即将对目标 Windows 磁盘执行不可逆的初始化 / 格式化操作，磁盘上的全部现有数据将被永久销毁！"
+            description={
+              <div style={{ fontSize: 12 }}>
+                待执行高危任务：
+                {destructiveWinTasks.map((t, i) => (
+                  <div key={i}>
+                    • <strong>Disk {t.disk_number}</strong> ({t.op_type === "init_disk" ? "GPT 整盘初始化" : `格式化分区 P${t.partition_number}`}) → {t.drive_letter}: ({t.fs_type})
+                  </div>
+                ))}
+              </div>
+            }
+          />
+          <div>
+            <Typography.Text strong style={{ fontSize: 12.5 }}>
+              请输入目标设备名 <Typography.Text code>{requiredWinConfirmTarget}</Typography.Text> 以确认继续：
+            </Typography.Text>
+            <Input
+              style={{ marginTop: 6 }}
+              placeholder={`请输入 ${requiredWinConfirmTarget}`}
+              value={wipeConfirmInput}
+              onChange={(e) => setWipeConfirmInput(e.target.value)}
+            />
+          </div>
+        </Space>
+      </Modal>
     </Row>
   );
 };

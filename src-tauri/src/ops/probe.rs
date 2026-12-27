@@ -189,9 +189,13 @@ elif pgrep -x dhcpcd >/dev/null 2>&1; then
 fi
 HAS_NETPLAN=0
 NETPLAN_RENDERER=""
+NETPLAN_HAS_IFACES=0
 if command -v netplan >/dev/null 2>&1 && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
   HAS_NETPLAN=1
   NETPLAN_RENDERER=$(grep -h -E '^\s*renderer:' /etc/netplan/*.yaml 2>/dev/null | head -n1 | awk -F: '{print $2}' | tr -d ' "' || true)
+  if grep -Eq '^\s*(ethernets|vlans|bonds|bridges|wifis):' /etc/netplan/*.yaml 2>/dev/null; then
+    NETPLAN_HAS_IFACES=1
+  fi
 fi
 NM_MANAGED_COUNT=0
 if [ "$NM_ACTIVE" = "active" ] && command -v nmcli >/dev/null 2>&1; then
@@ -203,6 +207,7 @@ echo "SDN_ACTIVE=$SDN_ACTIVE"
 echo "RESOLVED_ACTIVE=$RESOLVED_ACTIVE"
 echo "HAS_NETPLAN=$HAS_NETPLAN"
 echo "NETPLAN_RENDERER=$NETPLAN_RENDERER"
+echo "NETPLAN_HAS_IFACES=$NETPLAN_HAS_IFACES"
 echo "DHCPCD_ACTIVE=$DHCPCD_ACTIVE"
 [ -f /etc/config/network ] && command -v uci >/dev/null 2>&1 && echo "HAS_UCI=1" || echo "HAS_UCI=0"
 [ -d /etc/sysconfig/network-scripts ] && ls /etc/sysconfig/network-scripts/ifcfg-* >/dev/null 2>&1 && echo "HAS_IFCFG=1" || echo "HAS_IFCFG=0"
@@ -299,15 +304,50 @@ else
   SSHD_T=$(sshd -T 2>/dev/null || true)
   if [ -n "$SSHD_T" ]; then
     echo "SSH_PORT=$(echo "$SSHD_T" | awk '/^port / {print $2; exit}')"
-    echo "SSH_PASS=$(echo "$SSHD_T" | awk '/^passwordauthentication / {print $2; exit}')"
+    SSH_P_PW=$(echo "$SSHD_T" | awk '/^passwordauthentication / {print tolower($2); exit}')
+    SSH_P_KBD=$(echo "$SSHD_T" | awk '/^kbdinteractiveauthentication / {print tolower($2); exit}')
+    SSH_P_CR=$(echo "$SSHD_T" | awk '/^challengeresponseauthentication / {print tolower($2); exit}')
+    if [ "${SSH_P_PW:-yes}" = "no" ] && [ "${SSH_P_KBD:-no}" = "no" ] && [ "${SSH_P_CR:-no}" = "no" ]; then
+      echo "SSH_PASS=no"
+    else
+      echo "SSH_PASS=yes"
+    fi
     echo "SSH_PUB=$(echo "$SSHD_T" | awk '/^pubkeyauthentication / {print $2; exit}')"
     echo "SSH_ROOT=$(echo "$SSHD_T" | awk '/^permitrootlogin / {print $2; exit}')"
   else
-    SSH_PASS_CFG=$(grep -Eh '^\s*PasswordAuthentication\s+' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | head -n1 | awk '{print tolower($2)}' || true)
-    SSH_ROOT_CFG=$(grep -Eh '^\s*PermitRootLogin\s+' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | head -n1 | awk '{print tolower($2)}' || true)
-    SSH_PORT_CFG=$(grep -Eh '^\s*Port\s+' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | head -n1 | awk '{print $2}' || true)
+    _sshd_cfg_get() {
+      _key="$1"
+      for _f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do
+        [ -f "$_f" ] || continue
+        _val=$(awk -v k="$_key" '
+          {
+            lo = tolower($0)
+            if (lo ~ /^[[:space:]]*match([[:space:]]|=)/) exit
+            if (lo ~ ("^[[:space:]]*" k "([[:space:]]|=)+")) {
+              sub(/^[[:space:]]*[^[:space:]=]+([[:space:]]|=)+/, "", lo)
+              sub(/[[:space:]].*$/, "", lo)
+              print lo
+              exit
+            }
+          }
+        ' "$_f" 2>/dev/null || true)
+        if [ -n "$_val" ]; then
+          printf '%s\n' "$_val"
+          return 0
+        fi
+      done
+    }
+    SSH_PASS_CFG=$(_sshd_cfg_get passwordauthentication)
+    SSH_KBD_CFG=$(_sshd_cfg_get kbdinteractiveauthentication)
+    SSH_CR_CFG=$(_sshd_cfg_get challengeresponseauthentication)
+    SSH_ROOT_CFG=$(_sshd_cfg_get permitrootlogin)
+    SSH_PORT_CFG=$(_sshd_cfg_get port)
     echo "SSH_PORT=${SSH_PORT_CFG:-22}"
-    echo "SSH_PASS=${SSH_PASS_CFG:-yes}"
+    if [ "${SSH_PASS_CFG:-yes}" = "no" ] && [ "${SSH_KBD_CFG:-no}" = "no" ] && [ "${SSH_CR_CFG:-no}" = "no" ]; then
+      echo "SSH_PASS=no"
+    else
+      echo "SSH_PASS=yes"
+    fi
     echo "SSH_PUB=yes"
     echo "SSH_ROOT=${SSH_ROOT_CFG:-prohibit-password}"
   fi
@@ -1009,8 +1049,17 @@ pub fn parse_probe_output(
         .map(|v| v == "active")
         .unwrap_or(false);
 
+    let netplan_has_ifaces = netmgr
+        .get("NETPLAN_HAS_IFACES")
+        .map(|v| v == "1")
+        .unwrap_or(!netplan_renderer.eq_ignore_ascii_case("NetworkManager"));
+    let netplan_delegates_all_to_nm =
+        netplan_renderer.eq_ignore_ascii_case("NetworkManager") && !netplan_has_ifaces;
+
     let network_manager = if has_uci || is_openwrt {
         NetworkManagerKind::Uci
+    } else if has_netplan && !netplan_delegates_all_to_nm {
+        NetworkManagerKind::Netplan
     } else if nm_active && nm_managed > 0 {
         NetworkManagerKind::Nmcli
     } else if has_netplan {
@@ -1413,4 +1462,20 @@ pub fn parse_probe_output(
         windows_info: None,
         esxi_info: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_probe_sshd_config_parser_uses_posix_tolower_per_file_no_gnu_ignorecase() {
+        assert!(
+            !PROBE_SCRIPT.contains("IGNORECASE=1"),
+            "BusyBox/mawk 不支持 GNU gawk 专有 IGNORECASE=1"
+        );
+        assert!(PROBE_SCRIPT.contains("_sshd_cfg_get()"));
+        assert!(PROBE_SCRIPT.contains("lo = tolower($0)"));
+        assert!(PROBE_SCRIPT.contains("for _f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do"));
+    }
 }

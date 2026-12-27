@@ -2157,8 +2157,9 @@ checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linux-init-tool"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -2166,8 +2167,9 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "hex",
+ "hmac",
  "keyring",
- "rand",
+ "pbkdf2",
  "rand_core",
  "russh",
  "serde",
@@ -2180,6 +2182,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

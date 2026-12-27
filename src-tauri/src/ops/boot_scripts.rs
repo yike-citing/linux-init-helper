@@ -60,8 +60,90 @@ fn validate_install_target(target: &str, init_system: &str) -> Result<String, St
     Ok(t.to_string())
 }
 
+/// 严格校验 systemd/Init 工作目录：严禁 `\n`/`\r`/控制字符防 unit 指令注入
+pub fn validate_working_dir(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control() || c == '\n' || c == '\r' || c == '\0') {
+        return Err("工作目录严禁包含换行符或控制字符（防 systemd unit 注入）".to_string());
+    }
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    if !t.starts_with('/') {
+        return Err(format!("工作目录必须为绝对路径（以 / 开头）: '{}'", t));
+    }
+    if t.contains(['\'', '"', '`', '$', ';', '|', '&', '<', '>']) {
+        return Err(format!("工作目录包含非法 Shell/Unit 元字符: '{}'", t));
+    }
+    Ok(t.to_string())
+}
+
+/// 严格校验远端脚本绝对路径：防止换行/空白/Shell 元字符注入
+pub fn validate_remote_script_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("远端脚本部署路径严禁包含空白或控制字符".to_string());
+    }
+    let p = raw.trim();
+    if !p.starts_with('/') || p.len() > 256 || p.contains("..") {
+        return Err(format!("远端脚本部署路径必须为合法绝对路径: '{}'", p));
+    }
+    if !p
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "远端脚本部署路径仅允许字母、数字、/、_、-、.: '{}'",
+            p
+        ));
+    }
+    Ok(p.to_string())
+}
+
+/// 严格校验启动参数列表：严禁换行/控制字符及 Shell 命令拼接符，返回安全切分后的参数 token 列表
+pub fn validate_and_split_script_args(raw: &str) -> Result<Vec<String>, String> {
+    if raw.chars().any(|c| c.is_control() || c == '\n' || c == '\r' || c == '\0') {
+        return Err("脚本启动参数严禁包含换行符或控制字符".to_string());
+    }
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(Vec::new());
+    }
+    if t.contains(['`', ';', '|', '&', '<', '>', '\\']) || t.contains("$(") {
+        return Err(format!(
+            "脚本启动参数包含高危 Shell 注入元字符（`;` `|` `&` `` ` `` `$(` `<` `>` `\\`）: '{}'",
+            t
+        ));
+    }
+    let tokens: Vec<String> = t.split_whitespace().map(|s| s.to_string()).collect();
+    for tok in &tokens {
+        if tok.contains(['\'', '"', '$']) {
+            return Err(format!("脚本启动参数不允许未转义引号或变量展开: '{}'", tok));
+        }
+    }
+    Ok(tokens)
+}
+
+fn format_sh_exec(remote_path: &str, args: &[String]) -> String {
+    let mut parts = vec![sh_quote(remote_path)];
+    for a in args {
+        parts.push(sh_quote(a));
+    }
+    parts.join(" ")
+}
+
+fn format_systemd_exec(remote_path: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        remote_path.to_string()
+    } else {
+        format!("{} {}", remote_path, args.join(" "))
+    }
+}
+
 fn map_unit_to_openrc_dep(unit: &str) -> String {
-    let clean = unit.trim().trim_end_matches(".target").trim_end_matches(".service");
+    let clean = unit
+        .trim()
+        .trim_end_matches(".target")
+        .trim_end_matches(".service");
     match clean {
         "network" | "network-online" | "NetworkManager" | "systemd-networkd" => "net".to_string(),
         "local-fs" => "localmount".to_string(),
@@ -131,7 +213,7 @@ pub fn read_local_script(file_path: &str) -> Result<LocalScriptReadResult, Strin
     })
 }
 
-/// 根据目标系统 Init 类型（systemd / openrc / procd / sysvinit）生成开机脚本部署与启动编排脚本
+/// 根据目标系统 Init 类型（systemd / openrc / procd / runit / dinit / upstart / bsd_rc / sysvinit）生成开机脚本部署与启动编排脚本
 pub fn build_boot_script_deploy_script(
     probe: &HostProbeInfo,
     req: &BootScriptConfigReq,
@@ -167,8 +249,10 @@ pub fn build_boot_script_deploy_script(
         .replace('\r', "\n");
 
     let default_shebang = if probe.is_busybox
-        || matches!(probe.distro_family, crate::models::DistroFamily::Alpine | crate::models::DistroFamily::OpenWrt)
-    {
+        || matches!(
+            probe.distro_family,
+            crate::models::DistroFamily::Alpine | crate::models::DistroFamily::OpenWrt
+        ) {
         "#!/bin/sh"
     } else {
         "#!/usr/bin/env bash"
@@ -187,12 +271,21 @@ pub fn build_boot_script_deploy_script(
             format!("/usr/local/bin/{}.sh", clean_name)
         }
     } else {
-        let p = req.remote_script_path.trim().to_string();
-        if !p.starts_with('/') {
-            return Err("远端脚本部署路径必须为绝对路径（以 / 开头）".to_string());
-        }
-        p
+        validate_remote_script_path(&req.remote_script_path)?
     };
+
+    let working_dir_clean = match &req.working_dir {
+        Some(wd) => {
+            let clean = validate_working_dir(wd)?;
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        None => None,
+    };
+
+    let arg_tokens = validate_and_split_script_args(&req.script_args)?;
+    let args_joined_plain = arg_tokens.join(" ");
+    let exec_cmd_sh = format_sh_exec(&remote_path, &arg_tokens);
+    let exec_cmd_systemd = format_systemd_exec(&remote_path, &arg_tokens);
 
     let after_units = validate_unit_list(&req.after_units)?;
     let before_units = validate_unit_list(&req.before_units)?;
@@ -202,16 +295,15 @@ pub fn build_boot_script_deploy_script(
     let timeout_sec = req.timeout_sec.clamp(5, 86400);
     let is_daemon = req.run_type.trim() == "daemon";
     let timing_mode = req.timing_mode.trim();
-    let args_trimmed = req.script_args.trim();
-    let exec_cmd = if args_trimmed.is_empty() {
-        remote_path.clone()
-    } else {
-        format!("{} {}", remote_path, args_trimmed)
-    };
-    let desc = if req.description.trim().is_empty() {
+
+    let desc: String = if req.description.trim().is_empty() {
         format!("LinuxInitTool Custom Boot Script ({})", clean_name)
     } else {
-        req.description.trim().replace(['\n', '\r'], " ")
+        req.description
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
     };
 
     let script_b64 = B64.encode(normalized_body.as_bytes());
@@ -269,16 +361,13 @@ if command -v restorecon >/dev/null 2>&1; then restorecon {rp} >/dev/null 2>&1 |
                 unit_lines.push("RemainAfterExit=yes".to_string());
             }
             unit_lines.push(format!("User={}", run_user));
-            if let Some(wd) = &req.working_dir {
-                let wd_t = wd.trim();
-                if !wd_t.is_empty() {
-                    unit_lines.push(format!("WorkingDirectory={}", wd_t));
-                }
+            if let Some(ref wd_t) = working_dir_clean {
+                unit_lines.push(format!("WorkingDirectory={}", wd_t));
             }
             if timing_mode == "after_dep_delay" && delay_sec > 0 {
                 unit_lines.push(format!("ExecStartPre=/bin/sleep {}", delay_sec));
             }
-            unit_lines.push(format!("ExecStart={}", exec_cmd));
+            unit_lines.push(format!("ExecStart={}", exec_cmd_systemd));
             unit_lines.push(format!("TimeoutStartSec={}", timeout_sec));
             unit_lines.push("StandardOutput=journal".to_string());
             unit_lines.push("StandardError=journal".to_string());
@@ -365,18 +454,21 @@ systemctl enable {sn}",
             } else {
                 String::new()
             };
-            let bg_flag = if is_daemon || (!delay_prefix.is_empty() && timing_mode == "on_boot_timer") {
-                "command_background=\"yes\"\npidfile=\"/run/${RC_SVCNAME}.pid\"\n"
-            } else {
-                ""
-            };
+            let bg_flag =
+                if is_daemon || (!delay_prefix.is_empty() && timing_mode == "on_boot_timer") {
+                    "command_background=\"yes\"\npidfile=\"/run/${RC_SVCNAME}.pid\"\n"
+                } else {
+                    ""
+                };
             let cmd_body = if delay_prefix.is_empty() {
-                format!("command=\"{}\"\ncommand_args=\"{}\"", remote_path, args_trimmed)
+                format!(
+                    "command=\"{}\"\ncommand_args=\"{}\"",
+                    remote_path, args_joined_plain
+                )
             } else {
                 format!(
-                    "command=\"/bin/sh\"\ncommand_args=\"-c '{delay}{cmd}'\"",
-                    delay = delay_prefix,
-                    cmd = exec_cmd.replace('\'', "'\"'\"'")
+                    "command=\"/bin/sh\"\ncommand_args=\"-c {}\"",
+                    format!("{}exec {}", delay_prefix, exec_cmd_sh).replace('"', "\\\"")
                 )
             };
 
@@ -413,13 +505,11 @@ rc-update add {iname} {rl}",
             };
             let cmd_exec = if delay_sec > 0 && timing_mode != "immediate" {
                 format!(
-                    "    procd_set_param command /bin/sh -c \"sleep {} && exec {}\"",
-                    delay_sec, exec_cmd
+                    "    procd_set_param command /bin/sh -c {}",
+                    sh_quote(&format!("sleep {} && exec {}", delay_sec, exec_cmd_sh))
                 )
-            } else if args_trimmed.is_empty() {
-                format!("    procd_set_param command {}", remote_path)
             } else {
-                format!("    procd_set_param command {} {}", remote_path, args_trimmed)
+                format!("    procd_set_param command {}", exec_cmd_sh)
             };
 
             let procd_body = format!(
@@ -456,14 +546,14 @@ chmod 0755 {ip}\n\
                     "#!/bin/sh\n# ManagedBy=LinuxInitTool\n# {desc}\nexec 2>&1\n{sl}exec {cmd}\n",
                     desc = desc,
                     sl = sleep_line,
-                    cmd = exec_cmd
+                    cmd = exec_cmd_sh
                 )
             } else {
                 format!(
                     "#!/bin/sh\n# ManagedBy=LinuxInitTool\n# {desc}\nexec 2>&1\n{sl}{cmd}\npause 2>/dev/null || sleep 864000\n",
                     desc = desc,
                     sl = sleep_line,
-                    cmd = exec_cmd
+                    cmd = exec_cmd_sh
                 )
             };
             let b64 = B64.encode(run_body.as_bytes());
@@ -491,9 +581,9 @@ ln -sf {sd} \"$SV_BASE/{sn}\"\n\
             let unit_path = format!("/etc/dinit.d/{}", unit_name);
             let dinit_type = if is_daemon { "process" } else { "scripted" };
             let cmd_val = if delay_sec > 0 && timing_mode != "immediate" {
-                format!("/bin/sh -c \"sleep {} && exec {}\"", delay_sec, exec_cmd)
+                format!("/bin/sh -c \"sleep {} && exec {}\"", delay_sec, exec_cmd_systemd)
             } else {
-                exec_cmd.clone()
+                exec_cmd_systemd.clone()
             };
             let mut dlines = vec![
                 "# ManagedBy=LinuxInitTool".to_string(),
@@ -536,7 +626,7 @@ dinitctl enable {un}",
                 desc = desc.replace('"', "\\\""),
                 resp = respawn_line,
                 sl = sleep_line,
-                cmd = exec_cmd
+                cmd = exec_cmd_sh
             );
             let b64 = B64.encode(upstart_body.as_bytes());
             lines.push(format!(
@@ -544,7 +634,11 @@ dinitctl enable {un}",
                 b64 = b64,
                 jp = sh_quote(&job_path),
                 run_now = if req.run_immediately {
-                    format!("initctl restart {} || initctl start {}", sh_quote(&job_name), sh_quote(&job_name))
+                    format!(
+                        "initctl restart {} || initctl start {}",
+                        sh_quote(&job_name),
+                        sh_quote(&job_name)
+                    )
                 } else {
                     "true".to_string()
                 }
@@ -556,13 +650,13 @@ dinitctl enable {un}",
             let rc_path = format!("/etc/rc.d/{}", rc_name);
             let exec_line = if is_daemon || (delay_sec > 0 && timing_mode != "immediate") {
                 format!(
-                    "(sleep {}; exec {}) >/var/log/{}.log 2>&1 &",
+                    "(sleep {}; exec {}) </dev/null >/var/log/{}.log 2>&1 &",
                     if timing_mode == "immediate" { 0 } else { delay_sec },
-                    exec_cmd,
+                    exec_cmd_sh,
                     rc_name
                 )
             } else {
-                exec_cmd.clone()
+                exec_cmd_sh.clone()
             };
             let rc_body = format!(
                 "#!/bin/sh\n# ManagedBy=LinuxInitTool\ncase \"$1\" in\n  start)\n    {run}\n    ;;\n  stop)\n    pkill -f {rp} >/dev/null 2>&1 || true\n    ;;\n  restart)\n    $0 stop\n    $0 start\n    ;;\nesac\n",
@@ -590,7 +684,6 @@ fi\n{run_now}",
         }
 
         _ => {
-            // SysVinit (Debian 7 / CentOS 6) 或 Buildroot/BusyBox /etc/init.d/S<NN>*
             let init_name = format!("linux-init-{}", clean_name);
             let init_path = format!("/etc/init.d/{}", init_name);
             let rc_s_path = format!("/etc/init.d/S{:02}{}", prio, init_name);
@@ -601,17 +694,17 @@ fi\n{run_now}",
             };
             let exec_wrapped = if is_daemon || !sleep_prefix.is_empty() {
                 format!(
-                    "({sl}exec {cmd}) >/var/log/{inm}.log 2>&1 &",
+                    "({sl}exec {cmd}) </dev/null >/var/log/{inm}.log 2>&1 &",
                     sl = sleep_prefix,
-                    cmd = exec_cmd,
+                    cmd = exec_cmd_sh,
                     inm = init_name
                 )
             } else {
-                exec_cmd.clone()
+                exec_cmd_sh.clone()
             };
 
             let lsb_body = format!(
-                "#!/bin/sh\n# ManagedBy=LinuxInitTool\n### BEGIN INIT INFO\n# Provides:          {inm}\n# Required-Start:    $local_fs $network $remote_fs\n# Required-Stop:     $local_fs\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Short-Description: {desc}\n### END INIT INFO\n# chkconfig: 2345 {prio} 20\n\ncase \"$1\" in\n  start)\n    {run}\n    ;;\n  stop)\n    pkill -f {rp} >/dev/null 2>&1 || true\n    ;;\n  restart)\n    $0 stop\n    $0 start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\"\n    exit 1\n    ;;\nesac\nexit 0\n",
+                "#!/bin/sh\n# ManagedBy=LinuxInitTool\n### BEGIN INIT INFO\n# Provides:          {inm}\n# Required-Start:    $local_fs $network $remote_fs\n# Required-Stop:     $local_fs $network $remote_fs\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Short-Description: {desc}\n### END INIT INFO\n# chkconfig: 2345 {prio} 20\n\ncase \"$1\" in\n  start)\n    {run}\n    ;;\n  stop)\n    pkill -f {rp} >/dev/null 2>&1 || true\n    ;;\n  restart)\n    $0 stop\n    $0 start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\"\n    exit 1\n    ;;\nesac\nexit 0\n",
                 inm = init_name,
                 desc = desc,
                 prio = prio,
@@ -676,6 +769,7 @@ pub fn build_remove_boot_script(probe: &HostProbeInfo, unit_name: &str) -> Resul
     let base_name = trimmed
         .trim_end_matches(".service")
         .trim_end_matches(".timer")
+        .trim_start_matches("rc.linux-init-")
         .trim_start_matches("linux-init-boot-")
         .trim_start_matches("linux-init-");
     let clean = sanitize_boot_name(base_name)?;
@@ -824,4 +918,78 @@ pub async fn exec_remove_boot_script(
         .last()
         .unwrap_or("已卸载开机启动项")
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_boot_script_rejects_unit_and_shell_injection() {
+        // systemd unit injection via newline in working_dir
+        assert!(validate_working_dir("/opt/app\nExecStartPre=/bin/sh -c evil").is_err());
+        assert!(validate_working_dir("/opt/app\r\nUser=root").is_err());
+        assert!(validate_working_dir("relative/dir").is_err());
+        assert!(validate_working_dir("/opt/app").is_ok());
+
+        // remote_script_path injection
+        assert!(validate_remote_script_path("/usr/local/bin/a.sh;id").is_err());
+        assert!(validate_remote_script_path("/usr/local/bin/a b.sh").is_err());
+        assert!(validate_remote_script_path("/usr/local/bin/agent.sh").is_ok());
+
+        // script_args injection
+        assert!(validate_and_split_script_args("--port 8080; rm -rf /").is_err());
+        assert!(validate_and_split_script_args("$(whoami)").is_err());
+        assert!(validate_and_split_script_args("--flag\nExecStart=/bin/sh").is_err());
+        assert_eq!(
+            validate_and_split_script_args("--daemon --port=8080").unwrap(),
+            vec!["--daemon", "--port=8080"]
+        );
+    }
+
+    #[test]
+    fn test_boot_script_slackware_stdin_detach_and_rc_uninstall() {
+        let mut p = crate::ops::probe::parse_probe_output(
+            "",
+            "10.0.0.1",
+            22,
+            "root",
+            true,
+            true,
+        )
+        .unwrap();
+        p.init_system = "bsd_rc".into();
+        let req = BootScriptConfigReq {
+            name: "edge_agent".into(),
+            description: "Edge".into(),
+            local_script_path: None,
+            script_content: "echo hi\n".into(),
+            remote_script_path: "/usr/local/bin/edge_agent.sh".into(),
+            script_args: String::new(),
+            run_user: "root".into(),
+            working_dir: None,
+            run_type: "daemon".into(),
+            timing_mode: "immediate".into(),
+            delay_sec: 0,
+            install_target: String::new(),
+            sysv_priority: 95,
+            after_units: vec![],
+            before_units: vec![],
+            timeout_sec: 60,
+            run_immediately: false,
+        };
+        let deploy = build_boot_script_deploy_script(&p, &req).unwrap();
+        let b64_rc = deploy
+            .split("printf '%s' '")
+            .nth(2)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let rc_body = String::from_utf8(B64.decode(b64_rc).unwrap()).unwrap();
+        assert!(rc_body.contains("</dev/null >/var/log/rc.linux-init-edge_agent.log 2>&1 &"));
+
+        let rm_sh = build_remove_boot_script(&p, "rc.linux-init-edge_agent").unwrap();
+        assert!(rm_sh.contains("/etc/rc.d/rc.linux-init-edge_agent"));
+    }
 }

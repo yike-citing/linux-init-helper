@@ -8,6 +8,9 @@ pub fn build_create_user_script(req: &UserCreateReq, mask_secret: bool) -> Resul
     if req.password.is_empty() {
         return Err("请为新用户设置初始密码".to_string());
     }
+    if req.password.contains(['\n', '\r', '\0']) {
+        return Err("安全拦截：密码严禁包含换行符 (\\n/\\r) 或空字节 (\\0)，防止 chpasswd 注入！".to_string());
+    }
     let u_q = sh_quote(req.username.trim());
     let pwd_display = if mask_secret {
         sh_quote("********")
@@ -24,19 +27,40 @@ pub fn build_create_user_script(req: &UserCreateReq, mask_secret: bool) -> Resul
 
     let mut lines = Vec::new();
     lines.push("set -e".to_string());
+    // 幂等 Upsert：若用户已存在则就地更新 Shell/Home/密码/sudo 权限，不再 exit 1 中断重跑！
+    let home_dir_ensure = if req.create_home {
+        format!(
+            "  USER_HOME=$(awk -F: -v u={u} '$1==u {{print $6; exit}}' /etc/passwd)\n\
+  if [ -n \"$USER_HOME\" ] && [ ! -d \"$USER_HOME\" ]; then\n\
+    mkdir -p \"$USER_HOME\" && chown {u}:\"$(id -gn {u})\" \"$USER_HOME\"\n\
+  fi\n",
+            u = u_q
+        )
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "if id {u} >/dev/null 2>&1; then echo 'ERROR: 用户已存在' >&2; exit 1; fi",
-        u = u_q
-    ));
-    lines.push(format!(
-        "if command -v useradd >/dev/null 2>&1; then\n  useradd {hf} -s {sh} {u}\nelif command -v adduser >/dev/null 2>&1; then\n  adduser -D {ahf} -s {sh} {u} 2>/dev/null || adduser --disabled-password --gecos '' -s {sh} {u}\nelse\n  echo 'ERROR: 未找到 useradd 或 adduser 命令' >&2; exit 1\nfi",
+        "if id {u} >/dev/null 2>&1; then\n\
+  echo '提示: 用户已存在，执行幂等更新 (Shell / 密码 / 提权权限)...'\n\
+  if command -v usermod >/dev/null 2>&1; then usermod -s {sh} {u} >/dev/null 2>&1 || true; fi\n\
+{home_ensure}\
+else\n\
+  if command -v useradd >/dev/null 2>&1; then\n\
+    useradd {hf} -s {sh} {u}\n\
+  elif command -v adduser >/dev/null 2>&1; then\n\
+    adduser -D {ahf} -s {sh} {u} 2>/dev/null || adduser --disabled-password --gecos '' -s {sh} {u}\n\
+  else\n\
+    echo 'ERROR: 未找到 useradd 或 adduser 命令' >&2; exit 1\n\
+  fi\n\
+fi",
+        u = u_q,
+        sh = shell_q,
+        home_ensure = home_dir_ensure,
         hf = home_flag,
         ahf = if req.create_home { "" } else { "-H" },
-        sh = shell_q,
-        u = u_q
     ));
     lines.push(format!(
-        "if command -v chpasswd >/dev/null 2>&1; then\n  printf '%s:%s\\n' {u} {p} | chpasswd\nelse\n  printf '%s\\n%s\\n' {p} {p} | passwd {u}\nfi",
+        "if command -v chpasswd >/dev/null 2>&1; then\n  printf '%s:%s\\n' {u} {p} | chpasswd\nelse\n  printf '%s\\n%s\\n' {p} {p} | passwd {u}\nfi\nusermod -U {u} >/dev/null 2>&1 || passwd -u {u} >/dev/null 2>&1 || true",
         u = u_q,
         p = pwd_display
     ));
@@ -87,6 +111,9 @@ pub fn build_change_password_script(
     }
     if req.new_password.is_empty() {
         return Err("新密码不能为空".to_string());
+    }
+    if req.new_password.contains(['\n', '\r', '\0']) {
+        return Err("安全拦截：密码严禁包含换行符 (\\n/\\r) 或空字节 (\\0)，防止 chpasswd 注入！".to_string());
     }
     let u_q = sh_quote(req.username.trim());
     let pwd_q = if mask_secret {
@@ -297,4 +324,38 @@ pub async fn exec_delete_user(
         anyhow::bail!("删除用户失败: {}", out.combined_error());
     }
     Ok(out.stdout.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_users_password_newline_and_nul_injection_blocked() {
+        for bad_pwd in ["pass\nroot:pwned", "pass\rroot:pwned", "pass\0root:pwned"] {
+            let create_req = UserCreateReq {
+                username: "ops".into(),
+                password: bad_pwd.into(),
+                shell: "/bin/bash".into(),
+                create_home: true,
+                grant_sudo: true,
+                nopasswd_sudo: false,
+            };
+            assert!(build_create_user_script(&create_req, false).is_err());
+            assert!(build_create_user_script(&create_req, true).is_err());
+
+            let chpwd_req = UserPasswordReq {
+                username: "ops".into(),
+                new_password: bad_pwd.into(),
+            };
+            assert!(build_change_password_script(&chpwd_req, false).is_err());
+            assert!(build_change_password_script(&chpwd_req, true).is_err());
+        }
+
+        let ok_req = UserPasswordReq {
+            username: "ops".into(),
+            new_password: "Strong!@#2026:Pass".into(),
+        };
+        assert!(build_change_password_script(&ok_req, false).is_ok());
+    }
 }

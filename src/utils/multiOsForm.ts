@@ -87,6 +87,7 @@ export function createDefaultWindowsPlan(
       gateway: primaryNic?.gateway || "",
       dns_servers:
         primaryNic?.dns?.length ? primaryNic.dns : ["223.5.5.5", "119.29.29.29"],
+      rollback_timeout_secs: 60,
     },
 
     enable_timezone_ntp: false,
@@ -123,6 +124,7 @@ export function createDefaultWindowsPlan(
       icmp_ping_action: "keep",
       add_rules: [],
       remove_rule_names: [],
+      rollback_timeout_secs: 60,
     },
 
     install_c_drive_gb: undefined,
@@ -198,7 +200,7 @@ export function createDefaultEsxiPlan(
     enable_services_policy: false,
     ssh_service_action: "enable_on",
     shell_service_action: "keep",
-    suppress_shell_warning: true,
+    suppress_shell_warning: false,
     enable_shell_timeout: false,
     shell_timeout_sec: 900,
     enable_lockdown_policy: false,
@@ -221,6 +223,7 @@ export function createDefaultEsxiPlan(
       ipv4_cidr: primaryNic?.ipv4_cidr || "",
       gateway: primaryNic?.gateway || "",
       dns_servers: primaryNic?.dns?.length ? primaryNic.dns : ["223.5.5.5"],
+      rollback_timeout_secs: 60,
     },
 
     enable_storage_mgmt: false,
@@ -228,6 +231,7 @@ export function createDefaultEsxiPlan(
 
     enable_firewall_mgmt: false,
     firewall_rulesets: [],
+    rollback_timeout_secs: 60,
 
     enable_acceptance_level: false,
     acceptance_level: probe?.esxi_info?.acceptance_level || "PartnerSupported",

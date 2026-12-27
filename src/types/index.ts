@@ -7,6 +7,8 @@ export interface SshConnectionConfig {
   auth_method: SshAuthMethod;
   password?: string;
   private_key_path?: string;
+  /** 便携模式下纯内存托管的 OpenSSH/PEM 私钥（零落盘残留） */
+  private_key_pem?: string;
   passphrase?: string;
   sudo_password?: string;
 }
@@ -332,6 +334,8 @@ export interface WinFirewallConfigReq {
   icmp_ping_action: "keep" | "allow" | "deny";
   add_rules: FirewallRuleSpec[];
   remove_rule_names: string[];
+  /** 60s 死人开关自动回滚倒计时（秒，0 表示关闭自动回滚） */
+  rollback_timeout_secs?: number;
 }
 
 export interface WindowsInitPlan {
@@ -487,6 +491,8 @@ export interface EsxiInitPlan {
   datastore_tasks: EsxiDatastoreTaskSpec[];
   enable_firewall_mgmt: boolean;
   firewall_rulesets: EsxiRulesetUpdateSpec[];
+  /** 60s 死人开关自动回滚倒计时（秒，0 表示关闭自动回滚） */
+  rollback_timeout_secs?: number;
   enable_acceptance_level: boolean;
   acceptance_level: string;
   enable_vib_ops: boolean;
@@ -712,6 +718,8 @@ export interface IpConfigReq {
   gateway?: string;
   dns_servers: string[];
   vlan_id?: number;
+  /** 60s 死人开关自动回滚倒计时（秒，0 表示关闭自动回滚） */
+  rollback_timeout_secs?: number;
 }
 
 export interface HostnameConfigReq {
@@ -779,6 +787,8 @@ export interface FirewallConfigReq {
   target_zone: string;
   add_rules: FirewallRuleSpec[];
   remove_rule_ids: string[];
+  /** 60s 死人开关自动回滚倒计时（秒，0 表示关闭自动回滚） */
+  rollback_timeout_secs?: number;
 }
 
 export interface BlockDeviceEntry {
@@ -970,6 +980,9 @@ export interface BatchHostItem {
   target_hostname?: string;
   target_static_ip?: string;
   target_gateway?: string;
+  target_dns_servers?: string[];
+  target_vlan_id?: number;
+  target_nic_name?: string;
 }
 
 export interface MultiHostBatchReq {
@@ -1044,6 +1057,29 @@ export interface BatchConnectItem {
   target_hostname?: string;
   target_static_ip?: string;
   target_gateway?: string;
+  target_dns_servers?: string[];
+  target_vlan_id?: number;
+  target_nic_name?: string;
+}
+
+export interface MultiTabHostOverride {
+  tab_id?: string;
+  hostname?: string;
+  static_ip_cidr?: string;
+  gateway?: string;
+  dns_servers?: string[];
+  vlan_id?: number;
+  nic_name?: string;
+}
+
+export interface BatchHostTarget {
+  host_id?: string;
+  hostname?: string;
+  static_ip_cidr?: string;
+  gateway?: string;
+  dns_servers?: string[];
+  vlan_id?: number;
+  nic_name?: string;
 }
 
 export interface BatchConnectResult {
@@ -1057,6 +1093,7 @@ export interface BatchConnectResult {
 export interface MultiTabExecItem {
   tab_id: string;
   plan: BatchInitPlan;
+  host_override?: MultiTabHostOverride;
 }
 
 export interface MultiTabBatchReq {
@@ -1112,7 +1149,13 @@ export interface DiscoveredMdnsHost {
   foreign_subnet_ipv4?: string;
   vlan_tag_hint?: number;
   l2_channels?: string[];
+  /** "default" 表示未额外改密的开箱默认初始化镜像 (root / linuxinit)，"custom" 表示已设置自定义凭据 */
+  live_auth_mode?: "default" | "custom" | "" | string;
 }
+
+export const LIVE_ISO_DEFAULT_USERNAME = "root";
+export const LIVE_ISO_DEFAULT_PASSWORD = "linuxinit";
+export const LIVE_ISO_DEFAULT_PORT = 22;
 
 export interface L2DiscoveryReport {
   hosts: DiscoveredMdnsHost[];
@@ -1265,6 +1308,9 @@ export interface BareMetalInstallReq {
   transport_prefer_http?: boolean;
   c_drive_size_gb?: number;
   esxi_mgmt_vmnic?: string;
+  linux_cloud_image_path?: string;
+  esxi_allow_legacy_cpu?: boolean;
+  prefer_token_http?: boolean;
 }
 
 export interface BareMetalInstallResult {
@@ -1285,7 +1331,10 @@ export interface NetbootStartReq {
   enable_proxy_dhcp: boolean;
   enable_mini_tftp: boolean;
   live_iso_path?: string;
+  mac_whitelist?: string[];
 }
+
+export type NetbootConfig = NetbootStartReq;
 
 export interface NetbootShareEntry {
   token: string;
@@ -1324,4 +1373,127 @@ export interface NetbootStatus {
   provisioned_hosts: string[];
   recent_events: NetbootClientEvent[];
   warning?: string;
+  rx_dhcp_packets?: number;
+  tx_dhcp_offers?: number;
+  active_tftp_transfers?: number;
+  token_http_base_url?: string | null;
+}
+
+// ==================== v0.5.0: Vault, Three-State TOFU, Preflight, Zero-SSH Bootstrap & Fast ISO ====================
+
+export const HOSTKEY_MISMATCH_PREFIX = "[HOSTKEY_MISMATCH]";
+
+export interface VaultStatus {
+  is_portable: boolean;
+  vault_exists: boolean;
+  unlocked: boolean;
+  portable_key_ready: boolean;
+  auto_lock_secs: number;
+}
+
+export interface KnownHostEntry {
+  host_port: string;
+  algorithm: string;
+  fingerprint_sha256: string;
+  first_seen: string;
+  last_seen: string;
+  is_ephemeral_live: boolean;
+}
+
+export interface HostNicPreflight {
+  name: string;
+  description: string;
+  ipv4: string;
+  ipv6_link_local: string;
+  mac: string;
+  gateway: string;
+  network_category: string;
+  is_up: boolean;
+}
+
+export interface HostPreflightReport {
+  is_elevated_admin: boolean;
+  webview2_version: string;
+  portable_mode: boolean;
+  nics: HostNicPreflight[];
+  firewall_public_active: boolean;
+  firewall_inbound_rule_present: boolean;
+  firewall_fix_cmd: string;
+  port_conflicts: string[];
+  warnings: string[];
+}
+
+export interface EsxiSoapBootstrapReq {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  enable_ssh: boolean;
+}
+
+export interface EsxiSoapBootstrapRes {
+  ok: boolean;
+  ssh_running: boolean;
+  restricted_free_license: boolean;
+  message: string;
+}
+
+export interface WinRmBootstrapReq {
+  host: string;
+  port: number;
+  use_https: boolean;
+  username: string;
+  password: string;
+}
+
+export interface WinRmBootstrapRes {
+  ok: boolean;
+  ssh_ready: boolean;
+  message: string;
+  manual_script: string;
+}
+
+export interface LiveIsoSlotConfig {
+  root_password_sha512?: string;
+  root_password_plain?: string;
+  ssh_authorized_keys: string[];
+  passive_vlan_sniff: boolean;
+  vlan_allowlist: number[];
+  console_hint?: string;
+}
+
+export interface LiveIsoSlotPatchReq {
+  base_iso_path: string;
+  output_iso_path: string;
+  config: LiveIsoSlotConfig;
+}
+
+export interface LiveIsoSlotPatchRes {
+  output_path: string;
+  slot_offset: number;
+  elapsed_ms: number;
+  payload_sha256: string;
+  message: string;
+}
+
+export interface IpxeHttpIsoBuildReq {
+  output_iso_path: string;
+  console_http_url: string;
+  fallback_ipxe_script?: string;
+}
+
+export interface IpxeHttpIsoBuildRes {
+  output_path: string;
+  size_bytes: number;
+  message: string;
+}
+
+export interface TemplateSaveResult {
+  template: InitTemplate;
+  stripped_fields: string[];
+}
+
+export interface NetworkRollbackConfirmRes {
+  confirmed: boolean;
+  message: string;
 }

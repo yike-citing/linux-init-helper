@@ -8,14 +8,210 @@ use ops::batch_pool::TabSessionEntry;
 use ops::orchestrator::BatchExecutionResult;
 use ssh::{ActiveSshSession, TabLogContext, TAB_LOG_CTX};
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
+
+const MAX_LOCAL_TEMPLATE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOCAL_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOCAL_KEY_BYTES: u64 = 1024 * 1024;
+const MAX_LOCAL_CSV_BYTES: usize = 64 * 1024 * 1024;
+
+const ALLOWED_SCRIPT_EXTS: &[&str] = &[
+    "sh", "bash", "zsh", "ash", "ksh", "py", "pl", "rb", "ps1", "psm1", "bat", "cmd", "txt",
+    "conf", "cfg", "ini", "yaml", "yml", "json", "service", "timer",
+];
+
+const ALLOWED_CLOUD_IMAGE_EXTS: &[&str] = &["qcow2", "raw", "img", "xz", "gz"];
+
+/// 本地文件 IPC 读写路径安全守卫：
+/// 1. 拦截空路径、控制字符；
+/// 2. 拦截一切 `\\` 开头 UNC 网络共享与 Windows 设备命名空间（`\\server\share`、`\\.\`、`\\?\`、`\??\`）；
+/// 3. 拦截索引 `>= 2` 处（或非合法盘符前缀）的任何 `:`（彻底封堵 NTFS ADS `evil.exe:fake.json`）；
+/// 4. 拦截 `..` 目录穿越段；
+/// 5. 对路径每一段在首个 `.`/`:` 之前剥离尾部空格与点号，严格比对 Windows 保留设备名（防 `CON.foo.json` 绕过）；
+/// 6. 校验扩展名白名单与目标类型。
+pub(crate) fn validate_local_file_path(
+    raw_path: &str,
+    allowed_exts: &[&str],
+    is_write: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径不能为空".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("安全拦截：文件路径包含非法控制字符".to_string());
+    }
+    let norm_backslash = trimmed.replace('/', "\\");
+    if norm_backslash.starts_with(r"\\") || norm_backslash.starts_with(r"\??\") {
+        return Err(format!(
+            "安全拦截：禁止访问 UNC 网络共享或 Windows 设备命名空间路径 '{}'",
+            trimmed
+        ));
+    }
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == ':' {
+            let is_valid_drive_colon = idx == 1
+                && trimmed
+                    .as_bytes()
+                    .first()
+                    .map(|b| b.is_ascii_alphabetic())
+                    .unwrap_or(false);
+            if !is_valid_drive_colon {
+                return Err(format!(
+                    "安全拦截：文件路径包含非法冒号或 NTFS 备用数据流 (ADS): '{}'",
+                    trimmed
+                ));
+            }
+        }
+    }
+    let path = PathBuf::from(trimmed);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "安全拦截：文件路径禁止包含父目录穿越段 '..': '{}'",
+                trimmed
+            ));
+        }
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "安全拦截：文件路径禁止包含父目录穿越段 '..': '{}'",
+            trimmed
+        ));
+    }
+    for (seg_idx, raw_seg) in trimmed.split(['/', '\\']).enumerate() {
+        let seg = if seg_idx == 0
+            && raw_seg.len() >= 2
+            && raw_seg.as_bytes()[0].is_ascii_alphabetic()
+            && raw_seg.as_bytes()[1] == b':'
+        {
+            &raw_seg[2..]
+        } else {
+            raw_seg
+        };
+        if seg.is_empty() {
+            continue;
+        }
+        let head = seg.split(['.', ':']).next().unwrap_or("");
+        let upper = head.trim_end_matches([' ', '.']).to_ascii_uppercase();
+        let is_reserved = matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            return Err(format!(
+                "安全拦截：禁止访问系统保留设备名 '{}'",
+                trimmed
+            ));
+        }
+    }
+    if !allowed_exts.is_empty() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .ok_or_else(|| {
+                format!(
+                    "安全拦截：文件缺少允许的扩展名（允许: {}）: '{}'",
+                    allowed_exts.join(", "),
+                    trimmed
+                )
+            })?;
+        if !allowed_exts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&ext))
+        {
+            return Err(format!(
+                "安全拦截：不支持的文件扩展名 '.{}'（仅允许: {}）",
+                ext,
+                allowed_exts.join(", ")
+            ));
+        }
+    }
+    if !is_write {
+        if !path.is_file() {
+            return Err(format!("文件不存在或不是常规文件: '{}'", trimmed));
+        }
+    } else if path.is_dir() {
+        return Err(format!("输出路径不能是目录: '{}'", trimmed));
+    }
+    Ok(path)
+}
+
+pub(crate) fn check_local_file_size(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<u64, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("读取{}元数据失败 ({}): {}", label, path.display(), e))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "安全拦截：{}体积 ({:.2} MB) 超过上限 ({:.0} MB)",
+            label,
+            meta.len() as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(meta.len())
+}
+
+/// 便携零留痕连接联动：当使用私钥认证且未提供本地私钥文件路径（或选择了便携保险箱哨兵标识）时，
+/// 自动从已解锁 `vault.enc` 或进程内存缓存填充 `config.private_key_pem`，确保全程不落盘至借用宿主机 `~/.ssh/`。
+pub(crate) fn populate_portable_private_key_pem(config: &mut SshConnectionConfig) {
+    if config.auth_method != SshAuthMethod::PrivateKey {
+        return;
+    }
+    let has_pem = config
+        .private_key_pem
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_pem {
+        return;
+    }
+    let needs_portable_pem = config
+        .private_key_path
+        .as_deref()
+        .map(|s| s.trim().is_empty() || ssh::keys::is_portable_key_sentinel(s))
+        .unwrap_or(true);
+    if needs_portable_pem {
+        if let Some((pem, _)) = ssh::keys::try_load_portable_private_key_pem() {
+            config.private_key_pem = Some(pem);
+        }
+    }
+}
 
 pub struct AppState {
     pub tabs: Arc<Mutex<HashMap<String, TabSessionEntry>>>,
     pub tunnels: Arc<Mutex<HashMap<String, ssh::tunnel_iso::ActiveTunnelMount>>>,
+    pub tab_cancels: Arc<Mutex<HashMap<String, ssh::CancelHandle>>>,
+    pub batch_cancel_handle: Arc<Mutex<ssh::CancelHandle>>,
     pub netboot: Arc<ops::netboot::NetbootManager>,
     pub batch_cancel: Arc<AtomicBool>,
 }
@@ -25,6 +221,8 @@ impl Default for AppState {
         Self {
             tabs: Arc::new(Mutex::new(HashMap::new())),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
+            tab_cancels: Arc::new(Mutex::new(HashMap::new())),
+            batch_cancel_handle: Arc::new(Mutex::new(ssh::CancelHandle::new())),
             netboot: Arc::new(ops::netboot::NetbootManager::default()),
             batch_cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -37,8 +235,99 @@ impl AppState {
         guard
             .get(tab_id)
             .cloned()
-            .ok_or_else(|| "当前标签页尚未连接远端 Linux 主机，请先登录目标主机".to_string())
+            .ok_or_else(|| "当前标签页尚未连接远端主机，请先登录目标主机".to_string())
     }
+
+    /// 全局退出与资源防泄漏治理：
+    /// 1. 首行同步清零进程内存便携临时私钥并锁定加密保险箱（绝不依赖后续异步操作）；
+    /// 2. 整函数套 2500ms 总超时；触发全部取消句柄、中止隧道、停止 kexec HTTP 与 Netboot；
+    /// 3. 对所有已连接 SSH 会话调用 `mark_closed()` 防诈尸重连，并用 `JoinSet` 并发断开所有标签。
+    pub async fn cleanup_all_on_exit(&self) {
+        ssh::keys::clear_ephemeral_memory_keypair();
+        let _ = ops::vault::lock_vault();
+
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+            self.batch_cancel.store(true, Ordering::SeqCst);
+            {
+                self.batch_cancel_handle.lock().await.cancel();
+            }
+            {
+                let mut cancels = self.tab_cancels.lock().await;
+                for (_, handle) in cancels.drain() {
+                    handle.cancel();
+                }
+            }
+            {
+                let mut tunnels = self.tunnels.lock().await;
+                for (_, tm) in tunnels.drain() {
+                    tm.abort_all_tasks();
+                }
+            }
+            ops::os_install::stop_active_kexec_http_guard();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                self.netboot.stop(),
+            )
+            .await;
+
+            let drained_tabs: Vec<TabSessionEntry> = {
+                let mut guard = self.tabs.lock().await;
+                guard.drain().map(|(_, entry)| entry).collect()
+            };
+            for entry in &drained_tabs {
+                entry.session.mark_closed();
+            }
+            let mut join_set = tokio::task::JoinSet::new();
+            for entry in drained_tabs {
+                join_set.spawn(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        let h = entry.session.handle.lock().await;
+                        if !h.is_closed() {
+                            let _ = h
+                                .disconnect(russh::Disconnect::ByApplication, "app exit", "en")
+                                .await;
+                        }
+                    })
+                    .await;
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+    }
+}
+
+async fn teardown_tab_session(
+    entry: TabSessionEntry,
+    tunnel_opt: Option<ssh::tunnel_iso::ActiveTunnelMount>,
+    reason: &'static str,
+) {
+    // 若通道已断则跳过远端 umount，避免触发 ensure_alive() 12s 死等重连
+    let already_closed = entry
+        .session
+        .handle
+        .try_lock()
+        .map(|h| h.is_closed())
+        .unwrap_or(false);
+    if !already_closed {
+        if let Some(tm) = tunnel_opt {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                ssh::tunnel_iso::unmount_iso_tunnel(&entry.session, &tm, None),
+            )
+            .await;
+        }
+    }
+    entry.session.mark_closed();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let guard = entry.session.handle.lock().await;
+        if !guard.is_closed() {
+            let _ = guard
+                .disconnect(russh::Disconnect::ByApplication, reason, "en")
+                .await;
+        }
+    })
+    .await;
 }
 
 // ==================== Multi-Tab Connection & Probe Commands ====================
@@ -46,13 +335,15 @@ impl AppState {
 #[tauri::command]
 async fn connect_tab(
     tab_id: String,
-    config: SshConnectionConfig,
+    mut config: SshConnectionConfig,
     save_profile: bool,
     profile_name: Option<String>,
     remember_secret: bool,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<HostProbeInfo, String> {
+    populate_portable_private_key_pem(&mut config);
+
     let ctx = TabLogContext {
         app: app.clone(),
         tab_id: tab_id.clone(),
@@ -69,6 +360,9 @@ async fn connect_tab(
             Ok::<(ActiveSshSession, HostProbeInfo), String>((sess, probe))
         })
         .await?;
+
+    // 无条件同步临时 Live 标记：装完正式系统重连后立即置 false 恢复严格 MITM 保护
+    let _ = ssh::mark_known_host_ephemeral_live(&config.host, config.port, probe.is_live_installer);
 
     if save_profile {
         let id = format!(
@@ -98,20 +392,26 @@ async fn connect_tab(
         );
     }
 
-    {
+    // 覆盖已有 tab_id 前：先中止旧取消句柄与旧隧道，再脱离锁释放旧会话（严防诈尸重连与 ISO 锁死）
+    if let Some(old_cancel) = state.tab_cancels.lock().await.remove(&tab_id) {
+        old_cancel.cancel();
+    }
+    let old_tunnel = state.tunnels.lock().await.remove(&tab_id);
+    if let Some(ref tm) = old_tunnel {
+        tm.abort_all_tasks();
+    }
+    let old_entry = {
         let mut guard = state.tabs.lock().await;
-        if let Some(old) = guard.insert(
+        guard.insert(
             tab_id,
             TabSessionEntry {
                 session: Arc::new(sess),
                 probe: probe.clone(),
             },
-        ) {
-            let h = old.session.handle.lock().await;
-            let _ = h
-                .disconnect(russh::Disconnect::ByApplication, "tab reconnect", "en")
-                .await;
-        }
+        )
+    };
+    if let Some(old) = old_entry {
+        teardown_tab_session(old, old_tunnel, "tab reconnect").await;
     }
 
     Ok(probe)
@@ -135,22 +435,25 @@ async fn disconnect_tab(
     tab_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    // 1. 立即触发并移除该标签页的协作取消句柄
+    if let Some(cancel) = state.tab_cancels.lock().await.remove(&tab_id) {
+        cancel.cancel();
+    }
+    // 2. 摘除该标签页活跃隧道并瞬间中止所有在途流任务（释放本地 .iso 句柄锁）
     let tunnel_opt = {
         let mut tguard = state.tunnels.lock().await;
         tguard.remove(&tab_id)
     };
+    if let Some(ref tm) = tunnel_opt {
+        tm.abort_all_tasks();
+    }
+    // 3. 摘除会话条目，仅在通道未断时尝试短超时 umount，标记 closed_by_user 并限 1s 断开连接
     let removed = {
         let mut guard = state.tabs.lock().await;
         guard.remove(&tab_id)
     };
     if let Some(entry) = removed {
-        if let Some(tm) = tunnel_opt {
-            let _ = ssh::tunnel_iso::unmount_iso_tunnel(&entry.session, &tm, None).await;
-        }
-        let guard = entry.session.handle.lock().await;
-        let _ = guard
-            .disconnect(russh::Disconnect::ByApplication, "tab closed", "en")
-            .await;
+        teardown_tab_session(entry, tunnel_opt, "tab closed").await;
     }
     Ok(())
 }
@@ -199,24 +502,37 @@ fn save_init_template(template: InitTemplate) -> Result<Vec<InitTemplate>, Strin
 }
 
 #[tauri::command]
+fn save_template_with_report(template: InitTemplate) -> Result<TemplateSaveResult, String> {
+    let (_, report) = storage::upsert_template_with_report(template).map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+#[tauri::command]
 fn remove_init_template(template_id: String) -> Result<Vec<InitTemplate>, String> {
     storage::delete_template(&template_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn export_templates_to_file(file_path: String) -> Result<String, String> {
+    let path = validate_local_file_path(&file_path, &["json"], true)?;
     let mut list = storage::load_templates().map_err(|e| e.to_string())?;
     for tpl in &mut list {
         storage::sanitize_template_secrets(tpl);
     }
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    std::fs::write(&file_path, json).map_err(|e| format!("写出模板文件失败: {}", e))?;
-    Ok(format!("已导出 {} 个预设模板（已自动脱敏密码与口令）至 {}", list.len(), file_path))
+    std::fs::write(&path, json).map_err(|e| format!("写出模板文件失败: {}", e))?;
+    Ok(format!(
+        "已导出 {} 个预设模板（已自动脱敏密码与口令）至 {}",
+        list.len(),
+        path.display()
+    ))
 }
 
 #[tauri::command]
 fn import_templates_from_file(file_path: String) -> Result<Vec<InitTemplate>, String> {
-    let raw = std::fs::read_to_string(&file_path).map_err(|e| format!("读取模板文件失败: {}", e))?;
+    let path = validate_local_file_path(&file_path, &["json"], false)?;
+    check_local_file_size(&path, MAX_LOCAL_TEMPLATE_BYTES, "模板 JSON 文件")?;
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取模板文件失败: {}", e))?;
     let imported: Vec<InitTemplate> =
         serde_json::from_str(&raw).map_err(|e| format!("解析模板 JSON 格式失败: {}", e))?;
     let mut latest = storage::load_templates().map_err(|e| e.to_string())?;
@@ -230,7 +546,7 @@ fn import_templates_from_file(file_path: String) -> Result<Vec<InitTemplate>, St
 
 #[tauri::command]
 fn get_local_ssh_dir() -> Result<String, String> {
-    ssh::keys::local_ssh_dir()
+    ssh::keys::local_ssh_dir_readonly()
         .map(|p| p.to_string_lossy().to_string())
         .map_err(|e| e.to_string())
 }
@@ -245,6 +561,10 @@ fn inspect_private_key_file(
     private_key_path: String,
     passphrase: Option<String>,
 ) -> Result<LocalKeyInspectResult, String> {
+    if !ssh::keys::is_portable_key_sentinel(&private_key_path) {
+        let path = validate_local_file_path(&private_key_path, &[], false)?;
+        check_local_file_size(&path, MAX_LOCAL_KEY_BYTES, "私钥文件")?;
+    }
     ssh::keys::inspect_local_private_key(&private_key_path, passphrase.as_deref())
         .map_err(|e| e.to_string())
 }
@@ -325,7 +645,9 @@ async fn verify_local_mdns(hostname: String, port: u16) -> Result<Vec<String>, S
 
 #[tauri::command]
 fn read_local_script_file(file_path: String) -> Result<LocalScriptReadResult, String> {
-    ops::boot_scripts::read_local_script(&file_path)
+    let path = validate_local_file_path(&file_path, ALLOWED_SCRIPT_EXTS, false)?;
+    check_local_file_size(&path, MAX_LOCAL_SCRIPT_BYTES, "本地脚本文件")?;
+    ops::boot_scripts::read_local_script(&path.to_string_lossy())
 }
 
 #[tauri::command]
@@ -528,11 +850,15 @@ async fn remove_tab_win_task(
 async fn apply_tab_esxi_firewall_now(
     tab_id: String,
     rulesets: Vec<EsxiRulesetUpdateSpec>,
+    rollback_timeout_secs: Option<u32>,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<HostProbeInfo, String> {
     let entry = state.require_tab(&tab_id).await?;
-    let sh = ops::esxi_init::build_esxi_firewall_sh(&rulesets)?;
+    let sh = ops::esxi_init::build_esxi_firewall_sh_with_rollback(
+        &rulesets,
+        rollback_timeout_secs.unwrap_or(60),
+    )?;
     let ctx = TabLogContext {
         app: app.clone(),
         tab_id: tab_id.clone(),
@@ -611,6 +937,72 @@ async fn preview_tab_bare_metal_install(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<DryRunStepPreview>, String> {
     let entry = state.require_tab(&tab_id).await?;
+
+    // v0.5.0: Linux Cloud Image 直刷路径（无需先挂载传统 ISO）
+    if let Some(cloud_raw) = req
+        .linux_cloud_image_path
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let cloud_path = validate_local_file_path(cloud_raw, ALLOWED_CLOUD_IMAGE_EXTS, false)?;
+        let fname = cloud_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cloud-image.raw.xz")
+            .to_string();
+        let seed = ops::os_install::compile_cloud_init_nocloud(
+            &req,
+            &entry.probe,
+            if req.apply_init_plan {
+                req.init_plan.as_ref()
+            } else {
+                None
+            },
+            req.inject_ssh_pubkey.as_deref(),
+        )?;
+        let preview_transport = ops::os_install::DualModeTransportUrls {
+            direct_http_base: if req.prefer_token_http {
+                Some("http://<console-lan-ip>:<port>/token/<256bit-token>".into())
+            } else {
+                None
+            },
+            reverse_http_base: Some("http://127.0.0.1:<ssh-rev-port>".into()),
+            iso_mountpoint: "/mnt/linux-init-iso".into(),
+            prefer_token_http: req.prefer_token_http,
+        };
+        let flash_script = ops::os_install::build_cloud_image_install_script(
+            &entry.probe,
+            &req,
+            &preview_transport,
+            &fname,
+            &seed,
+        )?;
+        return Ok(vec![
+            DryRunStepPreview {
+                order: 1,
+                stage: "Cloud-Init NoCloud 种子 (CIDATA)".into(),
+                title: format!(
+                    "将向 {} 写入 CIDATA (meta-data / user-data / network-config)",
+                    req.target_disk
+                ),
+                risk_note: Some("完整保留发行版官方签名内核与 SELinux/Secure Boot 链".into()),
+                commands: vec![
+                    format!("# --- meta-data ---\n{}", seed.meta_data),
+                    format!("# --- user-data ---\n{}", seed.user_data),
+                    format!("# --- network-config ---\n{}", seed.network_config),
+                ],
+            },
+            DryRunStepPreview {
+                order: 2,
+                stage: "Linux Cloud Image 双模流式直刷".into(),
+                title: format!("将 {} 流式写入 {} 并自动扩容根分区", fname, req.target_disk),
+                risk_note: Some("支持局域网 256-bit Token 直连 HTTP 与 SSH 反向 HTTP 自动回退".into()),
+                commands: vec![flash_script],
+            },
+        ]);
+    }
+
     let inspected = if req.iso_source == "embedded" {
         let p = req.embedded_iso_path.as_deref().unwrap_or("");
         let lc = p.to_lowercase();
@@ -651,18 +1043,29 @@ async fn preview_tab_bare_metal_install(
             .get(&tab_id)
             .and_then(|t| t.status.inspected.clone())
             .or_else(|| entry.probe.mounted_iso.clone())
-            .ok_or_else(|| "请先挂载目标系统 ISO 后再预览装机与初始化脚本".to_string())?
+            .ok_or_else(|| "请先挂载目标系统 ISO 或选择 Linux Cloud Image 后再预览装机脚本".to_string())?
     };
 
     let mut steps = Vec::new();
     let mut order = 1usize;
     if inspected.os_family == "windows" {
-        let (xml, ps1) =
-            ops::os_install::build_windows_autounattend_xml(&req, &inspected, 0, req.inject_ssh_pubkey.as_deref(), None)?;
+        let (xml, ps1) = ops::os_install::build_windows_autounattend_xml(
+            &req,
+            &inspected,
+            0,
+            req.inject_ssh_pubkey.as_deref(),
+            None,
+        )?;
         steps.push(DryRunStepPreview {
             order,
             stage: "Windows Autounattend.xml".into(),
-            title: format!("将安装至 {}（C: 拆分: {}）", req.target_disk, req.c_drive_size_gb.map(|g| format!("{g}GB + D:")).unwrap_or_else(|| "100% 整盘".into())),
+            title: format!(
+                "将零空洞安装至 {}（C: 拆分: {}）",
+                req.target_disk,
+                req.c_drive_size_gb
+                    .map(|g| format!("{g}GB + D:"))
+                    .unwrap_or_else(|| "100% 整盘".into())
+            ),
             risk_note: Some("装机期间不会修改当前 Live 临时内存系统".into()),
             commands: vec![xml],
         });
@@ -670,7 +1073,7 @@ async fn preview_tab_bare_metal_install(
         steps.push(DryRunStepPreview {
             order,
             stage: "Windows 首启初始化脚本 (linux-init-provision.ps1)".into(),
-            title: "首次启动自动执行的 RDP/OpenSSH/盘符/基线/计划任务脚本".into(),
+            title: "SetupComplete 单入口自动执行的 RDP/OpenSSH/盘符/基线/计划任务脚本".into(),
             risk_note: None,
             commands: vec![ps1],
         });
@@ -684,7 +1087,7 @@ async fn preview_tab_bare_metal_install(
                 req.target_disk,
                 req.esxi_mgmt_vmnic.as_deref().unwrap_or("vmnic0")
             ),
-            risk_note: Some("含 %pre 自清理临时引导分区与 %firstboot 初始化配置".into()),
+            risk_note: Some("含硬件指纹定位 %pre 与 %firstboot 初始化持久化配置".into()),
             commands: vec![ks],
         });
     } else {
@@ -726,17 +1129,26 @@ async fn execute_tab_plan(
     state: tauri::State<'_, AppState>,
 ) -> Result<BatchExecutionResult, String> {
     let entry = state.require_tab(&tab_id).await?;
+    let cancel = ssh::CancelHandle::new();
+    {
+        let mut cancels = state.tab_cancels.lock().await;
+        if let Some(prev) = cancels.insert(tab_id.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
     let ctx = TabLogContext {
         app: app.clone(),
         tab_id: tab_id.clone(),
     };
     let res = TAB_LOG_CTX
         .scope(ctx, async {
-            ops::orchestrator::execute_batch_plan_with_progress(
+            ops::orchestrator::execute_batch_plan_with_progress_and_cancel(
                 &entry.session,
                 &entry.probe,
                 &plan,
                 Some(&app),
+                Some(cancel.clone()),
                 |prog| {
                     let _ = app.emit(
                         "tab-progress",
@@ -756,9 +1168,16 @@ async fn execute_tab_plan(
         })
         .await;
 
+    {
+        let mut cancels = state.tab_cancels.lock().await;
+        if cancels.get(&tab_id).map(|h| h.ptr_eq(&cancel)).unwrap_or(false) {
+            cancels.remove(&tab_id);
+        }
+    }
+
     match res {
         Ok(done) => {
-            if done.new_target_ip.is_none() {
+            if done.new_target_ip.is_none() && !cancel.is_cancelled() {
                 if let Ok(new_probe) = ops::probe::run_system_probe(&entry.session).await {
                     let mut guard = state.tabs.lock().await;
                     if let Some(slot) = guard.get_mut(&tab_id) {
@@ -775,7 +1194,11 @@ async fn execute_tab_plan(
                     tab_id,
                     current: 0,
                     total: 0,
-                    title: "执行失败".into(),
+                    title: if cancel.is_cancelled() {
+                        "已取消执行".into()
+                    } else {
+                        "执行失败".into()
+                    },
                     status: "error".into(),
                     new_target_ip: None,
                 },
@@ -801,26 +1224,46 @@ async fn execute_tabs_concurrent(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<MultiHostBatchSummary, String> {
-    ops::batch_pool::execute_tabs_concurrent(
+    state.batch_cancel.store(false, Ordering::SeqCst);
+    let batch_cancel = ssh::CancelHandle::new();
+    {
+        let mut guard = state.batch_cancel_handle.lock().await;
+        *guard = batch_cancel.clone();
+    }
+    ops::batch_pool::execute_tabs_concurrent_with_cancel(
         req,
         state.tabs.clone(),
-        state.batch_cancel.clone(),
+        batch_cancel,
         app,
     )
     .await
 }
 
 #[tauri::command]
-fn cancel_multi_host_batch(state: tauri::State<'_, AppState>) {
+async fn cancel_multi_host_batch(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.batch_cancel.store(true, Ordering::SeqCst);
+    {
+        state.batch_cancel_handle.lock().await.cancel();
+    }
+    {
+        let cancels = state.tab_cancels.lock().await;
+        for handle in cancels.values() {
+            handle.cancel();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn export_batch_report_csv(file_path: String, csv_content: String) -> Result<String, String> {
+    let path = validate_local_file_path(&file_path, &["csv"], true)?;
+    if csv_content.len() > MAX_LOCAL_CSV_BYTES {
+        return Err("安全拦截：CSV 报告内容超过 64 MB 限制".to_string());
+    }
     // 写入 UTF-8 BOM 方便 Windows Excel 直接双击打开不乱码
     let content = format!("\u{FEFF}{}", csv_content);
-    std::fs::write(&file_path, content).map_err(|e| format!("写出 CSV 报告失败: {}", e))?;
-    Ok(format!("批量执行报告已导出至 {}", file_path))
+    std::fs::write(&path, content).map_err(|e| format!("写出 CSV 报告失败: {}", e))?;
+    Ok(format!("批量执行报告已导出至 {}", path.display()))
 }
 
 // ==================== Live ISO Builder, mDNS Batch Discovery, VLAN Scanner & Tunnel Mount ====================
@@ -881,7 +1324,8 @@ async fn scan_tab_vlans(
 
 #[tauri::command]
 fn inspect_local_iso_file(file_path: String) -> Result<IsoInspectResult, String> {
-    ops::live_iso_builder::inspect_local_iso(std::path::Path::new(file_path.trim()))
+    let path = validate_local_file_path(&file_path, &["iso"], false)?;
+    ops::live_iso_builder::inspect_local_iso(&path)
 }
 
 #[tauri::command]
@@ -894,6 +1338,23 @@ async fn build_minimal_live_iso(
     req: LiveIsoBuildReq,
     app: tauri::AppHandle,
 ) -> Result<LiveIsoBuildResult, String> {
+    validate_local_file_path(&req.output_iso_path, &["iso"], true)?;
+    if let Some(ref base_p) = req.local_base_iso_path {
+        if !base_p.trim().is_empty() {
+            validate_local_file_path(base_p, &["iso"], false)?;
+        }
+    }
+    if let Some(ref kp) = req.private_key_path_for_pub {
+        if !kp.trim().is_empty() && !ssh::keys::is_portable_key_sentinel(kp) {
+            let key_path = validate_local_file_path(kp, &[], false)?;
+            check_local_file_size(&key_path, MAX_LOCAL_KEY_BYTES, "私钥文件")?;
+        }
+    }
+    for payload_iso in &req.embedded_payload_isos {
+        if !payload_iso.trim().is_empty() {
+            validate_local_file_path(payload_iso, &["iso"], false)?;
+        }
+    }
     ops::live_iso_builder::build_minimal_live_iso(req, Some(app)).await
 }
 
@@ -904,6 +1365,8 @@ async fn mount_tab_iso_via_tunnel(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<TunnelIsoStatus, String> {
+    let validated_iso = validate_local_file_path(&local_iso_path, &["iso"], false)?;
+    let validated_iso_str = validated_iso.to_string_lossy().to_string();
     let entry = state.require_tab(&tab_id).await?;
     // Unmount existing tunnel on same tab first if present
     if let Some(old) = state.tunnels.lock().await.remove(&tab_id) {
@@ -915,7 +1378,7 @@ async fn mount_tab_iso_via_tunnel(
     };
     let active_mount = TAB_LOG_CTX
         .scope(ctx, async {
-            ssh::tunnel_iso::mount_iso_over_tunnel(&entry.session, &local_iso_path, Some(&app))
+            ssh::tunnel_iso::mount_iso_over_tunnel(&entry.session, &validated_iso_str, Some(&app))
                 .await
                 .map_err(|e| format!("{:#}", e))
         })
@@ -981,7 +1444,43 @@ async fn execute_tab_bare_metal_install(
 ) -> Result<BareMetalInstallResult, String> {
     let entry = state.require_tab(&tab_id).await?;
 
-    let (inspected, iso_mountpoint): (IsoInspectResult, String) = if req.iso_source == "embedded" {
+    let mut existing_transport: Option<ops::os_install::DualModeTransportUrls> = None;
+    let mut existing_vfiles: Option<Arc<tokio::sync::RwLock<HashMap<String, Vec<u8>>>>> = None;
+
+    let (inspected, iso_mountpoint): (IsoInspectResult, String) = if let Some(cloud_raw) = req
+        .linux_cloud_image_path
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        // v0.5.0: Linux Cloud Image 直刷快车道（无需先挂载传统 ISO 隧道）
+        let cloud_path = validate_local_file_path(cloud_raw, ALLOWED_CLOUD_IMAGE_EXTS, false)?;
+        let fname = cloud_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cloud-image.raw")
+            .to_string();
+        let size_bytes = std::fs::metadata(&cloud_path).map(|m| m.len()).unwrap_or(0);
+        let info = IsoInspectResult {
+            file_path: cloud_path.to_string_lossy().to_string(),
+            file_name: fname.clone(),
+            size_bytes,
+            volume_id: "CLOUD_IMAGE".into(),
+            distro_id: "linux".into(),
+            distro_pretty_name: fname,
+            arch: entry.probe.arch.clone(),
+            installer_engine: "cloud_image_direct".into(),
+            squashfs_paths: Vec::new(),
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            boot_bios: true,
+            boot_uefi: true,
+            detail: "Linux Cloud Image 直刷镜像".into(),
+            os_family: "linux".into(),
+            editions: Vec::new(),
+        };
+        (info, "/mnt/linux-init-iso".to_string())
+    } else if req.iso_source == "embedded" {
         let emb_path = req
             .embedded_iso_path
             .as_deref()
@@ -1060,16 +1559,26 @@ async fn execute_tab_bare_metal_install(
         };
         (info, "/mnt/linux-init-iso".to_string())
     } else {
+        // 复用已挂载隧道的双模传输 URL（DirectTokenHttpGuard direct_http_url + SSH 反向 remote_http_url + virtual_files）
         let tguard = state.tunnels.lock().await;
         let tm = tguard
             .get(&tab_id)
-            .ok_or_else(|| "请先通过 SSH 加密隧道挂载本机 ISO，再开始安装！".to_string())?;
+            .ok_or_else(|| "请先通过双模 HTTP/SSH 隧道挂载本机 ISO，或直接指定 Linux Cloud Image 后再开始安装！".to_string())?;
         let ins = tm
             .status
             .inspected
             .clone()
             .ok_or_else(|| "当前隧道 ISO 缺少镜像识别信息，请重新挂载".to_string())?;
-        (ins, tm.status.remote_mountpoint.clone())
+        let mnt = tm.status.remote_mountpoint.clone();
+        existing_transport = Some(ops::os_install::DualModeTransportUrls {
+            direct_http_base: tm.direct_http_url.clone(),
+            reverse_http_base: (!tm.remote_http_url.trim().is_empty())
+                .then(|| tm.remote_http_url.clone()),
+            iso_mountpoint: mnt.clone(),
+            prefer_token_http: req.prefer_token_http,
+        });
+        existing_vfiles = Some(tm.virtual_files.clone());
+        (ins, mnt)
     };
 
     let ctx = TabLogContext {
@@ -1078,18 +1587,30 @@ async fn execute_tab_bare_metal_install(
     };
     let res = TAB_LOG_CTX
         .scope(ctx, async {
-            ops::os_install::execute_bare_metal_install(
+            ops::os_install::execute_bare_metal_install_with_transport(
                 &entry.session,
                 &entry.probe,
                 &req,
                 &inspected,
                 &iso_mountpoint,
+                existing_transport,
+                existing_vfiles,
                 Some(&app),
             )
             .await
             .map_err(|e| format!("{:#}", e))
         })
         .await?;
+
+    // 装机完成后登记预期 SSH Host Key 轮换窗口（30 分钟），防止成品系统重启后首次连接触发三态 TOFU 误报
+    ssh::register_expected_host_key_rotation(&entry.session.config.host, entry.session.config.port, 1800);
+    if let Some(cidr) = req.static_ip_cidr.as_deref() {
+        let target_ip = cidr.split('/').next().unwrap_or(cidr).trim();
+        if !target_ip.is_empty() {
+            ssh::register_expected_host_key_rotation(target_ip, 22, 1800);
+        }
+    }
+
     // Auto-register provisioned UUID / primary MAC to prevent PXE/HTTP Boot infinite reinstall loop
     if !entry.probe.system_uuid.is_empty() {
         state.netboot.mark_provisioned(&entry.probe.system_uuid).await;
@@ -1118,6 +1639,11 @@ async fn start_netboot_server(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<NetbootStatus, String> {
+    if let Some(ref live_iso) = req.live_iso_path {
+        if !live_iso.trim().is_empty() {
+            validate_local_file_path(live_iso, &["iso"], false)?;
+        }
+    }
     state.netboot.start(req, Some(app)).await
 }
 
@@ -1141,7 +1667,12 @@ async fn register_netboot_iso_share(
     iso_path: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<NetbootShareEntry, String> {
-    let (entry, _) = state.netboot.register_iso_share(&iso_path, HashMap::new()).await?;
+    let validated = validate_local_file_path(&iso_path, &["iso"], false)?;
+    let validated_str = validated.to_string_lossy().to_string();
+    let (entry, _) = state
+        .netboot
+        .register_iso_share(&validated_str, HashMap::new())
+        .await?;
     Ok(entry)
 }
 
@@ -1172,11 +1703,138 @@ async fn unmark_netboot_host_provisioned(
     Ok(state.netboot.status().await)
 }
 
+// ==================== v0.5.0 Commands: Vault, TOFU, Preflight, Zero-SSH Bootstrap, Fast ISO & 60s Rollback ====================
+
+#[tauri::command]
+fn get_vault_status() -> VaultStatus {
+    ops::vault::get_vault_status()
+}
+
+#[tauri::command]
+fn init_or_unlock_vault(master_password: String) -> Result<VaultStatus, String> {
+    ops::vault::init_or_unlock_vault(&master_password).map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+fn lock_vault() -> VaultStatus {
+    ops::vault::lock_vault()
+}
+
+#[tauri::command]
+fn change_vault_master_password(
+    old_password: String,
+    new_password: String,
+) -> Result<VaultStatus, String> {
+    ops::vault::change_vault_master_password(&old_password, &new_password)
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+fn list_known_hosts() -> Result<Vec<KnownHostEntry>, String> {
+    ssh::list_known_hosts().map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+fn trust_new_host_key(
+    host: String,
+    port: u16,
+    algorithm: String,
+    fingerprint_sha256: String,
+    is_ephemeral_live: Option<bool>,
+) -> Result<KnownHostEntry, String> {
+    ssh::trust_new_host_key(
+        &host,
+        port,
+        &algorithm,
+        &fingerprint_sha256,
+        is_ephemeral_live.unwrap_or(false),
+    )
+    .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+fn remove_known_host(host_port: String) -> Result<Vec<KnownHostEntry>, String> {
+    ssh::remove_known_host(&host_port).map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+async fn run_host_preflight() -> Result<HostPreflightReport, String> {
+    ops::host_preflight::run_host_preflight()
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+async fn bootstrap_esxi_ssh_via_soap(
+    req: EsxiSoapBootstrapReq,
+) -> Result<EsxiSoapBootstrapRes, String> {
+    ops::bootstrap_conn::bootstrap_esxi_ssh_via_soap(&req)
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+async fn bootstrap_windows_ssh_via_winrm(
+    req: WinRmBootstrapReq,
+) -> Result<WinRmBootstrapRes, String> {
+    ops::bootstrap_conn::bootstrap_windows_ssh_via_winrm(&req)
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+fn get_windows_enable_ssh_script() -> String {
+    ops::bootstrap_conn::get_windows_enable_ssh_script()
+}
+
+#[tauri::command]
+async fn patch_live_iso_slot(req: LiveIsoSlotPatchReq) -> Result<LiveIsoSlotPatchRes, String> {
+    validate_local_file_path(&req.base_iso_path, &["iso"], false)?;
+    validate_local_file_path(&req.output_iso_path, &["iso"], true)?;
+    tokio::task::spawn_blocking(move || ops::live_iso_builder::patch_live_iso_config_slot(&req))
+        .await
+        .map_err(|e| format!("64KB 槽位补丁线程异常: {}", e))?
+}
+
+#[tauri::command]
+async fn build_ipxe_http_iso(req: IpxeHttpIsoBuildReq) -> Result<IpxeHttpIsoBuildRes, String> {
+    validate_local_file_path(&req.output_iso_path, &["iso"], true)?;
+    tokio::task::spawn_blocking(move || ops::live_iso_builder::build_ipxe_http_boot_iso(&req))
+        .await
+        .map_err(|e| format!("生成 iPXE HTTP ISO 线程异常: {}", e))?
+}
+
+#[tauri::command]
+async fn confirm_network_rollback_guard(
+    tab_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<NetworkRollbackConfirmRes, String> {
+    let entry = state.require_tab(&tab_id).await?;
+    ops::network::confirm_network_rollback_guard(&entry.session).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(|app| {
+            // 每 30s 主动巡检加密保险箱空闲自动锁箱，触发锁定时推送 "vault-locked" 事件通知前端
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if ops::vault::enforce_auto_lock() {
+                        let status = ops::vault::get_vault_status();
+                        let _ = app_handle.emit("vault-locked", status);
+                    }
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             connect_tab,
             connect_tabs_concurrent,
@@ -1187,6 +1845,7 @@ pub fn run() {
             remove_saved_host,
             get_init_templates,
             save_init_template,
+            save_template_with_report,
             remove_init_template,
             export_templates_to_file,
             import_templates_from_file,
@@ -1238,9 +1897,30 @@ pub fn run() {
             remove_netboot_iso_share,
             mark_netboot_host_provisioned,
             unmark_netboot_host_provisioned,
+            get_vault_status,
+            init_or_unlock_vault,
+            lock_vault,
+            change_vault_master_password,
+            list_known_hosts,
+            trust_new_host_key,
+            remove_known_host,
+            run_host_preflight,
+            bootstrap_esxi_ssh_via_soap,
+            bootstrap_windows_ssh_via_winrm,
+            get_windows_enable_ssh_script,
+            patch_live_iso_slot,
+            build_ipxe_http_iso,
+            confirm_network_rollback_guard,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            tauri::async_runtime::block_on(state.cleanup_all_on_exit());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1352,6 +2032,7 @@ ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
             gateway: Some("192.168.1.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
             vlan_id: None,
+            ..Default::default()
         });
 
         let steps = orchestrator::preview_batch_plan(&p, &plan).unwrap();
@@ -1588,6 +2269,7 @@ root:x:0:0:root:/root:/bin/bash
                     target_hostname: Some("arm-01".into()),
                     target_static_ip: Some("192.168.1.201/24".into()),
                     target_gateway: Some("192.168.1.1".into()),
+                    ..Default::default()
                 },
                 BatchHostItem {
                     id: "2".into(),
@@ -1603,6 +2285,7 @@ root:x:0:0:root:/root:/bin/bash
                     target_hostname: Some("arm-02".into()),
                     target_static_ip: Some("192.168.1.201/24".into()),
                     target_gateway: Some("192.168.1.1".into()),
+                    ..Default::default()
                 },
             ],
             plan,
@@ -1681,6 +2364,7 @@ root:x:0:0:root:/root:/bin/bash
             gateway: Some("192.168.1.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
             vlan_id: None,
+            ..Default::default()
         };
 
         let s18 = ops::network::build_ip_config_script(&p18, &ip_req).unwrap();
@@ -1853,6 +2537,7 @@ WICKED_ACTIVE=active
             gateway: Some("10.0.0.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
             vlan_id: None,
+            ..Default::default()
         };
         let net_suse = ops::network::build_ip_config_script(&p_suse, &ip_req).unwrap();
         assert!(net_suse.contains("wicked ifreload all"));
@@ -1940,7 +2625,7 @@ WICKED_ACTIVE=active
             true,
         )
         .unwrap();
-        assert!(s_deb.contains("apt-get install -y htop dnsutils"));
+        assert!(s_deb.contains("apt-get install -y -- 'htop' 'dnsutils'"));
         assert!(s_deb.contains("apt-get purge -y"));
         assert!(s_deb.contains("apt-get autoremove -y"));
 
@@ -1954,7 +2639,7 @@ WICKED_ACTIVE=active
             true,
         )
         .unwrap();
-        assert!(s_arch.contains("pacman -Sy --noconfirm --needed bind"));
+        assert!(s_arch.contains("pacman -Sy --noconfirm --needed -- 'bind'"));
         assert!(s_arch.contains("pacman -Rns --noconfirm"));
 
         let guard_ssh = ops::packages::validate_safe_uninstall_packages(&["openssh-server".into()]);
@@ -2030,6 +2715,7 @@ WICKED_ACTIVE=active
             gateway: None,
             dns_servers: vec![],
             vlan_id: None,
+            ..Default::default()
         };
 
         let mut p_nm = probe.clone();
@@ -2171,6 +2857,7 @@ WICKED_ACTIVE=active
             target_zone: String::new(),
             add_rules: vec![],
             remove_rule_ids: vec!["ufw:num:1".into()],
+            ..Default::default()
         };
         assert!(ops::firewall::build_firewall_mgmt_script(&p_ufw, &del_ssh_req).is_err());
 
@@ -2190,6 +2877,7 @@ WICKED_ACTIVE=active
                 comment: String::new(),
             }],
             remove_rule_ids: vec![],
+            ..Default::default()
         };
         assert!(ops::firewall::build_firewall_mgmt_script(&p_ufw, &block_ssh_req).is_err());
 
@@ -2210,6 +2898,7 @@ WICKED_ACTIVE=active
                 comment: "AppPool".into(),
             }],
             remove_rule_ids: vec!["ufw:num:2".into(), "ufw:num:3".into()],
+            ..Default::default()
         };
         let ufw_script = ops::firewall::build_firewall_mgmt_script(&p_ufw, &ufw_ops_req).unwrap();
         assert!(ufw_script.contains("ufw allow 2222/tcp"));
@@ -2254,6 +2943,7 @@ WICKED_ACTIVE=active
                 comment: String::new(),
             }],
             remove_rule_ids: vec!["fwd:port:public:8080/tcp".into()],
+            ..Default::default()
         };
         let fwd_script = ops::firewall::build_firewall_mgmt_script(&p_fwd, &fwd_req).unwrap();
         assert!(fwd_script.contains("--add-port=8000-8010/tcp"));
@@ -2300,6 +2990,7 @@ WICKED_ACTIVE=active
             target_zone: String::new(),
             add_rules: vec![],
             remove_rule_ids: vec![p_nft.firewall_info.rules[0].id.clone()],
+            ..Default::default()
         };
         let nft_script = ops::firewall::build_firewall_mgmt_script(&p_nft, &nft_req).unwrap();
         assert!(nft_script.contains("nft delete rule inet filter input handle 14"));
@@ -2464,6 +3155,7 @@ WICKED_ACTIVE=active
             gateway: None,
             dns_servers: vec![],
             vlan_id: Some(4095),
+            ..Default::default()
         };
         assert!(ops::network::build_ip_config_script_full(&p, &bad_req, None, false).is_err());
 
@@ -2476,6 +3168,7 @@ WICKED_ACTIVE=active
             gateway: Some("10.0.105.1".into()),
             dns_servers: vec!["223.5.5.5".into()],
             vlan_id: Some(105),
+            ..Default::default()
         };
         p.network_manager = NetworkManagerKind::Netplan;
         let s_np = ops::network::build_ip_config_script_full(&p, &vlan_req, None, true).unwrap();
@@ -2882,6 +3575,7 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             transport_prefer_http: false,
             c_drive_size_gb: None,
             esxi_mgmt_vmnic: None,
+            ..Default::default()
         };
         let bundle = ops::os_install::build_chroot_init_bundle(&inspected, &probe, None, Some(105), None).unwrap();
         assert!(bundle.contains("8021q"));
@@ -3191,6 +3885,7 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             transport_prefer_http: true,
             c_drive_size_gb: None,
             esxi_mgmt_vmnic: None,
+            ..Default::default()
         };
         let (unattend, ps1) = ops::os_install::build_windows_autounattend_xml(
             &req,
@@ -3204,17 +3899,51 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
         assert!(unattend.contains("BypassTPMCheck"));
         assert!(unattend.contains("$WinPE$Driver$"));
         assert!(unattend.contains("<ComputerName>WIN-NODE-01</ComputerName>"));
+        assert!(!unattend.contains("linux-init-provision.ps1"));
         assert!(ps1.contains("VlanID"));
         assert!(ps1.contains("120"));
         assert!(ps1.contains("fDenyTSConnections"));
         assert!(ps1.contains("3389"));
         assert!(ps1.contains("administrators_authorized_keys"));
         assert!(ps1.contains("*S-1-5-32-544:(F)"));
-        assert!(ps1.contains("Resize-Partition"));
-        assert!(ps1.contains("WIN_STAGE"));
+        assert!(!ps1.contains("Resize-Partition"));
+        assert!(!ps1.contains("WIN_STAGE"));
         assert!(ps1.contains("/api/complete?uuid=u1"));
 
-        let probe = mock_ubuntu_arm_probe();
+        let mut probe = mock_ubuntu_arm_probe();
+        // 空磁盘白名单必须被 v0.5.0 安全策略拦截
+        assert!(ops::os_install::build_windows_install_script(
+            &probe,
+            &req,
+            "/mnt/linux-init-iso",
+            &unattend,
+            &ps1,
+            Some("/tmp/winpe-drivers.tar.gz"),
+        )
+        .is_err());
+
+        probe.storage_info.devices.push(BlockDeviceEntry {
+            name: "nvme0n1".into(),
+            path: "/dev/nvme0n1".into(),
+            parent_name: String::new(),
+            dev_type: "disk".into(),
+            size_bytes: 512_000_000_000,
+            used_bytes: None,
+            use_percent: None,
+            fstype: String::new(),
+            uuid: String::new(),
+            label: String::new(),
+            mountpoint: String::new(),
+            fstab_mountpoint: String::new(),
+            fstab_options: String::new(),
+            model: "NVMe SSD".into(),
+            transport: "nvme".into(),
+            pttype: "gpt".into(),
+            read_only: false,
+            removable: false,
+            is_system_protected: false,
+            protection_reason: String::new(),
+        });
         let script = ops::os_install::build_windows_install_script(
             &probe,
             &req,
@@ -3224,9 +3953,11 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             Some("/tmp/winpe-drivers.tar.gz"),
         )
         .unwrap();
-        assert!(script.contains("wimlib-imagex split"));
+        assert!(script.contains("wimlib-imagex apply"));
         assert!(script.contains("mkfs.ntfs"));
-        assert!(script.contains("efibootmgr -n"));
+        assert!(script.contains("/linit/boot.wim"));
+        assert!(!script.contains("WIN_STAGE"));
+        assert!(!script.contains("efibootmgr -n"));
         assert!(script.contains("$WinPE$Driver$"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3320,9 +4051,12 @@ LSBLK_P|NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" PATH="/dev/nvme0n1" TYPE="disk"
             transport_prefer_http: true,
             c_drive_size_gb: None,
             esxi_mgmt_vmnic: None,
+            ..Default::default()
         };
         let ks = ops::os_install::build_esxi_ks_cfg(&req, req.inject_ssh_pubkey.as_deref(), true, None);
         assert!(ks.contains("%pre --interpreter=busybox"));
+        assert!(ks.contains("install --disk="));
+        assert!(!ks.contains("install --drive="));
         assert!(ks.contains("partedUtil mklabel"));
         assert!(ks.contains("--vlanid=305"));
         assert!(ks.contains("vim-cmd hostsvc/enable_ssh"));
@@ -3347,7 +4081,7 @@ PRIMARY_NIC_SPEED=10000
 ===SECTION:NICS===
 NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
 "#;
-        let p = probe::parse_probe_output(raw, "10.0.0.2", 22, "root", true, true).unwrap();
+        let mut p = probe::parse_probe_output(raw, "10.0.0.2", 22, "root", true, true).unwrap();
         assert_eq!(p.product_serial, "DELL-SN-998877");
         assert_eq!(p.system_uuid, "11223344-5566-7788-99aa-bbccddeeff00");
         assert_eq!(p.hardware_model, "Dell Inc. PowerEdge R750");
@@ -3401,7 +4135,40 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             transport_prefer_http: false,
             c_drive_size_gb: None,
             esxi_mgmt_vmnic: None,
+            ..Default::default()
         };
+        // 未探测到目标磁盘时必须被白名单拦截
+        assert!(ops::os_install::build_squashfs_install_script(
+            &p,
+            &inspected,
+            &req,
+            "/mnt/linux-init-iso",
+            "#!/bin/sh\necho ok",
+        )
+        .is_err());
+
+        p.storage_info.devices.push(BlockDeviceEntry {
+            name: "nvme0n1".into(),
+            path: "/dev/nvme0n1".into(),
+            parent_name: String::new(),
+            dev_type: "disk".into(),
+            size_bytes: 512_000_000_000,
+            used_bytes: None,
+            use_percent: None,
+            fstype: String::new(),
+            uuid: String::new(),
+            label: String::new(),
+            mountpoint: String::new(),
+            fstab_mountpoint: String::new(),
+            fstab_options: String::new(),
+            model: "NVMe SSD".into(),
+            transport: "nvme".into(),
+            pttype: "gpt".into(),
+            read_only: false,
+            removable: false,
+            is_system_protected: false,
+            protection_reason: String::new(),
+        });
         let script = ops::os_install::build_squashfs_install_script(
             &p,
             &inspected,
@@ -3448,12 +4215,12 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
 
         // (a) Regular laptop DHCP request MUST be silently ignored (0% router conflict!)
         let laptop = mk_dhcp(Some("MSFT 5.0"), None, false);
-        assert!(ops::netboot::parse_and_build_proxydhcp_reply(&laptop, server_ip, 18080).is_none());
+        assert!(ops::netboot::parse_and_build_proxydhcp_reply(&laptop, server_ip, 18080, 67).is_none());
 
         // (b) UEFI HTTP Boot client -> yiaddr == 0.0.0.0, Option 60 == HTTPClient, HTTP bootfile
         let uefi_http = mk_dhcp(Some("HTTPClient:Arch:00016:UNDI:003001"), Some(16), false);
         let (resp_http, ev_http) =
-            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_http, server_ip, 18080).unwrap();
+            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_http, server_ip, 18080, 67).unwrap();
         assert_eq!(&resp_http[16..20], &[0, 0, 0, 0]);
         assert_eq!(ev_http.arch, "UEFI HTTP");
         assert!(String::from_utf8_lossy(&resp_http[108..236]).contains("http://192.168.10.2:18080/boot/efi/ipxe.efi"));
@@ -3461,20 +4228,20 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
         // (c) UEFI PXE & Legacy BIOS PXE -> yiaddr == 0.0.0.0, Mini-TFTP chainloader
         let uefi_pxe = mk_dhcp(Some("PXEClient:Arch:00007:UNDI:003016"), Some(7), false);
         let (resp_uefi, _) =
-            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_pxe, server_ip, 18080).unwrap();
+            ops::netboot::parse_and_build_proxydhcp_reply(&uefi_pxe, server_ip, 18080, 67).unwrap();
         assert_eq!(&resp_uefi[16..20], &[0, 0, 0, 0]);
         assert!(String::from_utf8_lossy(&resp_uefi[108..236]).starts_with("ipxe.efi"));
 
         let bios_pxe = mk_dhcp(Some("PXEClient:Arch:00000:UNDI:002001"), Some(0), false);
         let (resp_bios, _) =
-            ops::netboot::parse_and_build_proxydhcp_reply(&bios_pxe, server_ip, 18080).unwrap();
+            ops::netboot::parse_and_build_proxydhcp_reply(&bios_pxe, server_ip, 18080, 67).unwrap();
         assert_eq!(&resp_bios[16..20], &[0, 0, 0, 0]);
         assert!(String::from_utf8_lossy(&resp_bios[108..236]).starts_with("undionly.kpxe"));
 
         // (d) iPXE Option 175 -> yiaddr == 0.0.0.0, dynamic.ipxe URL
         let ipxe = mk_dhcp(Some("PXEClient:Arch:00007:UNDI:003016"), Some(7), true);
         let (resp_ipxe, ev_ipxe) =
-            ops::netboot::parse_and_build_proxydhcp_reply(&ipxe, server_ip, 18080).unwrap();
+            ops::netboot::parse_and_build_proxydhcp_reply(&ipxe, server_ip, 18080, 67).unwrap();
         assert_eq!(&resp_ipxe[16..20], &[0, 0, 0, 0]);
         assert_eq!(ev_ipxe.arch, "iPXE");
         assert!(String::from_utf8_lossy(&resp_ipxe[108..236]).contains("/boot/dynamic.ipxe?mac=aa:bb:cc:11:22:33"));
@@ -3580,20 +4347,31 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
         std::fs::write(&live_iso, &img).unwrap();
 
         let mgr = ops::netboot::NetbootManager::with_tftp_root(tmp_dir.join("tftp"));
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
         let status = mgr
             .start(
                 NetbootStartReq {
                     bind_ip: "127.0.0.1".into(),
-                    http_port: 0,
+                    http_port: free_port,
                     enable_proxy_dhcp: false,
                     enable_mini_tftp: false,
                     live_iso_path: Some(live_iso.to_string_lossy().to_string()),
+                    ..Default::default()
                 },
                 None,
             )
             .await
             .unwrap();
         let port = status.http_port;
+        let session_tok = status
+            .token_http_base_url
+            .as_deref()
+            .and_then(|u| u.rsplit('/').next())
+            .unwrap()
+            .to_string();
 
         let mut vfiles = HashMap::new();
         vfiles.insert("boot.cfg".to_string(), b"kernel=b.b00\nkernelopt=runweasel ks=http://ok/ks.cfg\n".to_vec());
@@ -3621,9 +4399,16 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
         let r_ovl = http_get("GET /boot/live/headless.apkovl.tar.gz HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await;
         assert!(r_ovl.ends_with(ovl));
 
-        // 3. Complete callback flips anti-loop state -> next boot skips reinstall
-        let r_done = String::from_utf8_lossy(
+        // 3. Complete callback requires session token (unauthenticated -> 403; authenticated -> 200 & anti-loop)
+        let r_unauth = String::from_utf8_lossy(
             &http_get("GET /api/complete?uuid=test-uuid-1&mac=aa:bb:cc:11:22:33 HTTP/1.1\r\nHost: localhost\r\n\r\n".into()).await,
+        ).to_string();
+        assert!(r_unauth.contains("403 Forbidden"));
+        let r_done = String::from_utf8_lossy(
+            &http_get(format!(
+                "GET /api/complete?uuid=test-uuid-1&mac=aa:bb:cc:11:22:33&token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                session_tok
+            )).await,
         ).to_string();
         assert!(r_done.contains("200 OK"));
         let r_ipxe2 = String::from_utf8_lossy(
@@ -3714,16 +4499,15 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             _ => panic!("expected LinuxInitAlive"),
         }
 
-        // Verify SHA-256 signed SETIP payload accepts valid token and rejects tampered CIDR
+        // Verify SHA-256 signed SETIP payload accepts valid PSK token and rejects tampered CIDR
         let tok_pw = compute_l2_auth_token_from_password("s3cr3t");
-        let tok_pk = compute_l2_auth_token_from_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host");
         let signed = sign_l2_setip_payload("dc:a6:32:11:22:33", "192.168.1.250/24", "n123", &tok_pw);
         assert_eq!(
-            verify_l2_setip_payload(&signed, &[tok_pk.clone(), tok_pw.clone()]),
+            verify_l2_setip_payload(&signed, std::slice::from_ref(&tok_pw)),
             Some(("dca632112233".into(), "192.168.1.250/24".into()))
         );
         let tampered = signed.replace("192.168.1.250/24", "192.168.1.251/24");
-        assert!(verify_l2_setip_payload(&tampered, &[tok_pk, tok_pw]).is_none());
+        assert!(verify_l2_setip_payload(&tampered, &[tok_pw]).is_none());
     }
 
     #[test]
@@ -4186,6 +4970,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
                 private_key_path: None,
                 passphrase: None,
                 sudo_password: None,
+                ..Default::default()
             };
             let s_pwd = ActiveSshSession::connect(pwd_cfg, None).await.unwrap();
             let p_info = probe::run_system_probe(&s_pwd).await.unwrap();
@@ -4212,6 +4997,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
                     private_key_path: Some(kp.clone()),
                     passphrase: None,
                     sudo_password: None,
+                    ..Default::default()
                 };
                 let s_key = ActiveSshSession::connect(key_cfg, None).await.unwrap();
                 let o1 = s_key.exec_unprivileged("echo KEY_IPV4_OK", None).await.unwrap();
@@ -4227,6 +5013,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
                     private_key_path: Some(kp),
                     passphrase: None,
                     sudo_password: None,
+                    ..Default::default()
                 };
                 let s_v6 = ActiveSshSession::connect(key_v6_cfg, None).await.unwrap();
                 let o2 = s_v6.exec_unprivileged("echo KEY_FE80_OK", None).await.unwrap();
@@ -4241,7 +5028,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
     #[test]
     fn test_windows_probe_json_and_ssh_bootstrap() {
         let cmd = ssh::build_windows_ps_bootstrap_command();
-        assert!(cmd.starts_with("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "));
+        assert!(cmd.starts_with("powershell.exe -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand "));
         let encoded = cmd.split_whitespace().last().unwrap();
         assert!(!encoded.contains('"') && !encoded.contains('\''));
 
@@ -4297,6 +5084,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             transport_prefer_http: true,
             c_drive_size_gb: Some(120),
             esxi_mgmt_vmnic: None,
+            ..Default::default()
         };
         let ins = IsoInspectResult {
             file_path: "win.iso".into(),
@@ -4323,8 +5111,9 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
         };
         let (xml, ps1) = ops::os_install::build_windows_autounattend_xml(&req, &ins, 0, Some("ssh-ed25519 AAAATest"), None).unwrap();
         assert!(!xml.contains("<Name>opsadmin</Name>"));
-        assert!(ps1.contains("Resize-Partition -DriveLetter C"));
-        assert!(ps1.contains("-DriveLetter D"));
+        assert!(!ps1.contains("Resize-Partition"));
+        assert!(ps1.contains("Get-Volume -FileSystemLabel 'DATA'"));
+        assert!(ps1.contains("-NewDriveLetter D"));
 
         // Defender firewall refuses to remove protected SSH/RDP rules
         let bad_fw = WinFirewallConfigReq {
@@ -4333,6 +5122,7 @@ NIC|eno1|aa:bb:cc:dd:ee:01|up|10.0.0.2/24|10.0.0.1|223.5.5.5||1|1
             icmp_ping_action: "allow".into(),
             add_rules: vec![],
             remove_rule_names: vec!["LinuxInit-SSH".into()],
+            ..Default::default()
         };
         assert!(ops::win_init::build_win_firewall_ps1(&bad_fw, 22, 3389).is_err());
 
@@ -4430,6 +5220,7 @@ exit 0
             transport_prefer_http: true,
             c_drive_size_gb: None,
             esxi_mgmt_vmnic: Some("vmnic2".into()),
+            ..Default::default()
         };
         let ks = ops::os_install::build_esxi_ks_cfg(&ks_req, ks_req.inject_ssh_pubkey.as_deref(), true, None);
         assert!(ks.contains("--device=vmnic2"));
@@ -4551,5 +5342,203 @@ LSBLK_P|NAME="sdb" PKNAME="" PATH="/dev/sdb" TYPE="disk" SIZE="214748364800" RO=
             },
         );
         assert!(wipe_err.is_err());
+    }
+
+    // ==================== v0.5.0 Integration & Governance Tests ====================
+
+    #[test]
+    fn test_v050_local_file_path_security_guard() {
+        let tmp_dir = std::env::temp_dir().join(format!("linit_path_guard_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ok_json = tmp_dir.join("templates.json");
+        let ok_sh = tmp_dir.join("startup.sh");
+        let out_csv = tmp_dir.join("report.csv");
+        std::fs::write(&ok_json, "[]").unwrap();
+        std::fs::write(&ok_sh, "#!/bin/sh\necho ok\n").unwrap();
+
+        // 1. 合法路径通过
+        assert!(validate_local_file_path(&ok_json.to_string_lossy(), &["json"], false).is_ok());
+        assert!(validate_local_file_path(&ok_sh.to_string_lossy(), ALLOWED_SCRIPT_EXTS, false).is_ok());
+        assert!(validate_local_file_path(&out_csv.to_string_lossy(), &["csv"], true).is_ok());
+        assert_eq!(check_local_file_size(&ok_json, MAX_LOCAL_TEMPLATE_BYTES, "模板").unwrap(), 2);
+
+        // 2. 拦截空路径、控制字符、路径穿越、UNC 共享、NTFS ADS、设备路径、多点保留设备名与非法扩展名
+        assert!(validate_local_file_path("", &["json"], true).is_err());
+        assert!(validate_local_file_path("   ", &["json"], true).is_err());
+        assert!(validate_local_file_path("a\0b.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\..\secret.json", &["json"], true).is_err());
+        assert!(validate_local_file_path("../etc/passwd.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"\\.\PhysicalDrive0.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"\\?\C:\Windows\win.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"\??\C:\Windows\win.json", &["json"], true).is_err());
+        // UNC 网络共享拦截（防外网 SMB 445 NTLMv2 泄露）
+        assert!(validate_local_file_path(r"\\evil.example.com\share\tpl.json", &["json"], true).is_err());
+        assert!(validate_local_file_path("//evil.example.com/share/tpl.json", &["json"], true).is_err());
+        // NTFS ADS 拦截（索引 >= 2 或非盘符冒号）
+        assert!(validate_local_file_path(r"C:\tmp\evil.exe:fake.json", &["json"], true).is_err());
+        assert!(validate_local_file_path("evil.exe:fake.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(":stream.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"1:\fake.json", &["json"], true).is_err());
+        // 保留设备名及多点/尾空格/目录段绕过拦截
+        assert!(validate_local_file_path(r"C:\tmp\NUL.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\COM1.sh", ALLOWED_SCRIPT_EXTS, true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON.foo.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON .foo.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\CON\safe.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:NUL.json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\aux..json", &["json"], true).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\lpt9.bar.sh", ALLOWED_SCRIPT_EXTS, true).is_err());
+        // 合法类似命名不得误杀
+        let ok_console = tmp_dir.join("console.json");
+        let ok_hidden = tmp_dir.join(".hidden.json");
+        std::fs::write(&ok_console, "[]").unwrap();
+        std::fs::write(&ok_hidden, "[]").unwrap();
+        assert!(validate_local_file_path(&ok_console.to_string_lossy(), &["json"], false).is_ok());
+        assert!(validate_local_file_path(&ok_hidden.to_string_lossy(), &["json"], false).is_ok());
+
+        assert!(validate_local_file_path(&ok_sh.to_string_lossy(), &["json"], false).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\malware.exe", ALLOWED_SCRIPT_EXTS, true).is_err());
+        assert!(validate_local_file_path(&tmp_dir.join("missing.json").to_string_lossy(), &["json"], false).is_err());
+
+        // 3. inspect_private_key_file 守卫：拦截 UNC/ADS/超大文件，同时放行便携内存哨兵
+        assert!(inspect_private_key_file(r"\\attacker.local\share\id_ed25519".into(), None).is_err());
+        assert!(inspect_private_key_file(r"C:\tmp\evil.exe:id_ed25519".into(), None).is_err());
+        let oversized_key = tmp_dir.join("huge_key");
+        std::fs::write(&oversized_key, vec![b'A'; (MAX_LOCAL_KEY_BYTES as usize) + 1]).unwrap();
+        let size_err = inspect_private_key_file(oversized_key.to_string_lossy().to_string(), None).unwrap_err();
+        assert!(size_err.contains("超过上限"));
+
+        ssh::keys::clear_ephemeral_memory_keypair();
+        let _ = ssh::keys::ensure_portable_or_local_keypair(false).unwrap();
+        let sentinel_res =
+            inspect_private_key_file(ssh::keys::PORTABLE_MEMORY_KEY_SENTINEL.into(), None).unwrap();
+        assert_eq!(sentinel_res.algorithm, "ssh-ed25519");
+        ssh::keys::clear_ephemeral_memory_keypair();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_v050_app_state_cancel_and_exit_cleanup_governance() {
+        let state = AppState::default();
+        let tab1_cancel = ssh::CancelHandle::new();
+        let tab2_cancel = ssh::CancelHandle::new();
+        let batch_cancel = ssh::CancelHandle::new();
+
+        {
+            let mut cancels = state.tab_cancels.lock().await;
+            cancels.insert("tab-1".into(), tab1_cancel.clone());
+            cancels.insert("tab-2".into(), tab2_cancel.clone());
+        }
+        {
+            *state.batch_cancel_handle.lock().await = batch_cancel.clone();
+        }
+
+        assert!(!tab1_cancel.is_cancelled());
+        assert!(!tab2_cancel.is_cancelled());
+        assert!(!batch_cancel.is_cancelled());
+        assert!(!state.batch_cancel.load(Ordering::SeqCst));
+
+        // 模拟全局退出清理钩子
+        state.cleanup_all_on_exit().await;
+
+        assert!(state.batch_cancel.load(Ordering::SeqCst));
+        assert!(batch_cancel.is_cancelled());
+        assert!(tab1_cancel.is_cancelled());
+        assert!(tab2_cancel.is_cancelled());
+        assert!(state.tab_cancels.lock().await.is_empty());
+        assert!(state.tunnels.lock().await.is_empty());
+        assert!(state.tabs.lock().await.is_empty());
+        assert!(!state.netboot.status().await.running);
+    }
+
+    #[test]
+    fn test_v050_portable_key_pem_autofill() {
+        let _guard = ssh::keys::PORTABLE_KEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ssh::keys::clear_ephemeral_memory_keypair();
+        let (_pubk, path_opt, pem_opt) = ssh::keys::ensure_portable_or_local_keypair(false).unwrap();
+        assert!(path_opt.is_none());
+        let expected_pem = pem_opt.expect("expected portable in-memory PEM");
+
+        let mut cfg = SshConnectionConfig {
+            host: "10.0.0.5".into(),
+            port: 22,
+            username: "root".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: None,
+            private_key_pem: None,
+            ..Default::default()
+        };
+        populate_portable_private_key_pem(&mut cfg);
+        assert_eq!(cfg.private_key_pem.as_deref(), Some(expected_pem.as_str()));
+
+        // 哨兵路径同样自动解析为内存 PEM
+        let mut cfg_sentinel = SshConnectionConfig {
+            host: "10.0.0.5".into(),
+            port: 22,
+            username: "root".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: Some(ssh::keys::PORTABLE_MEMORY_KEY_SENTINEL.into()),
+            private_key_pem: None,
+            ..Default::default()
+        };
+        populate_portable_private_key_pem(&mut cfg_sentinel);
+        assert_eq!(cfg_sentinel.private_key_pem.as_deref(), Some(expected_pem.as_str()));
+
+        ssh::keys::clear_ephemeral_memory_keypair();
+    }
+
+    #[test]
+    fn test_v050_tauri_ts_command_contract_parity() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ts_path = manifest_dir.parent().unwrap().join("src").join("api").join("tauri.ts");
+        let lib_path = manifest_dir.join("src").join("lib.rs");
+        let ts_src = std::fs::read_to_string(&ts_path).expect("read src/api/tauri.ts");
+        let lib_src = std::fs::read_to_string(&lib_path).expect("read src-tauri/src/lib.rs");
+
+        // 提取 tauri::generate_handler![ ... ] 内全部已注册命令
+        let handler_start = lib_src
+            .find("tauri::generate_handler![")
+            .expect("missing tauri::generate_handler![");
+        let handler_tail = &lib_src[handler_start + "tauri::generate_handler![".len()..];
+        let handler_end = handler_tail.find("])").expect("missing handler closing ])");
+        let registered: std::collections::HashSet<String> = handler_tail[..handler_end]
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // 从 src/api/tauri.ts 中提取全部 invoke<...>("command_name"
+        let mut ts_commands: Vec<String> = Vec::new();
+        let mut rest = ts_src.as_str();
+        while let Some(pos) = rest.find("invoke<") {
+            let after = &rest[pos + "invoke<".len()..];
+            if let Some(open_p) = after.find("(\"") {
+                let cmd_start = &after[open_p + 2..];
+                if let Some(close_q) = cmd_start.find('"') {
+                    ts_commands.push(cmd_start[..close_q].to_string());
+                }
+            }
+            rest = after;
+        }
+
+        assert!(
+            ts_commands.len() >= 70,
+            "expected >= 70 Tauri commands in tauri.ts, found {}",
+            ts_commands.len()
+        );
+        let mut missing = Vec::new();
+        for cmd in &ts_commands {
+            if !registered.contains(cmd) {
+                missing.push(cmd.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "tauri.ts invokes commands NOT registered in lib.rs generate_handler!: {:?}",
+            missing
+        );
     }
 }

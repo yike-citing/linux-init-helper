@@ -15,6 +15,27 @@ pub const ETHERTYPE_LLDP: u16 = 0x88CC;
 pub const UDP_DISCOVER_PORT: u16 = 53535;
 pub const MDNS_PORT: u16 = 5353;
 
+/// 内核态 BPF 过滤表达式：仅捕获 0x88B5 / LLDP(0x88CC) / ARP（含 802.1Q VLAN），丢弃业务千兆流量
+pub const NPCAP_L2_BPF_FILTER: &str =
+    "ether proto 0x88b5 or ether proto 0x88cc or arp or (vlan and (ether proto 0x88b5 or ether proto 0x88cc or arp))";
+pub const NPCAP_SETIP_BPF_FILTER: &str =
+    "ether proto 0x88b5 or (vlan and ether proto 0x88b5)";
+const NPCAP_MAX_PACKETS_PER_NIC: usize = 256;
+const NPCAP_MAX_TOTAL_FRAMES: usize = 512;
+const NPCAP_SNAPLEN_BYTES: i32 = 512;
+
+/// 仅当显式开启 `LINIT_ENABLE_NPCAP_L2=1` 时才允许启动 Npcap 原始二层抓包（默认走零驱动双栈 mDNS + fe80::）
+pub fn is_raw_l2_npcap_explicitly_enabled() -> bool {
+    std::env::var("LINIT_ENABLE_NPCAP_L2")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalL2Nic {
     pub if_index: u32,
@@ -73,6 +94,7 @@ pub enum ParsedL2Frame {
         switch_port_hint: String,
         ipv4_addr: String,
         ipv6_fe80: String,
+        live_auth_mode: String,
     },
     LinuxInitSetIpOk {
         src_mac: [u8; 6],
@@ -271,6 +293,28 @@ pub struct MibIpNetTable2 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct SocketAddress {
+    pub lp_sockaddr: *const u8,
+    pub i_sockaddr_length: i32,
+}
+
+#[repr(C)]
+pub struct IpAdapterUnicastAddressLh {
+    pub length: u32,
+    pub flags: u32,
+    pub next: *mut IpAdapterUnicastAddressLh,
+    pub address: SocketAddress,
+    pub prefix_origin: i32,
+    pub suffix_origin: i32,
+    pub dad_state: i32,
+    pub valid_lifetime: u32,
+    pub preferred_lifetime: u32,
+    pub lease_lifetime: u32,
+    pub on_link_prefix_length: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PcapPkthdrWin {
     pub tv_sec: i32,
     pub tv_usec: i32,
@@ -297,22 +341,6 @@ mod win_net {
     const IF_TYPE_TUNNEL: u32 = 131;
     const AF_INET: u16 = 2;
     const AF_INET6: u16 = 23;
-
-    #[repr(C)]
-    struct IpAdapterUnicastAddressLh {
-        length: u32,
-        flags: u32,
-        next: *mut IpAdapterUnicastAddressLh,
-        lp_sockaddr: *const u8,
-        i_sockaddr_length: i32,
-        prefix_origin: i32,
-        suffix_origin: i32,
-        dad_state: i32,
-        valid_lifetime: u32,
-        preferred_lifetime: u32,
-        lease_lifetime: u32,
-        on_link_prefix_length: u8,
-    }
 
     #[repr(C)]
     struct IpAdapterAddressesPrefix {
@@ -368,7 +396,7 @@ mod win_net {
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size: u32 = 16384;
-        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0u64; (size as usize + 7) / 8];
 
         let mut ret = unsafe {
             GetAdaptersAddresses(
@@ -380,7 +408,7 @@ mod win_net {
             )
         };
         if ret == ERROR_BUFFER_OVERFLOW && size > 0 && size <= 4 * 1024 * 1024 {
-            buf.resize(size as usize, 0);
+            buf.resize((size as usize + 7) / 8, 0);
             ret = unsafe {
                 GetAdaptersAddresses(
                     AF_UNSPEC,
@@ -424,11 +452,11 @@ mod win_net {
                     while !uptr.is_null() && uguard < 64 {
                         uguard += 1;
                         let u = unsafe { &*uptr };
-                        if !u.lp_sockaddr.is_null() && u.i_sockaddr_length >= 16 {
+                        if !u.address.lp_sockaddr.is_null() && u.address.i_sockaddr_length >= 16 {
                             let sa_bytes = unsafe {
                                 std::slice::from_raw_parts(
-                                    u.lp_sockaddr,
-                                    (u.i_sockaddr_length as usize).min(28),
+                                    u.address.lp_sockaddr,
+                                    (u.address.i_sockaddr_length as usize).min(28),
                                 )
                             };
                             let fam = u16::from_ne_bytes([sa_bytes[0], sa_bytes[1]]);
@@ -685,15 +713,13 @@ pub fn compute_l2_auth_token_from_password(pwd: &str) -> String {
     hex::encode(h.finalize())
 }
 
-pub fn compute_l2_auth_token_from_pubkey(openssh_pub: &str) -> String {
-    let norm = openssh_pub
-        .split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut h = Sha256::new();
-    h.update(format!("linit-l2-pk|{}", norm).as_bytes());
-    hex::encode(h.finalize())
+#[deprecated(
+    since = "0.5.0",
+    note = "安全废弃：公开 SSH 公钥绝不可作为对称密钥计算二层认证签名，请改用零驱动 fe80::%scope_id SSH 直连配置 IP"
+)]
+pub fn compute_l2_auth_token_from_pubkey(_openssh_pub: &str) -> String {
+    // 明确拒绝使用公开 SSH 公钥派生对称密钥
+    String::new()
 }
 
 pub fn sign_l2_setip_payload(
@@ -737,7 +763,12 @@ pub fn verify_l2_setip_payload(payload: &str, auth_tokens: &[String]) -> Option<
         return None;
     }
     for tok in auth_tokens {
-        let expected = sign_l2_setip_payload(&target_mac, cidr, nonce, tok);
+        let clean_tok = tok.trim();
+        // 拒绝空 Token 或过短的弱 Token（防止已废弃公钥函数返回的空字符串被误接受）
+        if clean_tok.len() < 16 {
+            continue;
+        }
+        let expected = sign_l2_setip_payload(&target_mac, cidr, nonce, clean_tok);
         let exp_sig = expected.rsplit('|').next().unwrap_or("");
         if exp_sig.eq_ignore_ascii_case(&sig) {
             return Some((target_mac, cidr.to_string()));
@@ -812,6 +843,12 @@ fn parse_linux_init_l2_payload(
         let switch_port_hint = cols.get(9).copied().unwrap_or("").trim().to_string();
         let ipv4_addr = cols.get(10).copied().unwrap_or("").trim().to_string();
         let ipv6_fe80 = cols.get(11).copied().unwrap_or("").trim().to_string();
+        let live_auth_mode = cols
+            .get(12)
+            .copied()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         return Some(ParsedL2Frame::LinuxInitAlive {
             src_mac,
             vlan_id,
@@ -827,6 +864,7 @@ fn parse_linux_init_l2_payload(
             switch_port_hint,
             ipv4_addr,
             ipv6_fe80,
+            live_auth_mode,
         });
     }
     if let Some(rest) = text.strip_prefix("LINIT2|SETIP_OK|") {
@@ -1002,6 +1040,13 @@ mod npcap_dyn {
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const DLT_EN10MB: c_int = 1;
+    const PCAP_NETMASK_UNKNOWN: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    struct BpfProgram {
+        bf_len: u32,
+        bf_insns: *mut c_void,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1017,6 +1062,10 @@ mod npcap_dyn {
     type FnPcapNextEx = unsafe extern "C" fn(*mut c_void, *mut *const PcapPkthdrWin, *mut *const u8) -> c_int;
     type FnPcapSetNonblock = unsafe extern "C" fn(*mut c_void, c_int, *mut c_char) -> c_int;
     type FnPcapDatalink = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnPcapCompile =
+        unsafe extern "C" fn(*mut c_void, *mut BpfProgram, *const c_char, c_int, u32) -> c_int;
+    type FnPcapSetFilter = unsafe extern "C" fn(*mut c_void, *mut BpfProgram) -> c_int;
+    type FnPcapFreeCode = unsafe extern "C" fn(*mut BpfProgram);
 
     struct NpcapLib {
         module: *mut c_void,
@@ -1028,6 +1077,9 @@ mod npcap_dyn {
         next_ex: FnPcapNextEx,
         setnonblock: FnPcapSetNonblock,
         datalink: FnPcapDatalink,
+        compile: FnPcapCompile,
+        setfilter: FnPcapSetFilter,
+        freecode: FnPcapFreeCode,
     }
 
     impl Drop for NpcapLib {
@@ -1048,6 +1100,27 @@ mod npcap_dyn {
             } else {
                 Some(std::mem::transmute_copy::<*mut c_void, T>(&p))
             }
+        }
+
+        fn apply_bpf_filter(&self, handle: *mut c_void, expr: &str) -> bool {
+            let Ok(c_expr) = CString::new(expr) else {
+                return false;
+            };
+            let mut prog = BpfProgram {
+                bf_len: 0,
+                bf_insns: std::ptr::null_mut(),
+            };
+            let rc_compile = unsafe {
+                (self.compile)(handle, &mut prog, c_expr.as_ptr(), 1, PCAP_NETMASK_UNKNOWN)
+            };
+            if rc_compile != 0 {
+                return false;
+            }
+            let rc_set = unsafe { (self.setfilter)(handle, &mut prog) };
+            unsafe {
+                (self.freecode)(&mut prog);
+            }
+            rc_set == 0
         }
 
         fn load() -> Option<Self> {
@@ -1075,8 +1148,31 @@ mod npcap_dyn {
                     let next_ex: Option<FnPcapNextEx> = Self::sym(module, b"pcap_next_ex\0");
                     let setnonblock: Option<FnPcapSetNonblock> = Self::sym(module, b"pcap_setnonblock\0");
                     let datalink: Option<FnPcapDatalink> = Self::sym(module, b"pcap_datalink\0");
-                    match (open_live, close, sendpacket, next_ex, setnonblock, datalink) {
-                        (Some(ol), Some(cl), Some(sp), Some(ne), Some(sn), Some(dl)) => {
+                    let compile: Option<FnPcapCompile> = Self::sym(module, b"pcap_compile\0");
+                    let setfilter: Option<FnPcapSetFilter> = Self::sym(module, b"pcap_setfilter\0");
+                    let freecode: Option<FnPcapFreeCode> = Self::sym(module, b"pcap_freecode\0");
+                    match (
+                        open_live,
+                        close,
+                        sendpacket,
+                        next_ex,
+                        setnonblock,
+                        datalink,
+                        compile,
+                        setfilter,
+                        freecode,
+                    ) {
+                        (
+                            Some(ol),
+                            Some(cl),
+                            Some(sp),
+                            Some(ne),
+                            Some(sn),
+                            Some(dl),
+                            Some(cp),
+                            Some(sf),
+                            Some(fc),
+                        ) => {
                             let version = lib_ver
                                 .and_then(|f| {
                                     let p = f();
@@ -1097,6 +1193,9 @@ mod npcap_dyn {
                                 next_ex: ne,
                                 setnonblock: sn,
                                 datalink: dl,
+                                compile: cp,
+                                setfilter: sf,
+                                freecode: fc,
                             })
                         }
                         _ => None,
@@ -1148,7 +1247,7 @@ mod npcap_dyn {
             frames: Vec::new(),
         };
 
-        let mut open_handles: Vec<(u32, String, [u8; 6], PcapHandleGuard<'_>)> = Vec::new();
+        let mut open_handles: Vec<(u32, String, [u8; 6], usize, PcapHandleGuard<'_>)> = Vec::new();
         for nic in nics {
             if nic.npf_device.is_empty() {
                 continue;
@@ -1157,7 +1256,16 @@ mod npcap_dyn {
                 continue;
             };
             let mut errbuf = [0i8; 256];
-            let h = unsafe { (lib.open_live)(c_dev.as_ptr(), 1600, 1, 50, errbuf.as_mut_ptr()) };
+            // 截断 snaplen 为 512 字节且强制安装内核态 BPF 过滤器，彻底防止千兆业务流量打满用户态缓冲
+            let h = unsafe {
+                (lib.open_live)(
+                    c_dev.as_ptr(),
+                    NPCAP_SNAPLEN_BYTES as c_int,
+                    1,
+                    50,
+                    errbuf.as_mut_ptr(),
+                )
+            };
             if h.is_null() {
                 continue;
             }
@@ -1166,11 +1274,17 @@ mod npcap_dyn {
                 unsafe { (lib.close)(h) };
                 continue;
             }
+            if !lib.apply_bpf_filter(h, NPCAP_L2_BPF_FILTER) {
+                // 拒绝在无 BPF 过滤器的情况下裸抓全网流量
+                unsafe { (lib.close)(h) };
+                continue;
+            }
             let _ = unsafe { (lib.setnonblock)(h, 1, errbuf.as_mut_ptr()) };
             open_handles.push((
                 nic.if_index,
                 nic.friendly_name.clone(),
                 nic.mac,
+                0usize,
                 PcapHandleGuard { lib: &lib, handle: h },
             ));
         }
@@ -1180,8 +1294,8 @@ mod npcap_dyn {
         }
 
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let send_all = |handles: &[(u32, String, [u8; 6], PcapHandleGuard<'_>)]| {
-            for (_, _, src_mac, guard) in handles {
+        let send_all = |handles: &[(u32, String, [u8; 6], usize, PcapHandleGuard<'_>)]| {
+            for (_, _, src_mac, _, guard) in handles {
                 let frame = build_l2_88b5_discover_frame(*src_mac, &nonce[..12]);
                 unsafe {
                     let _ = (lib.sendpacket)(guard.handle, frame.as_ptr(), frame.len() as c_int);
@@ -1191,18 +1305,29 @@ mod npcap_dyn {
         send_all(&open_handles);
 
         let start = Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms.clamp(400, 5000));
+        let deadline = start + Duration::from_millis(timeout_ms.clamp(400, 4000));
         let mut second_sent = false;
         let mut seen_cap = 0usize;
 
-        while Instant::now() < deadline && seen_cap < 2048 {
+        while Instant::now() < deadline
+            && seen_cap < NPCAP_MAX_TOTAL_FRAMES
+            && out.frames.len() < NPCAP_MAX_TOTAL_FRAMES
+        {
             if !second_sent && start.elapsed() >= Duration::from_millis(320) {
                 send_all(&open_handles);
                 second_sent = true;
             }
             let mut any_pkt = false;
-            for (if_index, nic_name, src_mac, guard) in &open_handles {
-                for _ in 0..32 {
+            for (if_index, nic_name, src_mac, nic_pkt_cnt, guard) in &mut open_handles {
+                if *nic_pkt_cnt >= NPCAP_MAX_PACKETS_PER_NIC {
+                    continue;
+                }
+                for _ in 0..16 {
+                    if *nic_pkt_cnt >= NPCAP_MAX_PACKETS_PER_NIC
+                        || seen_cap >= NPCAP_MAX_TOTAL_FRAMES
+                    {
+                        break;
+                    }
                     let mut hdr_ptr: *const PcapPkthdrWin = std::ptr::null();
                     let mut data_ptr: *const u8 = std::ptr::null();
                     let rc = unsafe { (lib.next_ex)(guard.handle, &mut hdr_ptr, &mut data_ptr) };
@@ -1211,7 +1336,10 @@ mod npcap_dyn {
                     }
                     any_pkt = true;
                     seen_cap += 1;
-                    let caplen = unsafe { ((*hdr_ptr).caplen as usize).min(2048) };
+                    *nic_pkt_cnt += 1;
+                    let caplen = unsafe {
+                        ((*hdr_ptr).caplen as usize).min(NPCAP_SNAPLEN_BYTES as usize)
+                    };
                     let bytes = unsafe { std::slice::from_raw_parts(data_ptr, caplen) };
                     if let Some(parsed) = parse_l2_ethernet_frame(bytes) {
                         // Ignore our own echoed frames
@@ -1219,7 +1347,7 @@ mod npcap_dyn {
                             ParsedL2Frame::LinuxInitAlive { src_mac: sm, .. }
                             | ParsedL2Frame::LinuxInitSetIpOk { src_mac: sm, .. }
                             | ParsedL2Frame::ArpObservation { src_mac: sm, .. }
-                            | ParsedL2Frame::LldpObservation { src_mac: sm, .. } => sm == src_mac,
+                            | ParsedL2Frame::LldpObservation { src_mac: sm, .. } => *sm == *src_mac,
                         };
                         if !from_self {
                             out.frames.push((*if_index, nic_name.clone(), parsed));
@@ -1255,11 +1383,23 @@ mod npcap_dyn {
         for nic in selected {
             let Ok(c_dev) = CString::new(nic.npf_device.as_str()) else { continue };
             let mut errbuf = [0i8; 256];
-            let h = unsafe { (lib.open_live)(c_dev.as_ptr(), 1600, 1, 50, errbuf.as_mut_ptr()) };
+            let h = unsafe {
+                (lib.open_live)(
+                    c_dev.as_ptr(),
+                    NPCAP_SNAPLEN_BYTES as c_int,
+                    1,
+                    50,
+                    errbuf.as_mut_ptr(),
+                )
+            };
             if h.is_null() {
                 continue;
             }
             if unsafe { (lib.datalink)(h) } != DLT_EN10MB {
+                unsafe { (lib.close)(h) };
+                continue;
+            }
+            if !lib.apply_bpf_filter(h, NPCAP_SETIP_BPF_FILTER) {
                 unsafe { (lib.close)(h) };
                 continue;
             }
@@ -1277,7 +1417,8 @@ mod npcap_dyn {
 
         let want_mac = format_mac(target_mac);
         let deadline = Instant::now() + Duration::from_millis(1600);
-        while Instant::now() < deadline {
+        let mut seen = 0usize;
+        while Instant::now() < deadline && seen < 128 {
             for (nic_name, guard) in &handles {
                 let mut hdr_ptr: *const PcapPkthdrWin = std::ptr::null();
                 let mut data_ptr: *const u8 = std::ptr::null();
@@ -1285,7 +1426,10 @@ mod npcap_dyn {
                 if rc != 1 || hdr_ptr.is_null() || data_ptr.is_null() {
                     continue;
                 }
-                let caplen = unsafe { ((*hdr_ptr).caplen as usize).min(2048) };
+                seen += 1;
+                let caplen = unsafe {
+                    ((*hdr_ptr).caplen as usize).min(NPCAP_SNAPLEN_BYTES as usize)
+                };
                 let bytes = unsafe { std::slice::from_raw_parts(data_ptr, caplen) };
                 if let Some(ParsedL2Frame::LinuxInitSetIpOk { mac, applied_cidr, .. }) =
                     parse_l2_ethernet_frame(bytes)
@@ -1301,7 +1445,7 @@ mod npcap_dyn {
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(format!(
-            "已向 {} 发送经 SHA-256 签名的纯二层临时设 IP 帧（未在 1.6s 内收到回执，请重新扫描确认）",
+            "已向 {} 发送经独立预共享密钥签名的纯二层临时设 IP 帧（未在 1.6s 内收到回执，请重新扫描确认）",
             want_mac
         ))
     }
@@ -1330,38 +1474,85 @@ pub fn probe_npcap_runtime() -> NpcapRuntimeInfo {
     npcap_dyn::probe_npcap_runtime()
 }
 
+/// 仅在显式启用 Npcap (`LINIT_ENABLE_NPCAP_L2=1`) 时执行带内核态 BPF 过滤与防流量打满上限的原始二层扫描
 pub fn run_raw_l2_scan(nics: &[LocalL2Nic], timeout_ms: u64) -> RawL2ScanResult {
+    run_raw_l2_scan_if_enabled(nics, timeout_ms, is_raw_l2_npcap_explicitly_enabled())
+}
+
+/// 带显式开关的 Npcap 原始二层扫描入口
+pub fn run_raw_l2_scan_if_enabled(
+    nics: &[LocalL2Nic],
+    timeout_ms: u64,
+    explicit_enable: bool,
+) -> RawL2ScanResult {
+    if !explicit_enable {
+        return RawL2ScanResult::default();
+    }
     npcap_dyn::run_raw_l2_scan(nics, timeout_ms)
 }
 
-/// 生成鉴权 Token（优先使用私钥公钥指纹，否则使用密码）并尝试通过 Npcap `0x88B5` 或 IPv6/受限广播发送签名临时设 IP 指令
+#[cfg(target_os = "windows")]
+fn force_ipv4_unicast_if(sock: &socket2::Socket, ipv4_if_index: u32) {
+    if ipv4_if_index == 0 {
+        return;
+    }
+    use std::os::windows::io::AsRawSocket;
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    // Winsock expects IP_UNICAST_IF in network byte order (big-endian)
+    let val = ipv4_if_index.to_be_bytes();
+    unsafe {
+        let _ = setsockopt(
+            sock.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            val.as_ptr(),
+            val.len() as i32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn force_ipv4_unicast_if(_sock: &socket2::Socket, _ipv4_if_index: u32) {}
+
+/// 使用独立预共享密钥发送二层临时设 IP 指令（严禁将公开 SSH 公钥作为对称密钥；无独立密钥时明确拒绝并指引改用零驱动 `fe80::` SSH 直连）
 pub fn assign_l2_temp_ip(req: &L2TempIpReq) -> Result<String, String> {
     let target_mac_bytes =
         parse_mac_bytes(&req.target_mac).ok_or_else(|| format!("无效的目标 MAC 地址: {}", req.target_mac))?;
     let cidr = req.target_ipv4_cidr.trim();
     crate::ops::shell_util::validate_ipv4_cidr_and_gw(cidr, None)?;
 
-    let auth_token = if let Some(kp) = req
-        .private_key_path
+    // 安全强制策略：彻底废除将公开 SSH 公钥当对称密钥的反模式；无独立预共享密钥时明确禁止 SETIP！
+    let psk = req
+        .auth_password
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let info = crate::ssh::keys::inspect_local_private_key(kp, req.passphrase.as_deref())
-            .map_err(|e| format!("读取私钥计算二层签名失败: {}", e))?;
-        compute_l2_auth_token_from_pubkey(&info.public_key_openssh)
-    } else if let Some(pw) = req.auth_password.as_deref().filter(|s| !s.is_empty()) {
-        compute_l2_auth_token_from_password(pw)
-    } else {
-        return Err("请先选择预置进 Live 镜像的 SSH 私钥或填写 Root 密码用于二层指令签名".to_string());
+        .filter(|s| !s.is_empty());
+    let Some(pw) = psk else {
+        return Err(
+            "安全策略拒绝执行 L2 SETIP：禁止将公开 SSH 公钥作为对称签名密钥，且未提供独立预共享密钥。\
+             推荐直接使用零驱动 IPv6 链路本地地址 (fe80::...%scope_id) 通过 SSH 免密直连目标主机后在加密会话内配置 IP；\
+             如确需使用二层临时设 IP，必须显式填写独立预共享密钥 (auth_password)。"
+                .to_string(),
+        );
     };
+    let auth_token = compute_l2_auth_token_from_password(pw);
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let payload = sign_l2_setip_payload(&req.target_mac, cidr, &nonce[..12], &auth_token);
     let nics = enumerate_local_l2_nics();
 
-    // 1. Prefer pure L2 0x88B5 via Npcap when available
-    if probe_npcap_runtime().available {
+    // 1. Only use pure L2 0x88B5 via Npcap when explicitly enabled
+    if is_raw_l2_npcap_explicitly_enabled() && probe_npcap_runtime().available {
         if let Ok(msg) = npcap_dyn::send_l2_signed_setip(&nics, target_mac_bytes, req.scope_id, &payload) {
             return Ok(msg);
         }
@@ -1397,7 +1588,7 @@ pub fn assign_l2_temp_ip(req: &L2TempIpReq) -> Result<String, String> {
                 }
             }
         }
-        for (v4, _) in &nic.ipv4_subnets {
+        for (v4, pfx) in &nic.ipv4_subnets {
             if let Ok(sock) = socket2::Socket::new(
                 socket2::Domain::IPV4,
                 socket2::Type::DGRAM,
@@ -1408,9 +1599,17 @@ pub fn assign_l2_temp_ip(req: &L2TempIpReq) -> Result<String, String> {
                     .bind(&std::net::SocketAddrV4::new(*v4, 0).into())
                     .is_ok()
                 {
+                    force_ipv4_unicast_if(&sock, nic.ipv4_if_index);
                     let bcast = std::net::SocketAddrV4::new(Ipv4Addr::BROADCAST, UDP_DISCOVER_PORT);
                     if sock.send_to(payload.as_bytes(), &bcast.into()).is_ok() {
                         sent = true;
+                    }
+                    let dir_bcast_ip = compute_subnet_broadcast(*v4, *pfx);
+                    if dir_bcast_ip != Ipv4Addr::BROADCAST {
+                        let dir_bcast = std::net::SocketAddrV4::new(dir_bcast_ip, UDP_DISCOVER_PORT);
+                        if sock.send_to(payload.as_bytes(), &dir_bcast.into()).is_ok() {
+                            sent = true;
+                        }
                     }
                 }
             }
@@ -1419,7 +1618,7 @@ pub fn assign_l2_temp_ip(req: &L2TempIpReq) -> Result<String, String> {
 
     if sent {
         Ok(format!(
-            "已通过零驱动链路本地多播 (ff02::1) 与受限广播 (255.255.255.255) 向 {} 下发签名临时 IP 指令 ({})，请重新扫描确认",
+            "已通过零驱动链路本地多播 (ff02::1) 与受限广播 (255.255.255.255) 向 {} 下发独立预共享密钥签名临时 IP 指令 ({})，请重新扫描确认",
             format_mac(target_mac_bytes),
             cidr
         ))
@@ -1428,52 +1627,53 @@ pub fn assign_l2_temp_ip(req: &L2TempIpReq) -> Result<String, String> {
     }
 }
 
-// ==================== Layer 1: Concurrent `:22` SSH Banner Probe on Link-Local Neighbors ====================
+// ==================== Layer 1: Targeted `:22` SSH Verification (Zero Blind ND Port Scan) ====================
 
+/// 已废弃的全量 OS ND 表盲扫入口：为防止触发企业网 EDR 横向端口扫描告警，不再扫描任意无关邻居。
+/// 请改用 `probe_candidate_ipv6_ssh_hosts` 仅对已发现的 `_linux-init._tcp` / 目标候选主机做 `:22` 连通校验。
 pub async fn probe_ipv6_link_local_ssh_neighbors(
+    _nics: &[LocalL2Nic],
+    _neighbors: &[OsL2Neighbor],
+) -> Vec<Ipv6SshProbeHit> {
+    Vec::new()
+}
+
+/// 仅对已通过 `_linux-init._tcp` / `_ssh._tcp` / UDP 53535 / 0x88B5 发现的候选主机进行 `:22` 连通校验与 SSH Banner 读取
+pub async fn probe_candidate_ipv6_ssh_hosts(
     nics: &[LocalL2Nic],
-    neighbors: &[OsL2Neighbor],
+    candidates: &[(u32, String, Ipv6Addr, u16, String)],
 ) -> Vec<Ipv6SshProbeHit> {
     let nic_map: HashMap<u32, &LocalL2Nic> = nics.iter().map(|n| (n.if_index, n)).collect();
-    let mut mac_foreign_v4: HashMap<String, String> = HashMap::new();
-    let mut targets: Vec<(u32, [u8; 6], Ipv6Addr)> = Vec::new();
-    let mut seen_t: HashSet<(u32, Ipv6Addr)> = HashSet::new();
+    let mut targets: Vec<(u32, String, Ipv6Addr, u16, String)> = Vec::new();
+    let mut seen_t: HashSet<(u32, Ipv6Addr, u16)> = HashSet::new();
 
-    for nb in neighbors {
-        let Some(nic) = nic_map.get(&nb.if_index) else {
+    for (if_index, mac_str, v6, port, foreign_v4) in candidates {
+        if *if_index == 0 || !is_ipv6_link_local(*v6) {
             continue;
-        };
-        let mk = normalize_mac_key(&nb.mac_str);
-        match nb.ip {
-            IpAddr::V4(v4) => {
-                if !ipv4_matches_any_local(v4, &nic.ipv4_subnets) {
-                    mac_foreign_v4.entry(mk).or_insert_with(|| v4.to_string());
-                }
-            }
-            IpAddr::V6(v6) => {
-                if is_ipv6_link_local(v6) && seen_t.insert((nb.if_index, v6)) {
-                    targets.push((nb.if_index, nb.mac, v6));
-                }
-            }
+        }
+        let target_port = if *port == 0 { 22 } else { *port };
+        if seen_t.insert((*if_index, *v6, target_port)) {
+            targets.push((
+                *if_index,
+                mac_str.clone(),
+                *v6,
+                target_port,
+                foreign_v4.clone(),
+            ));
         }
     }
 
-    let sem = Arc::new(Semaphore::new(32));
+    let sem = Arc::new(Semaphore::new(8));
     let mut handles = Vec::with_capacity(targets.len());
-    for (if_index, mac, v6) in targets {
+    for (if_index, mac_str, v6, port, foreign_v4) in targets {
         let nic_name = nic_map
             .get(&if_index)
             .map(|n| n.friendly_name.clone())
             .unwrap_or_default();
-        let mac_str = format_mac(mac);
-        let foreign_v4 = mac_foreign_v4
-            .get(&normalize_mac_key(&mac_str))
-            .cloned()
-            .unwrap_or_default();
         let permit_sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await;
-            let sa = SocketAddrV6::new(v6, 22, 0, if_index);
+            let sa = SocketAddrV6::new(v6, port, 0, if_index);
             let Ok(Ok(mut stream)) =
                 tokio::time::timeout(Duration::from_millis(280), tokio::net::TcpStream::connect(sa))
                     .await
@@ -1490,12 +1690,12 @@ pub async fn probe_ipv6_link_local_ssh_neighbors(
                         .trim()
                         .to_string();
                     if s.is_empty() {
-                        "SSH (TCP 22 可达)".to_string()
+                        format!("SSH (TCP {} 可达)", port)
                     } else {
                         s
                     }
                 }
-                _ => "SSH (TCP 22 可达)".to_string(),
+                _ => format!("SSH (TCP {} 可达)", port),
             };
             Some(Ipv6SshProbeHit {
                 if_index,
@@ -1517,4 +1717,57 @@ pub async fn probe_ipv6_link_local_ssh_neighbors(
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_pubkey_symmetric_token_rejected_and_setip_requires_psk() {
+        let pk_tok = compute_l2_auth_token_from_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host");
+        assert!(pk_tok.is_empty(), "public SSH key must NEVER produce a symmetric auth token");
+
+        let forged = sign_l2_setip_payload("dc:a6:32:11:22:33", "192.168.1.50/24", "n1", &pk_tok);
+        assert!(verify_l2_setip_payload(&forged, &[pk_tok]).is_none());
+
+        // SETIP without independent PSK (even when private_key_path is passed) MUST be rejected with fe80:: SSH guidance
+        let req = L2TempIpReq {
+            target_mac: "dc:a6:32:11:22:33".into(),
+            target_ipv4_cidr: "192.168.1.50/24".into(),
+            scope_id: Some(12),
+            auth_password: None,
+            private_key_path: Some("C:\\Users\\demo\\.ssh\\id_ed25519".into()),
+            passphrase: None,
+        };
+        let err = assign_l2_temp_ip(&req).unwrap_err();
+        assert!(err.contains("fe80::"));
+        assert!(err.contains("公开 SSH 公钥"));
+    }
+
+    #[test]
+    fn test_raw_l2_scan_disabled_without_explicit_flag_and_bpf_filter_present() {
+        assert!(NPCAP_L2_BPF_FILTER.contains("0x88b5"));
+        assert!(NPCAP_L2_BPF_FILTER.contains("0x88cc"));
+        assert!(NPCAP_L2_BPF_FILTER.contains("arp"));
+        let res = run_raw_l2_scan_if_enabled(&[], 500, false);
+        assert!(!res.npcap_available);
+        assert!(res.frames.is_empty());
+    }
+
+    #[test]
+    fn test_win32_ip_adapter_unicast_address_lh_abi_offset_56() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<SocketAddress>(), 16);
+            assert_eq!(std::mem::align_of::<SocketAddress>(), 8);
+            assert_eq!(std::mem::offset_of!(IpAdapterUnicastAddressLh, address), 16);
+            assert_eq!(std::mem::offset_of!(IpAdapterUnicastAddressLh, prefix_origin), 32);
+            assert_eq!(
+                std::mem::offset_of!(IpAdapterUnicastAddressLh, on_link_prefix_length),
+                56
+            );
+        }
+    }
 }

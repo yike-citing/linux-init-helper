@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -6,6 +6,7 @@ import {
   Checkbox,
   Col,
   Divider,
+  Dropdown,
   Form,
   Input,
   InputNumber,
@@ -33,6 +34,8 @@ import {
   DashboardOutlined,
   DeleteOutlined,
   DisconnectOutlined,
+  DownOutlined,
+  ExclamationCircleFilled,
   ExportOutlined,
   FileTextOutlined,
   FolderOpenOutlined,
@@ -42,25 +45,31 @@ import {
   InfoCircleOutlined,
   KeyOutlined,
   LockOutlined,
+  MedicineBoxOutlined,
   OrderedListOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   RadarChartOutlined,
   ReloadOutlined,
+  RightOutlined,
   RocketOutlined,
   RollbackOutlined,
   SafetyCertificateOutlined,
   SaveOutlined,
+  SettingOutlined,
   ToolOutlined,
   UnlockOutlined,
   UserOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "../api/tauri";
 import type {
   BlockDeviceEntry,
   DiskPartitionSpec,
   DryRunStepPreview,
   FirewallRuleSpec,
+  HostPreflightReport,
   InitTemplate,
   IsoInspectResult,
   LocalKeyFileCandidate,
@@ -69,8 +78,10 @@ import type {
   MirrorLatencyResult,
   OsFamily,
   RemotePackageEntry,
+  SshConnectionConfig,
   TunnelIsoStatus,
 } from "../types";
+import type { RollbackGuardState } from "../App";
 import { CommandPreviewModal } from "./CommandPreviewModal";
 import { EsxiWorkspace } from "./EsxiWorkspace";
 import { OsDiffMatrixModal } from "./OsDiffMatrixModal";
@@ -81,8 +92,10 @@ import {
   applyTemplateToFormState,
   countCheckedItems,
   createDefaultFormState,
+  findDestructiveDiskTasks,
   formStateToBatchPlan,
   resolveDisplayPkgName,
+  summarizeKeptTemplateItems,
   type HostFormState,
   type HostTabState,
 } from "../utils/planMapper";
@@ -94,6 +107,10 @@ interface Props {
   localSshDir: string;
   templates: InitTemplate[];
   mirrors: MirrorCandidate[];
+  rollbackGuard?: RollbackGuardState;
+  onStartRollbackGuard?: (secs: number) => void;
+  onClearRollbackGuard?: () => void;
+  onReconnectAndConfirmGuard?: (nextConn: SshConnectionConfig) => Promise<void>;
   onRefreshLocalKeys: () => void;
   onRefreshTemplates: (next: InitTemplate[]) => void;
   onUpdateForm: (patch: Partial<HostFormState>) => void;
@@ -135,6 +152,10 @@ export const HostConfigPage: React.FC<Props> = ({
   localSshDir,
   templates,
   mirrors,
+  rollbackGuard,
+  onStartRollbackGuard,
+  onClearRollbackGuard,
+  onReconnectAndConfirmGuard,
   onRefreshLocalKeys,
   onRefreshTemplates,
   onUpdateForm,
@@ -153,6 +174,37 @@ export const HostConfigPage: React.FC<Props> = ({
   const [saveTplOpen, setSaveTplOpen] = useState(false);
   const [tplName, setTplName] = useState("");
   const [tplDesc, setTplDesc] = useState("");
+  const [tplReportModal, setTplReportModal] = useState<{
+    name: string;
+    kept: string[];
+    stripped: string[];
+  } | null>(null);
+
+  // 重型 Day-2 容器默认折叠为单行摘要条，展开时按需懒加载
+  const [openPkgCard, setOpenPkgCard] = useState(false);
+  const [openFwCard, setOpenFwCard] = useState(false);
+  const [openDiskCard, setOpenDiskCard] = useState(false);
+  const [openBootCard, setOpenBootCard] = useState(false);
+  const [openLiveDiskTool, setOpenLiveDiskTool] = useState(true);
+  const [templateAppliedSeq, setTemplateAppliedSeq] = useState(0);
+
+  // 60s 死人开关倒计时与确认按钮状态
+  const [guardRemainingSecs, setGuardRemainingSecs] = useState<number>(0);
+  const [confirmingGuard, setConfirmingGuard] = useState<boolean>(false);
+  const [reconnectingGuard, setReconnectingGuard] = useState<boolean>(false);
+
+  // 宿主机预检仪（Live 三步装机工作台 ①）
+  const [livePreflight, setLivePreflight] = useState<HostPreflightReport | null>(null);
+  const [livePreflightLoading, setLivePreflightLoading] = useState(false);
+
+  // 高危抹盘/裸机装机二次确认（输入设备名解锁）
+  const [deviceConfirmModal, setDeviceConfirmModal] = useState<{
+    mode: "bare_metal" | "storage_wipe" | "execute_plan";
+    targetDevice: string;
+    title: string;
+    summary: string;
+  } | null>(null);
+  const [deviceConfirmInput, setDeviceConfirmInput] = useState("");
 
   const [latencies, setLatencies] = useState<Record<string, MirrorLatencyResult>>({});
   const [testingSpeed, setTestingSpeed] = useState(false);
@@ -170,6 +222,7 @@ export const HostConfigPage: React.FC<Props> = ({
     "all" | "ops" | "bloat" | "installed" | "selected"
   >("all");
   const [pkgSearch, setPkgSearch] = useState("");
+  const [debouncedPkgSearch, setDebouncedPkgSearch] = useState("");
   const [customPkgInput, setCustomPkgInput] = useState("");
   const [remoteInstalledList, setRemoteInstalledList] = useState<
     RemotePackageEntry[]
@@ -226,10 +279,11 @@ export const HostConfigPage: React.FC<Props> = ({
   const [vlanScanEnd, setVlanScanEnd] = useState<number>(256);
   const [vlanScanning, setVlanScanning] = useState<boolean>(false);
 
-  const [isoSourceMode, setIsoSourceMode] = useState<"tunnel" | "embedded">(
+  const [isoSourceMode, setIsoSourceMode] = useState<"tunnel" | "embedded" | "cloud_image">(
     "tunnel"
   );
   const [localIsoPath, setLocalIsoPath] = useState<string>("");
+  const [linuxCloudImagePath, setLinuxCloudImagePath] = useState<string>("");
   const [embeddedIsoPath, setEmbeddedIsoPath] = useState<string>(
     probe.embedded_isos?.[0]?.remote_path || ""
   );
@@ -249,29 +303,104 @@ export const HostConfigPage: React.FC<Props> = ({
   const [installAutoReboot, setInstallAutoReboot] = useState<boolean>(true);
   const [installUseKexec, setInstallUseKexec] = useState<boolean>(false);
   const [installWinEditionIdx, setInstallWinEditionIdx] = useState<number>(1);
-  const [installAdminPwd, setInstallAdminPwd] = useState<string>("Admin@123456!");
-  const [installTargetHn, setInstallTargetHn] = useState<string>("");
   const [installEnableRdp, setInstallEnableRdp] = useState<boolean>(true);
   const [installEnableTargetSsh, setInstallEnableTargetSsh] = useState<boolean>(true);
   const [installBypassWin11, setInstallBypassWin11] = useState<boolean>(false);
   const [installVirtioDir, setInstallVirtioDir] = useState<string>("");
-  const [installStaticCidr, setInstallStaticCidr] = useState<string>("");
-  const [installStaticGw, setInstallStaticGw] = useState<string>("");
-  const [installStaticDns, setInstallStaticDns] = useState<string>("223.5.5.5");
-  const [installPreferHttp, setInstallPreferHttp] = useState<boolean>(true);
+  const [installEsxiAllowLegacyCpu, setInstallEsxiAllowLegacyCpu] = useState<boolean>(true);
+  const [installPreferTokenHttp, setInstallPreferTokenHttp] = useState<boolean>(true);
   const [installingOs, setInstallingOs] = useState<boolean>(false);
 
+  // 软件包搜索 300ms 防抖
   useEffect(() => {
-    if (probe.is_live_installer) setShowLivePanel(true);
+    const timer = setTimeout(() => {
+      setDebouncedPkgSearch(pkgSearch);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [pkgSearch]);
+
+  // 60s 死人开关倒计时器（用 ref 持有回调，避免表单每次输入重建 setInterval）
+  const onClearRollbackGuardRef = useRef(onClearRollbackGuard);
+  onClearRollbackGuardRef.current = onClearRollbackGuard;
+
+  const rollbackGuardUntil = rollbackGuard?.deadline;
+  useEffect(() => {
+    if (!rollbackGuardUntil) {
+      setGuardRemainingSecs(0);
+      return;
+    }
+    const updateTick = () => {
+      const rem = Math.max(0, Math.ceil((rollbackGuardUntil - Date.now()) / 1000));
+      setGuardRemainingSecs(rem);
+      if (rem <= 0) {
+        onClearRollbackGuardRef.current?.();
+      }
+    };
+    updateTick();
+    const timer = setInterval(updateTick, 1000);
+    return () => clearInterval(timer);
+  }, [rollbackGuardUntil]);
+
+  const handleReconnectAndConfirmRollback = async () => {
+    if (!rollbackGuard?.nextConn || !onReconnectAndConfirmGuard) return;
+    setReconnectingGuard(true);
+    try {
+      await onReconnectAndConfirmGuard(rollbackGuard.nextConn);
+    } finally {
+      setReconnectingGuard(false);
+    }
+  };
+
+  const handleConfirmRollbackGuard = async () => {
+    setConfirmingGuard(true);
+    try {
+      const res = await api.confirmNetworkRollbackGuard(tab.id);
+      if (onClearRollbackGuard) onClearRollbackGuard();
+      setGuardRemainingSecs(0);
+      message.success(res.message || "已确认新连接正常，远端自动回滚定时已取消");
+    } catch (e) {
+      message.error(`确认回滚保护失败: ${String(e)}`);
+    } finally {
+      setConfirmingGuard(false);
+    }
+  };
+
+  const refreshLivePreflight = async () => {
+    setLivePreflightLoading(true);
+    try {
+      const rep = await api.runHostPreflight();
+      setLivePreflight(rep);
+    } catch {
+      // ignore outside tauri
+    } finally {
+      setLivePreflightLoading(false);
+    }
+  };
+
+  // 修复 tunnelStatus 同步：无论 st.active 真假均刷新，切到未挂 ISO 的 Tab 立刻清零 tunnelStatus = null
+  useEffect(() => {
+    let cancelled = false;
+    if (probe.is_live_installer) {
+      setShowLivePanel(true);
+      refreshLivePreflight();
+    }
     api
       .getTabTunnelIsoStatus(tab.id)
       .then((st) => {
+        if (cancelled) return;
         if (st.active) {
           setTunnelStatus(st);
           setLocalIsoPath(st.local_iso_path);
+        } else {
+          setTunnelStatus(null);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setTunnelStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [tab.id, probe.is_live_installer]);
 
   const handleOnDemandVlanScan = async () => {
@@ -332,9 +461,52 @@ export const HostConfigPage: React.FC<Props> = ({
     }
   };
 
+  const handlePickLinuxCloudImage = async () => {
+    try {
+      const selected = await openDialog({
+        title: "选择 Linux Cloud Image 镜像文件 (.qcow2 / .raw / .xz)",
+        multiple: false,
+        directory: false,
+        filters: [
+          {
+            name: "Linux Cloud Image",
+            extensions: ["qcow2", "raw", "img", "xz", "gz"],
+          },
+        ],
+      });
+      if (typeof selected === "string" && selected) {
+        setLinuxCloudImagePath(selected);
+        setIsoSourceMode("cloud_image");
+      }
+    } catch (e) {
+      message.error(`选择 Cloud Image 失败: ${String(e)}`);
+    }
+  };
+
   const isLiveBoot = Boolean(probe.is_live_installer);
 
   const effectiveIso: IsoInspectResult | null = useMemo(() => {
+    if (isoSourceMode === "cloud_image" && linuxCloudImagePath.trim()) {
+      const fileName = linuxCloudImagePath.split(/[\\/]/).pop() || "cloud-image";
+      return {
+        file_path: linuxCloudImagePath.trim(),
+        file_name: fileName,
+        size_bytes: 0,
+        volume_id: "CLOUD_IMG",
+        distro_id: "linux_cloud",
+        distro_pretty_name: `Linux Cloud Image (${fileName})`,
+        arch: probe.arch,
+        installer_engine: "cloud_image_direct",
+        squashfs_paths: [],
+        kernel_path: "",
+        initrd_path: "",
+        boot_bios: true,
+        boot_uefi: true,
+        detail: "Linux Cloud Image 裸盘直刷 + cloud-init / 首启初始化注入",
+        os_family: "linux",
+        editions: [],
+      };
+    }
     if (isoSourceMode === "tunnel" && tunnelStatus?.active && tunnelStatus.inspected) {
       return tunnelStatus.inspected;
     }
@@ -363,7 +535,7 @@ export const HostConfigPage: React.FC<Props> = ({
       };
     }
     return null;
-  }, [isoSourceMode, tunnelStatus, embeddedIsoPath, probe.arch, probe.embedded_isos]);
+  }, [isoSourceMode, linuxCloudImagePath, tunnelStatus, embeddedIsoPath, probe.arch, probe.embedded_isos]);
 
   const workspaceLaunched = !isLiveBoot || Boolean(effectiveIso);
   const activeOsFamily: OsFamily = isLiveBoot
@@ -382,42 +554,111 @@ export const HostConfigPage: React.FC<Props> = ({
     [templates, activeOsFamily]
   );
 
-  const buildBareMetalReq = () => ({
-    iso_source: isoSourceMode,
-    local_iso_path: isoSourceMode === "tunnel" ? localIsoPath : undefined,
-    embedded_iso_path: isoSourceMode === "embedded" ? embeddedIsoPath : undefined,
-    target_disk: installDisk || "/dev/sda",
-    root_fstype: installRootFs,
-    swap_size_mb: installSwapMb,
-    root_size_percent: installRootPct,
-    data_mountpoint: installDataMp,
-    data_fstype: "ext4",
-    persist_vlan_id: installVlanId,
-    apply_init_plan: installApplyInit,
-    init_plan: installApplyInit ? formStateToBatchPlan(f, activeOsFamily) : undefined,
-    auto_reboot: installAutoReboot,
-    use_kexec: installUseKexec,
-    windows_edition_index: installWinEditionIdx,
-    admin_password: installAdminPwd || undefined,
-    target_hostname: installTargetHn.trim() || undefined,
-    enable_rdp: installEnableRdp,
-    enable_ssh_on_target: installEnableTargetSsh,
-    virtio_driver_dir: installVirtioDir.trim() || undefined,
-    bypass_win11_checks: installBypassWin11,
-    static_ip_cidr: installStaticCidr.trim() || undefined,
-    static_gateway: installStaticGw.trim() || undefined,
-    static_dns: installStaticDns
-      .split(/[,\s]+/)
+  // 合并后的唯一首启配置源：直接从工作台表单 f 推导密码、主机名、静态 IP/网关/DNS（零重复表单、零硬编码密码！）
+  const deriveUnifiedFirstBootParams = () => {
+    if (activeOsFamily === "windows") {
+      const adminPwd =
+        (f.win.enable_builtin_admin_policy && f.win.builtin_admin_new_password.trim()) ||
+        (f.win.enable_change_pwd && f.win.change_pwd?.new_password.trim()) ||
+        (f.win.enable_create_user && f.win.create_user?.password.trim()) ||
+        "";
+      const hn = f.win.enable_computer_name ? f.win.computer_name.trim() : "";
+      const ip = f.win.enable_ip_change && f.win.ip_config?.mode === "static" ? f.win.ip_config : undefined;
+      return {
+        adminPassword: adminPwd || undefined,
+        targetHostname: hn || undefined,
+        staticIpCidr: ip?.ipv4_cidr?.trim() || undefined,
+        staticGateway: ip?.gateway?.trim() || undefined,
+        staticDns: ip?.dns_servers?.length ? ip.dns_servers : undefined,
+        enableRdp: f.win.enable_rdp_config ? f.win.rdp_enabled : installEnableRdp,
+        enableSsh: f.win.enable_ssh_key || installEnableTargetSsh,
+      };
+    }
+    if (activeOsFamily === "esxi") {
+      const rootPwd =
+        (f.esxi.enable_change_pwd && f.esxi.change_pwd?.new_password.trim()) ||
+        (f.esxi.enable_create_account && f.esxi.create_account?.password.trim()) ||
+        "";
+      const hn = f.esxi.enable_hostname ? f.esxi.fqdn_hostname.trim() : "";
+      const ip = f.esxi.enable_ip_change && f.esxi.ip_config?.mode === "static" ? f.esxi.ip_config : undefined;
+      return {
+        adminPassword: rootPwd || undefined,
+        targetHostname: hn || undefined,
+        staticIpCidr: ip?.ipv4_cidr?.trim() || undefined,
+        staticGateway: ip?.gateway?.trim() || undefined,
+        staticDns: ip?.dns_servers?.length ? ip.dns_servers : undefined,
+        enableRdp: false,
+        enableSsh:
+          f.esxi.enable_ssh_key ||
+          f.esxi.ssh_service_action === "enable_on" ||
+          installEnableTargetSsh,
+      };
+    }
+    const linuxPwd =
+      (f.checkChangePwd && f.changePwdNew.trim()) ||
+      (f.checkCreateUser && f.createPassword.trim()) ||
+      "";
+    const hn = f.checkHostname ? f.newHostname.trim() : "";
+    const staticOn = f.checkIpConfig && f.ipMode === "static";
+    const dnsList = f.ipDnsText
+      .split(/[,;\s]+/)
       .map((s) => s.trim())
-      .filter(Boolean),
-    transport_prefer_http: installPreferHttp,
-    c_drive_size_gb: activeOsFamily === "windows" ? f.win.install_c_drive_gb : undefined,
-    esxi_mgmt_vmnic: activeOsFamily === "esxi" ? f.esxi.mgmt_vmnic : undefined,
-  });
+      .filter(Boolean);
+    return {
+      adminPassword: linuxPwd || undefined,
+      targetHostname: hn || undefined,
+      staticIpCidr: staticOn ? f.ipCidr.trim() || undefined : undefined,
+      staticGateway: staticOn ? f.ipGateway.trim() || undefined : undefined,
+      staticDns: staticOn && dnsList.length > 0 ? dnsList : undefined,
+      enableRdp: false,
+      enableSsh: f.checkSshKey || installEnableTargetSsh,
+    };
+  };
+
+  const buildBareMetalReq = () => {
+    const unified = deriveUnifiedFirstBootParams();
+    return {
+      iso_source: (isoSourceMode === "embedded" ? "embedded" : "tunnel") as "tunnel" | "embedded",
+      local_iso_path: isoSourceMode === "tunnel" ? localIsoPath : undefined,
+      embedded_iso_path: isoSourceMode === "embedded" ? embeddedIsoPath : undefined,
+      linux_cloud_image_path:
+        isoSourceMode === "cloud_image" ? linuxCloudImagePath.trim() || undefined : undefined,
+      target_disk: installDisk,
+      root_fstype: installRootFs,
+      swap_size_mb: installSwapMb,
+      root_size_percent: installRootPct,
+      data_mountpoint: installDataMp,
+      data_fstype: "ext4",
+      persist_vlan_id: installVlanId,
+      apply_init_plan: installApplyInit,
+      init_plan: installApplyInit ? formStateToBatchPlan(f, activeOsFamily) : undefined,
+      auto_reboot: installAutoReboot,
+      use_kexec: installUseKexec,
+      windows_edition_index: installWinEditionIdx,
+      admin_password: unified.adminPassword,
+      target_hostname: unified.targetHostname,
+      enable_rdp: unified.enableRdp,
+      enable_ssh_on_target: unified.enableSsh,
+      virtio_driver_dir: installVirtioDir.trim() || undefined,
+      bypass_win11_checks: installBypassWin11,
+      static_ip_cidr: unified.staticIpCidr,
+      static_gateway: unified.staticGateway,
+      static_dns: unified.staticDns,
+      transport_prefer_http: installPreferTokenHttp,
+      prefer_token_http: installPreferTokenHttp,
+      c_drive_size_gb: activeOsFamily === "windows" ? f.win.install_c_drive_gb : undefined,
+      esxi_mgmt_vmnic: activeOsFamily === "esxi" ? f.esxi.mgmt_vmnic : undefined,
+      esxi_allow_legacy_cpu: activeOsFamily === "esxi" ? installEsxiAllowLegacyCpu : undefined,
+    };
+  };
 
   const handlePreviewBareMetalInstall = async () => {
     if (!effectiveIso) {
-      message.warning("请先挂载目标系统 ISO 后再预览装机与初始化脚本");
+      message.warning("请先挂载目标系统 ISO 或选择 Linux Cloud Image 后再预览");
+      return;
+    }
+    if (!installDisk) {
+      message.warning("请先选择要安装操作系统的目标物理磁盘");
       return;
     }
     try {
@@ -429,9 +670,14 @@ export const HostConfigPage: React.FC<Props> = ({
     }
   };
 
-  const handleStartBareMetalInstall = async () => {
+  const requestStartBareMetalInstall = () => {
     if (!installDisk) {
       message.warning("请先选择要安装操作系统的目标物理磁盘");
+      return;
+    }
+    const targetDiskObj = physicalDisks.find((d) => d.path === installDisk);
+    if (targetDiskObj?.is_system_protected) {
+      message.error(`系统/引导盘保护硬锁：禁止向 ${installDisk} 写入系统！`);
       return;
     }
     if (isoSourceMode === "tunnel" && !tunnelStatus?.active) {
@@ -442,12 +688,42 @@ export const HostConfigPage: React.FC<Props> = ({
       message.warning("请选择引导盘内嵌的系统 ISO 镜像");
       return;
     }
+    if (isoSourceMode === "cloud_image" && !linuxCloudImagePath.trim()) {
+      message.warning("请选择本地 Linux Cloud Image (.qcow2 / .raw / .xz) 文件");
+      return;
+    }
+    const unified = deriveUnifiedFirstBootParams();
+    if (
+      (activeOsFamily === "windows" || activeOsFamily === "esxi") &&
+      !unified.adminPassword
+    ) {
+      message.warning(
+        `请先在下方【步骤 ③ 首启配置工作台 · 容器 1】设置 ${
+          activeOsFamily === "windows" ? "Administrator / 新用户" : "root / 管理员"
+        } 初始密码（已禁用不安全的默认硬编码密码）`
+      );
+      return;
+    }
+    setDeviceConfirmInput("");
+    setDeviceConfirmModal({
+      mode: "bare_metal",
+      targetDevice: installDisk,
+      title: "高危裸机抹盘安装二次确认（输入设备名解锁）",
+      summary: `即将清空物理磁盘 ${installDisk} 的全部现有分区与数据，并安装 ${
+        effectiveIso?.distro_pretty_name || "目标操作系统"
+      }。`,
+    });
+  };
+
+  const executeBareMetalInstallConfirmed = async () => {
     setInstallingOs(true);
     try {
       const res = await api.executeTabBareMetalInstall(tab.id, {
         ...buildBareMetalReq(),
         target_disk: installDisk,
       });
+      setDeviceConfirmModal(null);
+      setDeviceConfirmInput("");
       message.success(res.summary);
     } catch (e) {
       message.error(`裸机装机失败: ${String(e)}`);
@@ -502,10 +778,37 @@ export const HostConfigPage: React.FC<Props> = ({
     setSelectedTplId(id);
     const tpl = filteredTemplates.find((t) => t.id === id);
     if (!tpl) return;
-    onReplaceForm(applyTemplateToFormState(tpl.plan, f, probe));
+    const nextForm = applyTemplateToFormState(tpl.plan, f, probe);
+    onReplaceForm(nextForm);
+    if (activeOsFamily === "linux") {
+      if (nextForm.checkPackages) setOpenPkgCard(true);
+      if (nextForm.checkFirewallMgmt) setOpenFwCard(true);
+      if (nextForm.checkStorageMgmt && nextForm.storageTasks.length > 0) {
+        setOpenDiskCard(true);
+      }
+      if (nextForm.checkBootScript) setOpenBootCard(true);
+    } else {
+      setTemplateAppliedSeq((n) => n + 1);
+    }
     setTplName(tpl.name);
     setTplDesc(tpl.description);
     message.success(`已将预设模板「${tpl.name}」应用到当前页`);
+  };
+
+  const requestExecuteCurrentTab = () => {
+    const plan = formStateToBatchPlan(f, activeOsFamily);
+    const destructive = findDestructiveDiskTasks(plan, activeOsFamily);
+    if (destructive) {
+      setDeviceConfirmInput("");
+      setDeviceConfirmModal({
+        mode: "execute_plan",
+        targetDevice: destructive.targetDevice,
+        title: "高危抹盘/格式化计划二次确认（输入设备名解锁）",
+        summary: `当前待执行初始化计划包含不可逆的破坏性磁盘操作（${destructive.descriptions.join("；")}），目标磁盘原有数据将被永久销毁！`,
+      });
+      return;
+    }
+    onExecuteCurrentTab();
   };
 
   const handleSaveTemplate = async () => {
@@ -513,32 +816,44 @@ export const HostConfigPage: React.FC<Props> = ({
       message.warning("请输入预设模板名称");
       return;
     }
-    const plan = formStateToBatchPlan(f, activeOsFamily);
-    plan.enable_ip_change = false;
-    if (plan.create_user) plan.create_user.password = "";
-    if (plan.change_user_pwd) plan.change_user_pwd.new_password = "";
-    plan.root_new_password = undefined;
-    if (plan.ssh_key) plan.ssh_key.passphrase = undefined;
+    const plan = structuredClone(formStateToBatchPlan(f, activeOsFamily));
+    const clientStripped: string[] = [];
+
+    // 仅当静态 IP 模式时关闭自动切 IP 开关（保留 DHCP / VLAN / DNS 策略），并交由后端 saveTemplateWithReport 统一脱敏并报告
+    if (plan.enable_ip_change && plan.ip_config?.mode === "static") {
+      plan.enable_ip_change = false;
+      clientStripped.push("Linux 静态 IP 变更总开关已取消勾选（已保留网关/DNS/VLAN 策略）");
+    }
     if (plan.windows_plan) {
-      if (plan.windows_plan.create_user) plan.windows_plan.create_user.password = "";
-      if (plan.windows_plan.change_pwd) plan.windows_plan.change_pwd.new_password = "";
-      plan.windows_plan.builtin_admin_new_password = "";
-      if (plan.windows_plan.ssh_key) plan.windows_plan.ssh_key.passphrase = undefined;
-      plan.windows_plan.enable_storage_mgmt = false;
-      plan.windows_plan.storage_tasks = [];
+      if (plan.windows_plan.enable_ip_change && plan.windows_plan.ip_config?.mode === "static") {
+        plan.windows_plan.enable_ip_change = false;
+        clientStripped.push("Windows 静态 IP 变更总开关已取消勾选（防跨机撞 IP，已保留网关/DNS/VLAN）");
+      }
+      if (plan.windows_plan.enable_storage_mgmt || plan.windows_plan.storage_tasks.length > 0) {
+        plan.windows_plan.enable_storage_mgmt = false;
+        plan.windows_plan.storage_tasks = [];
+        clientStripped.push("windows_plan.storage_tasks (防跨机误格盘已清空磁盘任务队列)");
+      }
     }
     if (plan.esxi_plan) {
-      if (plan.esxi_plan.create_account) plan.esxi_plan.create_account.password = "";
-      if (plan.esxi_plan.change_pwd) plan.esxi_plan.change_pwd.new_password = "";
-      if (plan.esxi_plan.ssh_key) plan.esxi_plan.ssh_key.passphrase = undefined;
-      plan.esxi_plan.enable_storage_mgmt = false;
-      plan.esxi_plan.datastore_tasks = [];
+      if (plan.esxi_plan.enable_ip_change && plan.esxi_plan.ip_config?.mode === "static") {
+        plan.esxi_plan.enable_ip_change = false;
+        clientStripped.push("ESXi vmk0 静态 IP 变更总开关已取消勾选（防跨机撞 IP，已保留网关/DNS/VLAN）");
+      }
+      if (plan.esxi_plan.enable_storage_mgmt || plan.esxi_plan.datastore_tasks.length > 0) {
+        plan.esxi_plan.enable_storage_mgmt = false;
+        plan.esxi_plan.datastore_tasks = [];
+        clientStripped.push("esxi_plan.datastore_tasks (防跨机误格式化 VMFS 已清空存储队列)");
+      }
     }
-    // 防跨机误格盘：保存通用模板时自动剥离与具体块设备绑定的高危分区/格式化队列
-    plan.enable_storage_mgmt = false;
-    if (plan.storage_mgmt) plan.storage_mgmt.tasks = [];
+    if (plan.enable_storage_mgmt || (plan.storage_mgmt?.tasks?.length ?? 0) > 0) {
+      plan.enable_storage_mgmt = false;
+      if (plan.storage_mgmt) plan.storage_mgmt.tasks = [];
+      clientStripped.push("plan.storage_mgmt.tasks (防跨机误格盘已清空磁盘任务队列)");
+    }
+
     try {
-      const next = await api.saveInitTemplate({
+      const saveRes = await api.saveTemplateWithReport({
         id: "",
         name: tplName.trim(),
         description: tplDesc.trim(),
@@ -546,9 +861,17 @@ export const HostConfigPage: React.FC<Props> = ({
         os_family: activeOsFamily,
         plan,
       });
+      const next = await api.getInitTemplates();
       onRefreshTemplates(next);
       setSaveTplOpen(false);
-      message.success("已保存为新预设模板");
+      const kept = summarizeKeptTemplateItems(saveRes.template.plan, activeOsFamily);
+      const stripped = Array.from(new Set([...saveRes.stripped_fields, ...clientStripped]));
+      setTplReportModal({
+        name: saveRes.template.name,
+        kept,
+        stripped,
+      });
+      message.success(`已保存预设模板「${saveRes.template.name}」`);
     } catch (e) {
       message.error(String(e));
     }
@@ -653,7 +976,7 @@ export const HostConfigPage: React.FC<Props> = ({
           found.dns.length > 0 ? found.dns.join(", ") : "223.5.5.5, 119.29.29.29",
       });
     } else {
-      onUpdateForm({ ipNicName: nicName });
+      onUpdateForm({ ipNicName: nicName, ipConnectionName: undefined });
     }
   };
 
@@ -825,8 +1148,12 @@ export const HostConfigPage: React.FC<Props> = ({
         target_zone: f.fwTargetZone,
         add_rules: f.fwAddRules,
         remove_rule_ids: f.fwRemoveRuleIds,
+        rollback_timeout_secs: f.fwRollbackTimeoutSecs,
       });
       onProbeUpdated(next);
+      if (f.fwRollbackTimeoutSecs > 0 && onStartRollbackGuard) {
+        onStartRollbackGuard(f.fwRollbackTimeoutSecs);
+      }
       onUpdateForm({
         fwServiceAction: "keep",
         fwDefaultIncoming: "keep",
@@ -854,8 +1181,12 @@ export const HostConfigPage: React.FC<Props> = ({
         target_zone: f.fwTargetZone,
         add_rules: [],
         remove_rule_ids: [ruleId],
+        rollback_timeout_secs: f.fwRollbackTimeoutSecs,
       });
       onProbeUpdated(next);
+      if (f.fwRollbackTimeoutSecs > 0 && onStartRollbackGuard) {
+        onStartRollbackGuard(f.fwRollbackTimeoutSecs);
+      }
       onUpdateForm({
         fwRemoveRuleIds: f.fwRemoveRuleIds.filter((id) => id !== ruleId),
       });
@@ -953,9 +1284,9 @@ export const HostConfigPage: React.FC<Props> = ({
     return m;
   }, [nonDiskParts, physicalDisks]);
 
-  const hasDestructiveStorageTask = useMemo(
+  const destructiveStorageTasks = useMemo(
     () =>
-      f.storageTasks.some(
+      f.storageTasks.filter(
         (t) =>
           t.op_type === "init_disk" ||
           t.op_type === "wipe_disk" ||
@@ -963,6 +1294,8 @@ export const HostConfigPage: React.FC<Props> = ({
       ),
     [f.storageTasks]
   );
+
+  const hasDestructiveStorageTask = destructiveStorageTasks.length > 0;
 
   const handleRefreshStorage = async () => {
     setStRefreshing(true);
@@ -991,11 +1324,31 @@ export const HostConfigPage: React.FC<Props> = ({
         storageTasks: [],
         checkStorageMgmt: false,
       });
+      setDeviceConfirmModal(null);
+      setDeviceConfirmInput("");
       message.success("磁盘操作执行完毕，已刷新最新块设备与挂载信息");
     } catch (e) {
       message.error(String(e));
     } finally {
       setStApplying(false);
+    }
+  };
+
+  const requestApplyStorageNow = () => {
+    if (f.storageTasks.length === 0) return;
+    if (hasDestructiveStorageTask) {
+      const primaryTarget = destructiveStorageTasks[0].device_path;
+      setDeviceConfirmInput("");
+      setDeviceConfirmModal({
+        mode: "storage_wipe",
+        targetDevice: primaryTarget,
+        title: "高危抹盘/格式化二次确认（输入设备名解锁）",
+        summary: `任务队列包含 ${destructiveStorageTasks.length} 项高危擦除/重分区/格式化操作（目标设备：${destructiveStorageTasks
+          .map((t) => t.device_path)
+          .join(", ")}），目标数据将被永久销毁！`,
+      });
+    } else {
+      handleApplyStorageNow();
     }
   };
 
@@ -1283,7 +1636,7 @@ export const HostConfigPage: React.FC<Props> = ({
       });
     }
 
-    if (pkgFilter === "installed" || pkgSearch.trim()) {
+    if (pkgFilter === "installed" || debouncedPkgSearch.trim()) {
       for (const rp of remoteInstalledList) {
         addRow({
           key: rp.name,
@@ -1297,7 +1650,7 @@ export const HostConfigPage: React.FC<Props> = ({
       }
     }
 
-    const q = pkgSearch.trim().toLowerCase();
+    const q = debouncedPkgSearch.trim().toLowerCase();
     return rows.filter((r) => {
       const isInstall = f.packages.includes(r.canonical);
       const isRemove = f.removePackages.includes(r.canonical);
@@ -1323,68 +1676,101 @@ export const HostConfigPage: React.FC<Props> = ({
     f.removePackages,
     remoteInstalledList,
     pkgFilter,
-    pkgSearch,
+    debouncedPkgSearch,
   ]);
 
-  const renderDiskCard = (isPreMount: boolean) => (
+  const MAX_RENDERED_PKGS = 500;
+  const visiblePackageRows = useMemo(
+    () => packageRows.slice(0, MAX_RENDERED_PKGS),
+    [packageRows]
+  );
+  const pkgListTruncated = packageRows.length >= MAX_RENDERED_PKGS;
+
+  const renderDiskCard = (isPreMount: boolean) => {
+    const isExpanded = isPreMount ? openLiveDiskTool : openDiskCard;
+    const toggleExpand = () =>
+      isPreMount
+        ? setOpenLiveDiskTool((v) => !v)
+        : setOpenDiskCard((v) => !v);
+    return (
     <Col xs={24}>
       <Card
         size="small"
-        className="cluster-card"
+        className={`cluster-card day2-summary-card ${!isExpanded ? "day2-collapsed-body" : ""} ${
+          hasDestructiveStorageTask
+            ? "day2-card-danger"
+            : !isPreMount && f.checkStorageMgmt && f.storageTasks.length > 0
+              ? "day2-card-active"
+              : ""
+        }`}
         title={
-          <Space>
+          <div className="day2-card-title-trigger" onClick={toggleExpand}>
+            {isExpanded ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
             <HddOutlined style={{ color: "#1677ff" }} />
             <span>
               {isPreMount
-                ? "基础硬件工具：裸机物理磁盘分区、签名擦除与通用格式化 (NTFS / FAT32 / exFAT / ext4 / xfs)"
+                ? "独立基础硬件工具：裸机物理磁盘分区、签名擦除与通用格式化 (NTFS / FAT32 / exFAT / ext4 / xfs)"
                 : "9. 硬盘分区、格式化与挂载点管理（UUID 持久化 · 系统盘硬锁定）"}
             </span>
-          </Space>
+            {!isPreMount && (
+              <Tag
+                color={f.checkStorageMgmt && f.storageTasks.length > 0 ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {f.checkStorageMgmt && f.storageTasks.length > 0 ? "已纳入执行" : "未启用"}
+              </Tag>
+            )}
+            <Tag color="geekblue" style={{ margin: 0, fontSize: 11 }}>物理盘: {physicalDisks.length}</Tag>
+            <Tag color={usableDataDiskCount > 0 ? "success" : "default"} style={{ margin: 0, fontSize: 11 }}>
+              可用数据盘: {usableDataDiskCount}
+            </Tag>
+            {f.storageTasks.length > 0 && (
+              <Tag color="warning" style={{ margin: 0, fontSize: 11 }}>
+                待执行: {f.storageTasks.length}
+              </Tag>
+            )}
+            {hasDestructiveStorageTask && (
+              <Tag color="error" style={{ margin: 0, fontSize: 11, fontWeight: 600 }}>
+                含高危抹盘任务
+              </Tag>
+            )}
+          </div>
         }
         extra={
           <Space wrap size={6}>
-            <Tag color="geekblue">物理磁盘: {physicalDisks.length}</Tag>
-            <Tag color={usableDataDiskCount > 0 ? "success" : "default"}>
-              可用数据盘: {usableDataDiskCount}
-            </Tag>
-            <Tag color={storageInfo?.has_parted ? "cyan" : "gold"}>
-              parted: {storageInfo?.has_parted ? "就绪" : "缺失(可自动装)"}
-            </Tag>
-            <Tag color={f.storageTasks.length > 0 ? "warning" : "default"}>
-              待执行任务: {f.storageTasks.length}
-            </Tag>
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={stRefreshing}
-              onClick={handleRefreshStorage}
-            >
-              重读磁盘配置
+            {isExpanded && (
+              <>
+                <Tag color={storageInfo?.has_parted ? "cyan" : "gold"} style={{ margin: 0 }}>
+                  parted: {storageInfo?.has_parted ? "就绪" : "缺失(可自动装)"}
+                </Tag>
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  loading={stRefreshing}
+                  onClick={handleRefreshStorage}
+                >
+                  重读磁盘配置
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  danger={hasDestructiveStorageTask}
+                  icon={<PlayCircleOutlined />}
+                  loading={stApplying}
+                  disabled={f.storageTasks.length === 0}
+                  onClick={requestApplyStorageNow}
+                >
+                  立即执行磁盘操作
+                </Button>
+              </>
+            )}
+            <Button size="small" type="link" onClick={toggleExpand}>
+              {isExpanded ? "折叠" : "展开配置"}
             </Button>
-            <Popconfirm
-              title={
-                hasDestructiveStorageTask
-                  ? "高危确认：队列包含整盘擦除、重分区或格式化操作，目标数据将被永久清空！"
-                  : `确认立即对主机 (${probe.connected_host}) 执行 ${f.storageTasks.length} 项磁盘任务？`
-              }
-              description="系统盘/Live 引导盘硬锁定已开启。"
-              okButtonProps={{ danger: hasDestructiveStorageTask }}
-              onConfirm={handleApplyStorageNow}
-            >
-              <Button
-                size="small"
-                type="primary"
-                danger={hasDestructiveStorageTask}
-                icon={<PlayCircleOutlined />}
-                loading={stApplying}
-                disabled={f.storageTasks.length === 0}
-              >
-                立即执行磁盘操作
-              </Button>
-            </Popconfirm>
           </Space>
         }
       >
+        {isExpanded && (
         <Row gutter={16}>
           <Col xs={24} lg={11}>
             <Space direction="vertical" size={8} style={{ width: "100%" }}>
@@ -1720,9 +2106,11 @@ export const HostConfigPage: React.FC<Props> = ({
             </div>
           </Col>
         </Row>
+        )}
       </Card>
     </Col>
-  );
+    );
+  };
 
   return (
     <div className="host-config-page">
@@ -1807,22 +2195,48 @@ export const HostConfigPage: React.FC<Props> = ({
           </Space>
 
           <Space size={6}>
-            <Button
-              size="small"
-              type={showLivePanel ? "primary" : "default"}
-              ghost={showLivePanel}
-              icon={<RocketOutlined />}
-              onClick={() => setShowLivePanel((v) => !v)}
-            >
-              {probe.is_live_installer ? "裸机装机控制台" : "裸机装机 / VLAN"}
-            </Button>
-            <Button
-              size="small"
-              icon={<InfoCircleOutlined />}
-              onClick={() => setOsDiffOpen(true)}
-            >
-              各系统组件差异对照
-            </Button>
+            {isLiveBoot ? (
+              <Button
+                size="small"
+                icon={<InfoCircleOutlined />}
+                onClick={() => setOsDiffOpen(true)}
+              >
+                系统差异对照
+              </Button>
+            ) : (
+              <Dropdown
+                trigger={["click"]}
+                menu={{
+                  items: [
+                    {
+                      key: "toggle_live",
+                      danger: !showLivePanel,
+                      icon: <WarningOutlined />,
+                      label: showLivePanel
+                        ? "隐藏裸机重装 / VLAN 工具"
+                        : "展开裸机重装 / VLAN 探测工具（高危）",
+                      onClick: () => setShowLivePanel((v) => !v),
+                    },
+                    {
+                      key: "os_diff",
+                      icon: <InfoCircleOutlined />,
+                      label: "各系统组件差异对照矩阵",
+                      onClick: () => setOsDiffOpen(true),
+                    },
+                    {
+                      key: "confirm_guard",
+                      icon: <SafetyCertificateOutlined />,
+                      label: "确认网络/防火墙回滚保护正常（取消回滚）",
+                      onClick: handleConfirmRollbackGuard,
+                    },
+                  ],
+                }}
+              >
+                <Button size="small" icon={<SettingOutlined />}>
+                  高级 / 危险工具 <DownOutlined style={{ fontSize: 10 }} />
+                </Button>
+              </Dropdown>
+            )}
             <Tooltip title="重新采集远端系统最新状态">
               <Button
                 size="small"
@@ -1844,6 +2258,59 @@ export const HostConfigPage: React.FC<Props> = ({
           </Space>
         </div>
 
+        {/* 60s 死人开关回滚保护倒计时条 */}
+        {guardRemainingSecs > 0 && (() => {
+          const waitingNewIp = Boolean(
+            rollbackGuard?.expectedIp &&
+              probe.connected_host !== rollbackGuard.expectedIp
+          );
+          return (
+            <Alert
+              type={waitingNewIp ? "error" : "warning"}
+              showIcon
+              style={{ marginBottom: 8, padding: "5px 12px" }}
+              message={
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                  <span>
+                    {waitingNewIp ? (
+                      <>
+                        <strong>
+                          60s 死人开关回滚保护进行中（剩余 {guardRemainingSecs}s）· 当前仍连在旧 IP ({probe.connected_host})
+                        </strong>
+                        ：目标新 IP 为 <Typography.Text code>{rollbackGuard?.expectedIp}</Typography.Text>，请先重连至新 IP 验证连通性并取消回滚，否则倒计时结束将自动恢复旧配置。
+                      </>
+                    ) : (
+                      <>
+                        <strong>60s 死人开关回滚保护已激活（剩余 {guardRemainingSecs}s）</strong>：若新 IP 或防火墙导致失联，远端将在倒计时结束后自动恢复旧配置。
+                      </>
+                    )}
+                  </span>
+                  <Space size={6}>
+                    {waitingNewIp && rollbackGuard?.nextConn && onReconnectAndConfirmGuard && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={reconnectingGuard}
+                        onClick={handleReconnectAndConfirmRollback}
+                      >
+                        立即重连新 IP 并取消回滚
+                      </Button>
+                    )}
+                    <Button
+                      size="small"
+                      type={waitingNewIp ? "default" : "primary"}
+                      loading={confirmingGuard}
+                      onClick={handleConfirmRollbackGuard}
+                    >
+                      {waitingNewIp ? "在当前连接取消回滚" : "确认新连接正常（取消回滚定时）"}
+                    </Button>
+                  </Space>
+                </div>
+              }
+            />
+          );
+        })()}
+
         <div
           style={{
             display: "flex",
@@ -1855,7 +2322,7 @@ export const HostConfigPage: React.FC<Props> = ({
         >
           {isLiveBoot && !workspaceLaunched ? (
             <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-              当前处于 Live 裸机引导待命态：请先在下方【容器 0】挂载目标系统 ISO 以自动启动对应的 Linux / Windows / ESXi 初始化工作台（下方基础硬件磁盘格式化与签名擦除工具可直接独立使用）。
+              当前处于 Live 裸机三步装机工作台：① 核对宿主机预检与 VLAN → ② 挂载 OS ISO 或选择 Linux Cloud Image (.qcow2/.raw/.xz) → ③ 在唯一首启配置源中完成密码/IP/主机名/SSH 配置并一键装机。
             </Typography.Text>
           ) : (
             <>
@@ -1912,21 +2379,15 @@ export const HostConfigPage: React.FC<Props> = ({
                     <Button icon={<CodeOutlined />} onClick={handlePreviewBareMetalInstall}>
                       预览装机与初始化脚本
                     </Button>
-                    <Popconfirm
-                      title={`确认擦除 ${installDisk || "所选磁盘"} 并安装 ${effectiveIso?.distro_pretty_name || "系统"} 吗？`}
-                      okText="确认擦除并安装"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={handleStartBareMetalInstall}
+                    <Button
+                      type="primary"
+                      danger
+                      icon={<RocketOutlined />}
+                      loading={installingOs}
+                      onClick={requestStartBareMetalInstall}
                     >
-                      <Button
-                        type="primary"
-                        danger
-                        icon={<RocketOutlined />}
-                        loading={installingOs}
-                      >
-                        开始裸机安装并执行初始化 ({checkedCount}项)
-                      </Button>
-                    </Popconfirm>
+                      开始裸机安装并执行初始化 ({checkedCount}项)
+                    </Button>
                   </>
                 ) : (
                   <>
@@ -1938,7 +2399,7 @@ export const HostConfigPage: React.FC<Props> = ({
                       icon={<PlayCircleOutlined />}
                       loading={tab.execStatus === "running"}
                       disabled={checkedCount === 0}
-                      onClick={onExecuteCurrentTab}
+                      onClick={requestExecuteCurrentTab}
                     >
                       执行当前主机 ({checkedCount}项)
                     </Button>
@@ -1949,7 +2410,7 @@ export const HostConfigPage: React.FC<Props> = ({
                       disabled={connectedTabCount < 1}
                       onClick={onOpenMultiTabExec}
                     >
-                      多线程并发执行 ({connectedTabCount}台已连)
+                      多线程并发执行 ({connectedTabCount}台运行机)
                     </Button>
                   </>
                 )}
@@ -1961,36 +2422,135 @@ export const HostConfigPage: React.FC<Props> = ({
 
       {/* 单页聚类容器全量展示（2列紧凑网格） */}
       <Row gutter={[14, 14]} style={{ padding: "12px 16px 20px" }}>
-        {/* 容器 0：裸机系统安装、SSH 加密隧道挂载 ISO 与 VLAN 1..4094 选路中心 */}
+        {/* Live 三步装机工作台（步骤 ① 与 步骤 ②）或运行态高危工具折叠区 */}
         {showLivePanel && (
           <Col span={24}>
             <Card
               size="small"
               className="cluster-card"
-              style={{ borderColor: "#91caff", background: "#f8fbff" }}
+              style={{
+                borderColor: isLiveBoot ? "#91caff" : "#ffa39e",
+                background: isLiveBoot ? "#f8fbff" : "#fff7f6",
+              }}
               title={
-                <Space>
-                  <RocketOutlined style={{ color: "#1677ff" }} />
-                  <span>0. 跨生态裸机系统安装（Linux / Windows / ESXi）、高速 HTTP / SSH 隧道挂载与全 VLAN 选路中心</span>
-                  {probe.is_live_installer && (
+                <Space wrap>
+                  <RocketOutlined style={{ color: isLiveBoot ? "#1677ff" : "#cf1322" }} />
+                  <span>
+                    {isLiveBoot
+                      ? "Live 三步装机工作台 · ① 网络/VLAN 与宿主机预检 → ② 镜像源 (ISO / Linux Cloud Image) 与目标盘 → ③ 唯一首启配置"
+                      : "高危工具：运行态主机裸机重装 / VLAN 探测（请谨慎操作）"}
+                  </span>
+                  {isLiveBoot && (
                     <Tag color="processing" style={{ margin: 0 }}>
-                      已识别为 Live 装机引导环境
+                      Live 引导态独占模式
                     </Tag>
                   )}
                 </Space>
               }
               extra={
-                <Button size="small" type="text" onClick={() => setShowLivePanel(false)}>
-                  折叠
-                </Button>
+                !isLiveBoot && (
+                  <Button size="small" type="text" onClick={() => setShowLivePanel(false)}>
+                    收起高危工具
+                  </Button>
+                )
               }
             >
+              {!isLiveBoot && (
+                <Alert
+                  type="error"
+                  showIcon
+                  style={{ marginBottom: 10, padding: "5px 10px" }}
+                  message="警告：当前连接的是正在运行的生产主机，而非 Live 内存引导盘！严禁误触裸机装机抹除系统盘。"
+                />
+              )}
+
+              {/* 宿主机预检摘要条（Live 步骤 ①） */}
+              {isLiveBoot && (
+                <div
+                  style={{
+                    marginBottom: 10,
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    background: "#ffffff",
+                    border: "1px solid #dbeafe",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <Space wrap size={6}>
+                    <MedicineBoxOutlined style={{ color: "#1677ff" }} />
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      ① 宿主机预检状态：
+                    </Typography.Text>
+                    {livePreflight ? (
+                      <>
+                        <Tag color={livePreflight.is_elevated_admin ? "success" : "warning"} style={{ margin: 0, fontSize: 11 }}>
+                          UAC: {livePreflight.is_elevated_admin ? "管理员" : "普通权限"}
+                        </Tag>
+                        <Tag
+                          color={
+                            livePreflight.firewall_public_active &&
+                            !livePreflight.firewall_inbound_rule_present
+                              ? "error"
+                              : "success"
+                          }
+                          style={{ margin: 0, fontSize: 11 }}
+                        >
+                          Defender 入站:{" "}
+                          {livePreflight.firewall_public_active &&
+                          !livePreflight.firewall_inbound_rule_present
+                            ? "未放行(Token-HTTP可能受阻)"
+                            : "正常"}
+                        </Tag>
+                        <Tag
+                          color={livePreflight.port_conflicts.length > 0 ? "error" : "success"}
+                          style={{ margin: 0, fontSize: 11 }}
+                        >
+                          端口冲突: {livePreflight.port_conflicts.length}
+                        </Tag>
+                        {livePreflight.firewall_public_active &&
+                          !livePreflight.firewall_inbound_rule_present &&
+                          livePreflight.firewall_fix_cmd && (
+                            <Button
+                              size="small"
+                              type="link"
+                              icon={<CopyOutlined />}
+                              style={{ padding: 0, height: "auto", fontSize: 11 }}
+                              onClick={() => {
+                                navigator.clipboard?.writeText(livePreflight.firewall_fix_cmd);
+                                message.success("已复制 Defender 防火墙放行命令");
+                              }}
+                            >
+                              复制放行命令
+                            </Button>
+                          )}
+                      </>
+                    ) : (
+                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                        {livePreflightLoading ? "检测中..." : "未体检"}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                  <Button
+                    size="small"
+                    icon={<ReloadOutlined />}
+                    loading={livePreflightLoading}
+                    onClick={refreshLivePreflight}
+                  >
+                    重检宿主机
+                  </Button>
+                </div>
+              )}
+
               <Row gutter={[14, 12]}>
-                {/* A. VLAN 扫描结果与按需重扫 */}
+                {/* ① 被动/按需 VLAN 扫描结果 */}
                 <Col xs={24} lg={11}>
                   <div style={{ marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                     <Typography.Text strong style={{ fontSize: 13 }}>
-                      A. VLAN 1~4094 DHCP 与连通性扫描结果
+                      ① 网络 / 被动 VLAN 1~4094 探测与连通性
                     </Typography.Text>
                     <Space size={4}>
                       <Select
@@ -2019,9 +2579,9 @@ export const HostConfigPage: React.FC<Props> = ({
                     size="small"
                     pagination={false}
                     rowKey="interface_name"
-                    scroll={{ y: 150 }}
+                    scroll={{ y: 155 }}
                     dataSource={probe.discovered_vlans || []}
-                    locale={{ emptyText: "暂未扫描到 VLAN DHCP 记录；可点击右上角「重扫」按需探测" }}
+                    locale={{ emptyText: "暂未发现 VLAN DHCP 记录；点击右上角「重扫」按需探测" }}
                     columns={[
                       {
                         title: "VLAN",
@@ -2073,21 +2633,22 @@ export const HostConfigPage: React.FC<Props> = ({
                   />
                 </Col>
 
-                {/* B. 镜像源与 SSH 加密隧道挂载 + C. 磁盘装机参数 */}
+                {/* ② 镜像源 (ISO / Linux Cloud Image 直刷) + 目标物理盘与装机开关 */}
                 <Col xs={24} lg={13}>
                   <Space direction="vertical" style={{ width: "100%" }} size={8}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                       <Typography.Text strong style={{ fontSize: 13 }}>
-                        B. 目标系统 ISO 来源
+                        ② 装机镜像源（挂载 ISO 或 Linux Cloud Image 直刷）
                       </Typography.Text>
                       <Radio.Group
                         size="small"
                         value={isoSourceMode}
                         onChange={(e) => setIsoSourceMode(e.target.value)}
                       >
-                        <Radio.Button value="tunnel">SSH 加密隧道直挂本机 ISO</Radio.Button>
+                        <Radio.Button value="tunnel">挂载本机 OS ISO</Radio.Button>
+                        <Radio.Button value="cloud_image">Linux Cloud Image</Radio.Button>
                         <Radio.Button value="embedded" disabled={!probe.embedded_isos?.length}>
-                          引导盘内嵌 ISO ({probe.embedded_isos?.length || 0})
+                          内嵌 ISO ({probe.embedded_isos?.length || 0})
                         </Radio.Button>
                       </Radio.Group>
                     </div>
@@ -2130,6 +2691,23 @@ export const HostConfigPage: React.FC<Props> = ({
                           </Button>
                         )}
                       </Space.Compact>
+                    ) : isoSourceMode === "cloud_image" ? (
+                      <Space.Compact style={{ width: "100%" }}>
+                        <Input
+                          size="small"
+                          placeholder="选择本地 Linux Cloud Image（.qcow2 / .raw / .img / .xz，秒级裸盘直刷 + cloud-init）"
+                          value={linuxCloudImagePath}
+                          onChange={(e) => setLinuxCloudImagePath(e.target.value)}
+                        />
+                        <Button
+                          size="small"
+                          type="primary"
+                          icon={<FolderOpenOutlined />}
+                          onClick={handlePickLinuxCloudImage}
+                        >
+                          选择 Cloud Image
+                        </Button>
+                      </Space.Compact>
                     ) : (
                       <Select
                         size="small"
@@ -2143,7 +2721,7 @@ export const HostConfigPage: React.FC<Props> = ({
                       />
                     )}
 
-                    {tunnelStatus?.active && tunnelStatus.inspected && (
+                    {isoSourceMode === "tunnel" && tunnelStatus?.active && tunnelStatus.inspected && (
                       <Alert
                         type="success"
                         showIcon
@@ -2161,10 +2739,20 @@ export const HostConfigPage: React.FC<Props> = ({
                       />
                     )}
 
+                    {isoSourceMode === "cloud_image" && linuxCloudImagePath.trim() && (
+                      <Alert
+                        type="success"
+                        showIcon
+                        style={{ padding: "4px 10px", fontSize: 12 }}
+                        message={`已就绪 Linux Cloud Image 直刷：${linuxCloudImagePath.split(/[\\/]/).pop()}`}
+                        description="将直接把 Cloud Image 写入目标物理磁盘并自动扩容分区，且联动下方「步骤 ③」中的密码/主机名/SSH 公钥/静态 IP 注入首启配置。"
+                      />
+                    )}
+
                     <Divider style={{ margin: "2px 0" }} />
 
                     <Typography.Text strong style={{ fontSize: 13 }}>
-                      C. 目标物理磁盘、分区布局与装机后持久化
+                      目标物理磁盘、分区布局与传输选项（密码/IP/主机名统一在下方「步骤 ③」配置，无重复表单）
                     </Typography.Text>
                     <Row gutter={[8, 6]}>
                       <Col span={12}>
@@ -2188,7 +2776,7 @@ export const HostConfigPage: React.FC<Props> = ({
                         />
                       </Col>
 
-                      {tunnelStatus?.inspected?.os_family === "windows" ? (
+                      {effectiveIso?.os_family === "windows" ? (
                         <>
                           <Col span={12}>
                             <Select
@@ -2197,75 +2785,14 @@ export const HostConfigPage: React.FC<Props> = ({
                               placeholder="选择 Windows 版本 (WIM Index)"
                               value={installWinEditionIdx}
                               onChange={setInstallWinEditionIdx}
-                              options={(tunnelStatus.inspected.editions?.length
-                                ? tunnelStatus.inspected.editions
+                              options={(effectiveIso.editions?.length
+                                ? effectiveIso.editions
                                 : [{ index: 1, name: "Default", display_name: "Index 1 (默认版本)" }]
                               ).map((ed) => ({
                                 value: ed.index,
                                 label: `Index ${ed.index}: ${ed.display_name}`,
                               }))}
                             />
-                          </Col>
-                          <Col span={8}>
-                            <Input.Password
-                              size="small"
-                              addonBefore="Admin密码"
-                              value={installAdminPwd}
-                              onChange={(e) => setInstallAdminPwd(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="计算机名"
-                              placeholder="WIN-NODE-01"
-                              value={installTargetHn}
-                              onChange={(e) => setInstallTargetHn(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="静态IP"
-                              placeholder="留空DHCP，如 10.0.1.10/24"
-                              value={installStaticCidr}
-                              onChange={(e) => setInstallStaticCidr(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="网关"
-                              placeholder="10.0.1.1"
-                              value={installStaticGw}
-                              onChange={(e) => setInstallStaticGw(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={6}>
-                            <Input
-                              size="small"
-                              addonBefore="DNS"
-                              value={installStaticDns}
-                              onChange={(e) => setInstallStaticDns(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={10}>
-                            <Space.Compact style={{ width: "100%" }}>
-                              <Input
-                                size="small"
-                                placeholder="可选 VirtIO/RAID 驱动目录 ($WinPE$Driver$)"
-                                value={installVirtioDir}
-                                onChange={(e) => setInstallVirtioDir(e.target.value)}
-                              />
-                              <Button
-                                size="small"
-                                icon={<FolderOpenOutlined />}
-                                onClick={async () => {
-                                  const d = await api.pickDirectory("选择 VirtIO / RAID 驱动目录");
-                                  if (d) setInstallVirtioDir(d);
-                                }}
-                              />
-                            </Space.Compact>
                           </Col>
                           <Col span={10}>
                             <InputNumber
@@ -2284,12 +2811,30 @@ export const HostConfigPage: React.FC<Props> = ({
                             />
                           </Col>
                           <Col span={14}>
+                            <Space.Compact style={{ width: "100%" }}>
+                              <Input
+                                size="small"
+                                placeholder="可选 VirtIO/RAID 驱动目录 ($WinPE$Driver$)"
+                                value={installVirtioDir}
+                                onChange={(e) => setInstallVirtioDir(e.target.value)}
+                              />
+                              <Button
+                                size="small"
+                                icon={<FolderOpenOutlined />}
+                                onClick={async () => {
+                                  const d = await api.pickDirectory("选择 VirtIO / RAID 驱动目录");
+                                  if (d) setInstallVirtioDir(d);
+                                }}
+                              />
+                            </Space.Compact>
+                          </Col>
+                          <Col span={24}>
                             <Space wrap size={10}>
                               <Checkbox checked={installEnableRdp} onChange={(e) => setInstallEnableRdp(e.target.checked)}>
-                                开启远程桌面 (RDP 3389)
+                                首启开启 RDP (3389)
                               </Checkbox>
                               <Checkbox checked={installEnableTargetSsh} onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}>
-                                开启 Windows OpenSSH 并注入公钥
+                                首启安装 OpenSSH 并注入公钥
                               </Checkbox>
                               <Checkbox checked={installBypassWin11} onChange={(e) => setInstallBypassWin11(e.target.checked)}>
                                 绕过 Win11 TPM/SecureBoot
@@ -2297,57 +2842,34 @@ export const HostConfigPage: React.FC<Props> = ({
                             </Space>
                           </Col>
                         </>
-                      ) : tunnelStatus?.inspected?.os_family === "esxi" ? (
+                      ) : effectiveIso?.os_family === "esxi" ? (
                         <>
                           <Col span={12}>
-                            <Input.Password
-                              size="small"
-                              addonBefore="root密码"
-                              placeholder="需符合 ESXi 复杂度"
-                              value={installAdminPwd}
-                              onChange={(e) => setInstallAdminPwd(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="主机名"
-                              placeholder="esxi-01.lab"
-                              value={installTargetHn}
-                              onChange={(e) => setInstallTargetHn(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="管理IP"
-                              placeholder="留空DHCP，如 10.0.1.20/24"
-                              value={installStaticCidr}
-                              onChange={(e) => setInstallStaticCidr(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              addonBefore="网关"
-                              placeholder="10.0.1.1"
-                              value={installStaticGw}
-                              onChange={(e) => setInstallStaticGw(e.target.value)}
-                            />
-                          </Col>
-                          <Col span={8}>
                             <Select
                               size="small"
                               style={{ width: "100%" }}
                               value={f.esxi.mgmt_vmnic}
                               onChange={(v) => onUpdateForm({ esxi: { ...f.esxi, mgmt_vmnic: v } })}
-                              options={["vmnic0", "vmnic1", "vmnic2", "vmnic3"].map((v) => ({ value: v, label: `管理口: ${v}` }))}
+                              options={["vmnic0", "vmnic1", "vmnic2", "vmnic3"].map((v) => ({ value: v, label: `管理物理口: ${v}` }))}
                             />
                           </Col>
-                          <Col span={16}>
-                            <Checkbox checked={installEnableTargetSsh} onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}>
-                              首启自动开启 ESXi SSH / Shell 并写入 root 公钥（单盘自动执行 RAM 预加载 + %pre 清理）
-                            </Checkbox>
+                          <Col span={24}>
+                            <Space wrap size={10}>
+                              <Checkbox
+                                checked={installEsxiAllowLegacyCpu}
+                                onChange={(e) => setInstallEsxiAllowLegacyCpu(e.target.checked)}
+                              >
+                                <Typography.Text strong>
+                                  ESXi 8 允许旧型号 CPU (allowLegacyCPU=TRUE)
+                                </Typography.Text>
+                              </Checkbox>
+                              <Checkbox
+                                checked={installEnableTargetSsh}
+                                onChange={(e) => setInstallEnableTargetSsh(e.target.checked)}
+                              >
+                                首启自动开启 ESXi TSM-SSH / Shell 并注入 root 公钥
+                              </Checkbox>
+                            </Space>
                           </Col>
                         </>
                       ) : (
@@ -2418,7 +2940,7 @@ export const HostConfigPage: React.FC<Props> = ({
                               checked={installApplyInit}
                               onChange={(e) => setInstallApplyInit(e.target.checked)}
                             >
-                              装机联动执行下方已勾选的 [{osFamilyLabel(activeOsFamily)}] 初始化工作台配置
+                              联动下方「步骤 ③」[{osFamilyLabel(activeOsFamily)}] 首启配置
                             </Checkbox>
                           )}
                           {(!effectiveIso?.os_family || effectiveIso.os_family === "linux") && (
@@ -2430,10 +2952,10 @@ export const HostConfigPage: React.FC<Props> = ({
                             </Checkbox>
                           )}
                           <Checkbox
-                            checked={installPreferHttp}
-                            onChange={(e) => setInstallPreferHttp(e.target.checked)}
+                            checked={installPreferTokenHttp}
+                            onChange={(e) => setInstallPreferTokenHttp(e.target.checked)}
                           >
-                            优先同网段 HTTP 直出
+                            优先 Token-HTTP 传输（高速免瓶颈）
                           </Checkbox>
                           <Checkbox
                             checked={installAutoReboot}
@@ -2441,23 +2963,16 @@ export const HostConfigPage: React.FC<Props> = ({
                           >
                             完成后自动重启
                           </Checkbox>
-                          <Popconfirm
-                            title={`确认擦除 ${installDisk || "所选磁盘"} 并安装操作系统吗？`}
-                            description="此操作将重建目标磁盘 GPT 分区表，请确认未选错数据盘！"
-                            okText="确认擦除并安装"
-                            okButtonProps={{ danger: true }}
-                            onConfirm={handleStartBareMetalInstall}
+                          <Button
+                            size="small"
+                            type="primary"
+                            danger
+                            icon={<RocketOutlined />}
+                            loading={installingOs}
+                            onClick={requestStartBareMetalInstall}
                           >
-                            <Button
-                              size="small"
-                              type="primary"
-                              danger
-                              icon={<RocketOutlined />}
-                              loading={installingOs}
-                            >
-                              开始裸机安装系统
-                            </Button>
-                          </Popconfirm>
+                            开始裸机安装系统
+                          </Button>
                         </Space>
                       </Col>
                     </Row>
@@ -2468,47 +2983,69 @@ export const HostConfigPage: React.FC<Props> = ({
           </Col>
         )}
 
-        {/* 三态工作台分发：Live未挂ISO -> 待命提示+基础硬件磁盘工具；挂ISO/直连 -> 对应生态工作台 */}
+        {/* 二元生命态工作台分发：Live 未选镜像 -> 待命提示 + 独立硬件磁盘工具；Live 已选镜像 -> 步骤 ③ 唯一首启配置源；运行态 -> 核心一页直达 + Day-2 懒加载折叠 */}
         {isLiveBoot && !workspaceLaunched ? (
           <>
             <Col span={24}>
               <Alert
                 type="info"
                 showIcon
-                message="尚未挂载目标系统 ISO，系统初始化工作台已保持待命（未加载任何系统专属表单）"
-                description="请先在上方【容器 0】通过 SSH 加密隧道挂载或选择内嵌 ISO。程序会自动识别镜像为 Linux / Windows 还是 VMware ESXi，并立即启动对应的专属初始化工作台。挂载前，下方基础硬件磁盘分区、签名擦除与通用格式化工具仍可直接独立使用。"
+                message="步骤 ③ 待命：请先在上方「步骤 ②」挂载目标系统 ISO 或选择 Linux Cloud Image (.qcow2/.raw/.xz)"
+                description="程序会自动识别目标系统类型（Linux / Windows / VMware ESXi），并在此处展开合并后的唯一首启配置工作台（密码、主机名、静态 IP、SSH 公钥均在此单点配置）。挂载前，下方独立基础硬件磁盘分区、签名擦除与通用格式化工具可直接独立使用。"
               />
             </Col>
             {renderDiskCard(true)}
           </>
-        ) : activeOsFamily === "windows" ? (
-          <Col span={24}>
-            <WindowsWorkspace
-              tabId={tab.id}
-              probe={probe}
-              isLiveInstallMode={isLiveBoot}
-              plan={f.win}
-              localKeys={localKeys}
-              localSshDir={localSshDir}
-              onChange={(nextWin) => onUpdateForm({ win: nextWin })}
-              onRefreshProbe={onRefreshProbe}
-              onProbeUpdated={onProbeUpdated}
-            />
-          </Col>
-        ) : activeOsFamily === "esxi" ? (
-          <Col span={24}>
-            <EsxiWorkspace
-              tabId={tab.id}
-              probe={probe}
-              isLiveInstallMode={isLiveBoot}
-              plan={f.esxi}
-              localKeys={localKeys}
-              localSshDir={localSshDir}
-              onChange={(nextEsxi) => onUpdateForm({ esxi: nextEsxi })}
-              onProbeUpdated={onProbeUpdated}
-            />
-          </Col>
         ) : (
+          <>
+            {isLiveBoot && (
+              <>
+                <Col span={24}>
+                  <Alert
+                    type="success"
+                    showIcon
+                    style={{ padding: "5px 12px" }}
+                    message={`步骤 ③ 唯一首启配置源已就绪（目标系统：${osFamilyLabel(activeOsFamily)} · ${effectiveIso?.distro_pretty_name || ""}）`}
+                    description="请直接在下方表单配置新系统的初始管理员/root 密码（容器 1）、SSH 公钥（容器 2）、主机名与静态 IP/网关/DNS（容器 3/4），装机时将自动编译注入，无需重复填写！"
+                  />
+                </Col>
+                {renderDiskCard(true)}
+              </>
+            )}
+            {activeOsFamily === "windows" ? (
+              <Col span={24}>
+                <WindowsWorkspace
+                  key={tab.id}
+                  tabId={tab.id}
+                  probe={probe}
+                  isLiveInstallMode={isLiveBoot}
+                  plan={f.win}
+                  localKeys={localKeys}
+                  localSshDir={localSshDir}
+                  templateAppliedSeq={templateAppliedSeq}
+                  onChange={(nextWin) => onUpdateForm({ win: nextWin })}
+                  onRefreshProbe={onRefreshProbe}
+                  onProbeUpdated={onProbeUpdated}
+                  onStartRollbackGuard={onStartRollbackGuard}
+                />
+              </Col>
+            ) : activeOsFamily === "esxi" ? (
+              <Col span={24}>
+                <EsxiWorkspace
+                  key={tab.id}
+                  tabId={tab.id}
+                  probe={probe}
+                  isLiveInstallMode={isLiveBoot}
+                  plan={f.esxi}
+                  localKeys={localKeys}
+                  localSshDir={localSshDir}
+                  templateAppliedSeq={templateAppliedSeq}
+                  onChange={(nextEsxi) => onUpdateForm({ esxi: nextEsxi })}
+                  onProbeUpdated={onProbeUpdated}
+                  onStartRollbackGuard={onStartRollbackGuard}
+                />
+              </Col>
+            ) : (
         <>
         {/* 容器 1：账号、密码与权限管理 */}
         <Col xs={24} xl={12}>
@@ -2756,6 +3293,16 @@ export const HostConfigPage: React.FC<Props> = ({
                   >
                     sudo权限
                   </Checkbox>
+                  {f.modifyGrantSudo && (
+                    <Checkbox
+                      checked={f.modifyNopasswdSudo}
+                      onChange={(e) =>
+                        onUpdateForm({ modifyNopasswdSudo: e.target.checked })
+                      }
+                    >
+                      免密 sudo
+                    </Checkbox>
+                  )}
                 </Space>
               </div>
             </div>
@@ -3510,6 +4057,25 @@ export const HostConfigPage: React.FC<Props> = ({
                     </Col>
                   </Row>
                 )}
+
+                {!isLiveBoot && (
+                  <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                      60s 死人开关自动回滚倒计时（防改 IP 失联，0=关闭）：
+                    </Typography.Text>
+                    <InputNumber
+                      size="small"
+                      min={0}
+                      max={600}
+                      addonAfter="s"
+                      style={{ width: 92 }}
+                      value={f.ipRollbackTimeoutSecs}
+                      onChange={(v) =>
+                        onUpdateForm({ ipRollbackTimeoutSecs: Number(v ?? 60) })
+                      }
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </Card>
@@ -3841,38 +4407,61 @@ export const HostConfigPage: React.FC<Props> = ({
           </Card>
         </Col>
 
-        {/* 容器 7：软件包管理（跨 16 种包管理器安装与红色卸载选择列） */}
+        {/* 容器 7：软件包管理（重型 Day-2 默认折叠单行摘要条，展开按需懒加载 + 300ms 防抖 + >=500 截断） */}
         <Col xs={24}>
           <Card
             size="small"
-            className="cluster-card"
+            className={`cluster-card day2-summary-card ${!openPkgCard ? "day2-collapsed-body" : ""} ${
+              f.checkPackages ? "day2-card-active" : ""
+            }`}
             title={
-              <Space>
+              <div className="day2-card-title-trigger" onClick={() => setOpenPkgCard((v) => !v)}>
+                {openPkgCard ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
                 <AppstoreOutlined style={{ color: "#1677ff" }} />
                 <span>7. 软件包管理（安装与卸载 · 最后一列红框勾选卸载）</span>
-              </Space>
+                <Tag color={f.checkPackages ? "success" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                  {f.checkPackages ? "已纳入执行" : "未启用"}
+                </Tag>
+                <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>包管理器: {probe.pkg_manager || "apt"}</Tag>
+                {probe.installed_pkg_count ? (
+                  <Tag style={{ margin: 0, fontSize: 11 }}>系统已装: {probe.installed_pkg_count}</Tag>
+                ) : null}
+                {f.checkPackages ? (
+                  <>
+                    <Tag color={f.packages.length > 0 ? "green" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                      待安装: {f.packages.length}
+                    </Tag>
+                    <Tag color={f.removePackages.length > 0 ? "error" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                      待卸载: {f.removePackages.length}
+                    </Tag>
+                  </>
+                ) : (
+                  <Tag style={{ margin: 0, fontSize: 11 }}>
+                    默认推荐包: {f.packages.length}
+                  </Tag>
+                )}
+              </div>
             }
             extra={
               <Space wrap size={6}>
-                <Tag color="cyan">包管理器: {probe.pkg_manager || "apt"}</Tag>
-                {probe.installed_pkg_count ? (
-                  <Tag>系统已装: {probe.installed_pkg_count}</Tag>
-                ) : null}
-                <Tag color="green">待安装: {f.packages.length}</Tag>
-                <Tag color={f.removePackages.length > 0 ? "error" : "default"}>
-                  待卸载: {f.removePackages.length}
-                </Tag>
-                <Button
-                  size="small"
-                  icon={<ReloadOutlined />}
-                  loading={loadingRemotePkgs}
-                  onClick={handleLoadRemotePkgs}
-                >
-                  读取远端已安装包列表
+                {openPkgCard && (
+                  <Button
+                    size="small"
+                    icon={<ReloadOutlined />}
+                    loading={loadingRemotePkgs}
+                    onClick={handleLoadRemotePkgs}
+                  >
+                    读取远端已安装包列表
+                  </Button>
+                )}
+                <Button size="small" type="link" onClick={() => setOpenPkgCard((v) => !v)}>
+                  {openPkgCard ? "折叠" : "展开配置"}
                 </Button>
               </Space>
             }
           >
+            {openPkgCard && (
+            <>
             <div
               style={{
                 display: "flex",
@@ -3979,12 +4568,20 @@ export const HostConfigPage: React.FC<Props> = ({
                 </div>
               </div>
               <div style={{ maxHeight: 245, overflowY: "auto" }}>
-                {packageRows.length === 0 ? (
+                {pkgListTruncated && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ margin: 6, padding: "4px 10px", fontSize: 11.5 }}
+                    message={`共匹配 ${packageRows.length} 个软件包，已截断仅渲染前 ${MAX_RENDERED_PKGS} 项以保证界面流畅，请输入更精确的关键字搜索。`}
+                  />
+                )}
+                {visiblePackageRows.length === 0 ? (
                   <div style={{ padding: 12, fontSize: 12, color: "#64748b" }}>
                     未匹配到软件包，可输入包名点击“添加”或“读取远端已安装包列表”。
                   </div>
                 ) : (
-                  packageRows.map((row) => {
+                  visiblePackageRows.map((row) => {
                     const isInstChecked = f.packages.includes(row.canonical);
                     const isRemChecked = f.removePackages.includes(row.canonical);
                     return (
@@ -4079,72 +4676,90 @@ export const HostConfigPage: React.FC<Props> = ({
                 )}
               </div>
             </div>
+            </>
+            )}
           </Card>
         </Col>
 
-        {/* 容器 8：防火墙管理工具（先连接读取配置 -> 再可视化管理规则与监听端口） */}
+        {/* 容器 8：防火墙管理工具（重型 Day-2 默认折叠单行摘要条，展开懒加载 + 60s 死人开关） */}
         <Col xs={24}>
           <Card
             size="small"
-            className="cluster-card"
+            className={`cluster-card day2-summary-card ${!openFwCard ? "day2-collapsed-body" : ""} ${
+              f.checkFirewallMgmt ? "day2-card-active" : ""
+            }`}
             title={
-              <Space>
+              <div className="day2-card-title-trigger" onClick={() => setOpenFwCard((v) => !v)}>
+                {openFwCard ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
                 <SafetyCertificateOutlined style={{ color: "#1677ff" }} />
-                <span>8. 防火墙管理工具（已预读远端规则 · 监听端口联动 · 防 SSH 锁死）</span>
-              </Space>
+                <span>8. 防火墙管理工具（已预读远端规则 · 监听端口联动 · 60s 死人开关回滚）</span>
+                <Tag color={f.checkFirewallMgmt ? "success" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                  {f.checkFirewallMgmt ? "已纳入执行" : "未启用"}
+                </Tag>
+                <Tag color={fwBackend === "none" ? "default" : "geekblue"} style={{ margin: 0, fontSize: 11 }}>
+                  引擎: {fwBackend}
+                </Tag>
+                <Tag color={fwInfo?.active ?? probe.firewall_active ? "success" : "warning"} style={{ margin: 0, fontSize: 11 }}>
+                  {fwInfo?.active ?? probe.firewall_active ? "运行中" : "未启用"}
+                </Tag>
+                <Tag style={{ margin: 0, fontSize: 11 }}>规则: {fwRules.length} 条</Tag>
+                {(f.fwAddRules.length > 0 || f.fwRemoveRuleIds.length > 0) && (
+                  <Tag color={f.checkFirewallMgmt ? "blue" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                    +{f.fwAddRules.length} / -{f.fwRemoveRuleIds.length}
+                  </Tag>
+                )}
+              </div>
             }
             extra={
               <Space wrap size={6}>
-                <Tag color={fwBackend === "none" ? "default" : "geekblue"}>
-                  引擎: {fwBackend}
-                </Tag>
-                <Tag color={fwInfo?.active ?? probe.firewall_active ? "success" : "warning"}>
-                  {fwInfo?.active ?? probe.firewall_active ? "运行中" : "未启用"}
-                </Tag>
-                {fwInfo?.default_incoming ? (
-                  <Tag color={fwInfo.default_incoming === "allow" ? "gold" : "blue"}>
-                    默认入站: {fwInfo.default_incoming.toUpperCase()}
-                  </Tag>
-                ) : null}
-                {fwInfo?.default_zone ? (
-                  <Tag color="cyan">Zone: {fwInfo.default_zone}</Tag>
-                ) : null}
-                <Tag color="green">待新增: {f.fwAddRules.length}</Tag>
-                <Tag color={f.fwRemoveRuleIds.length > 0 ? "error" : "default"}>
-                  待删除: {f.fwRemoveRuleIds.length}
-                </Tag>
-                <Button
-                  size="small"
-                  icon={<ReloadOutlined />}
-                  loading={fwRefreshing}
-                  onClick={handleRefreshFirewall}
-                >
-                  重读防火墙配置
+                {openFwCard && (
+                  <>
+                    {fwInfo?.default_incoming ? (
+                      <Tag color={fwInfo.default_incoming === "allow" ? "gold" : "blue"} style={{ margin: 0 }}>
+                        默认入站: {fwInfo.default_incoming.toUpperCase()}
+                      </Tag>
+                    ) : null}
+                    {fwInfo?.default_zone ? (
+                      <Tag color="cyan" style={{ margin: 0 }}>Zone: {fwInfo.default_zone}</Tag>
+                    ) : null}
+                    <Button
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      loading={fwRefreshing}
+                      onClick={handleRefreshFirewall}
+                    >
+                      重读防火墙配置
+                    </Button>
+                    <Popconfirm
+                      title={`确认立即对当前主机 (${probe.connected_host}) 应用防火墙变更吗？`}
+                      description={`内置 SSH 防锁死保护 (${probe.ssh_port}/tcp)${f.fwRollbackTimeoutSecs > 0 ? ` + ${f.fwRollbackTimeoutSecs}s 死人开关自动回滚` : ""}。`}
+                      onConfirm={handleApplyFirewallNow}
+                    >
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<PlayCircleOutlined />}
+                        loading={fwApplying}
+                        disabled={
+                          f.fwServiceAction === "keep" &&
+                          f.fwDefaultIncoming === "keep" &&
+                          f.fwDefaultOutgoing === "keep" &&
+                          f.fwAddRules.length === 0 &&
+                          f.fwRemoveRuleIds.length === 0
+                        }
+                      >
+                        立即应用防火墙变更
+                      </Button>
+                    </Popconfirm>
+                  </>
+                )}
+                <Button size="small" type="link" onClick={() => setOpenFwCard((v) => !v)}>
+                  {openFwCard ? "折叠" : "展开配置"}
                 </Button>
-                <Popconfirm
-                  title={`确认立即对当前主机 (${probe.connected_host}) 应用防火墙变更吗？`}
-                  description={`内置 SSH 防锁死保护：当前 SSH 端口 ${probe.ssh_port}/tcp 将自动优先放行。`}
-                  onConfirm={handleApplyFirewallNow}
-                >
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<PlayCircleOutlined />}
-                    loading={fwApplying}
-                    disabled={
-                      f.fwServiceAction === "keep" &&
-                      f.fwDefaultIncoming === "keep" &&
-                      f.fwDefaultOutgoing === "keep" &&
-                      f.fwAddRules.length === 0 &&
-                      f.fwRemoveRuleIds.length === 0
-                    }
-                  >
-                    立即应用防火墙变更
-                  </Button>
-                </Popconfirm>
               </Space>
             }
           >
+            {openFwCard && (
             <Row gutter={16}>
               {/* 左侧：状态策略 + 监听端口联动 + 快捷/自定义规则新增 */}
               <Col xs={24} lg={11}>
@@ -4168,9 +4783,29 @@ export const HostConfigPage: React.FC<Props> = ({
                         纳入一键初始化计划执行
                       </Typography.Text>
                     </Checkbox>
-                    <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>
-                      SSH 保护端口: {probe.ssh_port}/tcp
-                    </Tag>
+                    <Space size={6} wrap>
+                      <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>
+                        SSH 保护: {probe.ssh_port}/tcp
+                      </Tag>
+                      {!isLiveBoot && (
+                        <Space size={4}>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                            死人开关:
+                          </Typography.Text>
+                          <InputNumber
+                            size="small"
+                            min={0}
+                            max={600}
+                            addonAfter="s"
+                            style={{ width: 82 }}
+                            value={f.fwRollbackTimeoutSecs}
+                            onChange={(v) =>
+                              onUpdateForm({ fwRollbackTimeoutSecs: Number(v ?? 60) })
+                            }
+                          />
+                        </Space>
+                      )}
+                    </Space>
                   </div>
 
                   <Row gutter={[8, 8]}>
@@ -4683,43 +5318,60 @@ export const HostConfigPage: React.FC<Props> = ({
                 </div>
               </Col>
             </Row>
+            )}
           </Card>
         </Col>
 
-        {renderDiskCard(false)}
+        {!isLiveBoot && renderDiskCard(false)}
 
-        {/* 容器 10：开机自启脚本部署与启动编排（全宽，左配右读） */}
+        {/* 容器 10：开机自启脚本部署与启动编排（重型 Day-2 默认折叠单行摘要条，展开按需懒加载） */}
         <Col xs={24}>
           <Card
             size="small"
-            className="cluster-card"
+            className={`cluster-card day2-summary-card ${!openBootCard ? "day2-collapsed-body" : ""} ${
+              f.checkBootScript ? "day2-card-active" : ""
+            }`}
             title={
-              <Space>
+              <div className="day2-card-title-trigger" onClick={() => setOpenBootCard((v) => !v)}>
+                {openBootCard ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
                 <OrderedListOutlined style={{ color: "#1677ff" }} />
                 <span>10. 开机自启脚本部署与启动编排（已预读系统开机编排）</span>
-              </Space>
+                <Tag color={f.checkBootScript ? "success" : "default"} style={{ margin: 0, fontSize: 11 }}>
+                  {f.checkBootScript ? "已纳入执行" : "未启用"}
+                </Tag>
+                <Tag color="geekblue" style={{ margin: 0, fontSize: 11 }}>Init: {probe.init_system || "systemd"}</Tag>
+                <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>
+                  阶段: {probe.boot_info?.default_target || "multi-user.target"}
+                </Tag>
+                <Tag style={{ margin: 0, fontSize: 11 }}>已预读: {bootItems.length} 项</Tag>
+              </div>
             }
             extra={
               <Space size={6}>
-                <Tag color="geekblue">Init: {probe.init_system || "systemd"}</Tag>
-                <Tag color="cyan">
-                  默认阶段: {probe.boot_info?.default_target || "multi-user.target"}
-                </Tag>
-                <Tag
-                  color={
-                    probe.boot_info?.rc_local_status === "enabled"
-                      ? "green"
-                      : "default"
-                  }
-                >
-                  rc.local: {probe.boot_info?.rc_local_status || "missing"}
-                </Tag>
-                <Button size="small" icon={<ReloadOutlined />} onClick={onRefreshProbe}>
-                  重读开机编排
+                {openBootCard && (
+                  <>
+                    <Tag
+                      color={
+                        probe.boot_info?.rc_local_status === "enabled"
+                          ? "green"
+                          : "default"
+                      }
+                      style={{ margin: 0 }}
+                    >
+                      rc.local: {probe.boot_info?.rc_local_status || "missing"}
+                    </Tag>
+                    <Button size="small" icon={<ReloadOutlined />} onClick={onRefreshProbe}>
+                      重读开机编排
+                    </Button>
+                  </>
+                )}
+                <Button size="small" type="link" onClick={() => setOpenBootCard((v) => !v)}>
+                  {openBootCard ? "折叠" : "展开配置"}
                 </Button>
               </Space>
             }
           >
+            {openBootCard && (
             <Row gutter={16}>
               {/* 左侧：本地脚本选择 + 开机时间与编排配置 */}
               <Col xs={24} lg={13}>
@@ -5151,11 +5803,145 @@ export const HostConfigPage: React.FC<Props> = ({
                 </div>
               </Col>
             </Row>
+            )}
           </Card>
         </Col>
         </>
+            )}
+          </>
         )}
       </Row>
+
+      {/* 高危抹盘/裸机装机二次确认弹窗（输入设备名解锁） */}
+      <Modal
+        open={Boolean(deviceConfirmModal)}
+        onCancel={() => {
+          if (!installingOs && !stApplying) setDeviceConfirmModal(null);
+        }}
+        closable={!installingOs && !stApplying}
+        maskClosable={false}
+        title={
+          <Space>
+            <ExclamationCircleFilled style={{ color: "#ef4444" }} />
+            <span style={{ color: "#cf1322", fontWeight: 700 }}>
+              {deviceConfirmModal?.title}
+            </span>
+          </Space>
+        }
+        footer={[
+          <Button
+            key="cancel"
+            disabled={installingOs || stApplying}
+            onClick={() => setDeviceConfirmModal(null)}
+          >
+            取消操作
+          </Button>,
+          <Button
+            key="ok"
+            type="primary"
+            danger
+            loading={installingOs || stApplying}
+            disabled={
+              !deviceConfirmModal ||
+              deviceConfirmInput.trim() !== deviceConfirmModal.targetDevice
+            }
+            onClick={() => {
+              if (deviceConfirmModal?.mode === "bare_metal") {
+                executeBareMetalInstallConfirmed();
+              } else if (deviceConfirmModal?.mode === "execute_plan") {
+                setDeviceConfirmModal(null);
+                setDeviceConfirmInput("");
+                onExecuteCurrentTab();
+              } else {
+                handleApplyStorageNow();
+              }
+            }}
+          >
+            确认永久擦除并执行
+          </Button>,
+        ]}
+      >
+        {deviceConfirmModal && (
+          <Space direction="vertical" size={10} style={{ width: "100%" }}>
+            <Alert
+              type="error"
+              showIcon
+              message="高危不可逆磁盘写入警告"
+              description={deviceConfirmModal.summary}
+            />
+            <div>
+              <Typography.Text strong style={{ fontSize: 12.5 }}>
+                请准确输入目标设备名{" "}
+                <Typography.Text code>{deviceConfirmModal.targetDevice}</Typography.Text>{" "}
+                以启用确认按钮：
+              </Typography.Text>
+              <Input
+                style={{ marginTop: 6 }}
+                placeholder={`请输入 ${deviceConfirmModal.targetDevice}`}
+                value={deviceConfirmInput}
+                onChange={(e) => setDeviceConfirmInput(e.target.value)}
+              />
+            </div>
+          </Space>
+        )}
+      </Modal>
+
+      {/* 模板保存透明报告弹窗（已保留项 vs 已自动脱敏剥离项） */}
+      <Modal
+        open={Boolean(tplReportModal)}
+        onCancel={() => setTplReportModal(null)}
+        width={640}
+        footer={[
+          <Button key="ok" type="primary" onClick={() => setTplReportModal(null)}>
+            我已了解
+          </Button>,
+        ]}
+        title={
+          <Space>
+            <CheckCircleFilled style={{ color: "#52c41a" }} />
+            <span>模板「{tplReportModal?.name}」保存完成 — 脱敏与保留项明细</span>
+          </Space>
+        }
+      >
+        {tplReportModal && (
+          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+            <Alert
+              type="success"
+              showIcon
+              message={`已成功保存为 [${osFamilyLabel(activeOsFamily)}] 通用预设模板`}
+              description="所有密码、私钥口令、单机静态 IP 及高危磁盘任务均已按安全规范自动脱敏剥离，DHCP/VLAN/DNS/用户权限/SSH 策略已完整保留。"
+            />
+            <div>
+              <Typography.Text strong style={{ color: "#15803d" }}>
+                已保留配置项 ({tplReportModal.kept.length} 项)：
+              </Typography.Text>
+              <div style={{ marginTop: 6, maxHeight: 165, overflowY: "auto", background: "#f6ffed", border: "1px solid #b7eb8f", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
+                {tplReportModal.kept.length === 0 ? (
+                  <Typography.Text type="secondary">当前未勾选任何生效项（空白模板）</Typography.Text>
+                ) : (
+                  tplReportModal.kept.map((item, idx) => (
+                    <div key={idx}>• {item}</div>
+                  ))
+                )}
+              </div>
+            </div>
+            <div>
+              <Typography.Text strong style={{ color: "#d46b08" }}>
+                已自动脱敏 / 防误操作剥离项 ({tplReportModal.stripped.length} 项)：
+              </Typography.Text>
+              <div style={{ marginTop: 6, maxHeight: 165, overflowY: "auto", background: "#fffbe6", border: "1px solid #ffe58f", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
+                {tplReportModal.stripped.length === 0 ? (
+                  <Typography.Text type="secondary">本次保存未检测到需脱敏的明文密码、单机静态 IP 或高危磁盘任务</Typography.Text>
+                ) : (
+                  tplReportModal.stripped.map((item, idx) => (
+                    <div key={idx}>• {item}</div>
+                  ))
+                )}
+              </div>
+            </div>
+          </Space>
+        )}
+      </Modal>
 
       <CommandPreviewModal
         open={installPreviewOpen}

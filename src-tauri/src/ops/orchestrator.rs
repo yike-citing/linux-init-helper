@@ -2,9 +2,45 @@ use crate::models::{
     BatchInitPlan, DryRunStepPreview, HostProbeInfo, StepProgressPayload, UserPasswordReq,
 };
 use crate::ops::{boot_scripts, clone_base, disks, firewall, mirrors, network, packages, ssh_hardening, users};
-use crate::ssh::{emit_log, emit_progress, ActiveSshSession};
+use crate::ssh::{
+    emit_log, emit_progress, register_expected_host_key_rotation, ActiveSshSession, CancelHandle,
+    ExecOutput, DEFAULT_EXEC_TIMEOUT_SECS,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+fn check_cancelled(cancel: Option<&CancelHandle>) -> Result<()> {
+    if let Some(c) = cancel {
+        if c.is_cancelled() {
+            anyhow::bail!("初始化任务已被用户主动取消");
+        }
+    }
+    Ok(())
+}
+
+async fn run_cancellable_script(
+    session: &ActiveSshSession,
+    script: &str,
+    app: Option<&tauri::AppHandle>,
+    step_label: &str,
+    err_prefix: &str,
+    cancel: Option<&CancelHandle>,
+) -> Result<ExecOutput> {
+    check_cancelled(cancel)?;
+    let out = session
+        .exec_privileged_with_cancel_timeout(
+            script,
+            app,
+            step_label,
+            cancel,
+            DEFAULT_EXEC_TIMEOUT_SECS,
+        )
+        .await?;
+    if out.exit_code != 0 {
+        anyhow::bail!("{}: {}", err_prefix, out.combined_error());
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchExecutionResult {
@@ -68,7 +104,7 @@ pub fn preview_batch_plan(
     if plan.enable_baseline {
         if let Some(bl) = &plan.baseline {
             if bl.timezone.is_some() || bl.enable_ntp {
-                let script = clone_base::build_timezone_ntp_script(bl);
+                let script = clone_base::build_timezone_ntp_script(bl)?;
                 steps.push(DryRunStepPreview {
                     order,
                     stage: "时区与校时".to_string(),
@@ -134,31 +170,7 @@ pub fn preview_batch_plan(
         }
     }
 
-    // 4b. 独立防火墙管理工具阶段（排在软件包管理之后，支持若未安装先装原生防火墙组件再配置规则）
-    if plan.enable_firewall_mgmt {
-        if let Some(fw_req) = &plan.firewall_mgmt {
-            let script = firewall::build_firewall_mgmt_script(probe, fw_req)?;
-            steps.push(DryRunStepPreview {
-                order,
-                stage: "防火墙管理".to_string(),
-                title: format!(
-                    "防火墙 ({})：服务动作 [{}] / 新增 {} 条 / 删除 {} 条",
-                    probe.firewall_info.backend,
-                    fw_req.service_action,
-                    fw_req.add_rules.len(),
-                    fw_req.remove_rule_ids.len()
-                ),
-                risk_note: Some(format!(
-                    "内置防锁死保护：自动优先放行并保护当前 SSH 端口 ({}/tcp)",
-                    probe.ssh_port
-                )),
-                commands: vec![script],
-            });
-            order += 1;
-        }
-    }
-
-    // 4c. 磁盘分区、格式化与挂载点管理（排在软件包管理之后、开机业务脚本之前）
+    // 4b. 磁盘分区、格式化与挂载点管理（排在软件包管理之后、开机业务脚本之前）
     if plan.enable_storage_mgmt {
         if let Some(st_req) = &plan.storage_mgmt {
             if !st_req.tasks.is_empty() {
@@ -183,16 +195,16 @@ pub fn preview_batch_plan(
         }
     }
 
-    // 5. 其余系统基线配置（防火墙、SELinux、Swap、内核参数、防休眠、自定义脚本）
+    // 5. 其余系统基线配置（SELinux、Swap、内核参数、防休眠、自定义脚本；防火墙已统一由独立 firewall.rs 管理）
     if plan.enable_baseline {
         if let Some(bl) = &plan.baseline {
-            let script = clone_base::build_baseline_main_script(probe, bl, false);
+            let script = clone_base::build_baseline_main_script(probe, bl, false)?;
             // 只要除了 header 以外还有实质命令才展示步骤
             if script.lines().count() > 2 {
                 steps.push(DryRunStepPreview {
                     order,
                     stage: "系统基线".to_string(),
-                    title: "防火墙与 SELinux / Swap / 内核调优与防休眠".to_string(),
+                    title: "SELinux / Swap / 内核调优与防休眠".to_string(),
                     risk_note: None,
                     commands: vec![script],
                 });
@@ -413,6 +425,30 @@ pub fn preview_batch_plan(
         }
     }
 
+    // 8b. 独立防火墙管理（[Run-P0-4] 严格移至全部耗时非网络步骤如磁盘/Swap/包安装/开机脚本完成之后、紧挨切 IP 之前，杜绝后续耗时步骤 >60s 拖爆防火墙看门狗回滚！）
+    if plan.enable_firewall_mgmt {
+        if let Some(fw_req) = &plan.firewall_mgmt {
+            let script = firewall::build_firewall_mgmt_script(probe, fw_req)?;
+            steps.push(DryRunStepPreview {
+                order,
+                stage: "防火墙管理".to_string(),
+                title: format!(
+                    "防火墙 ({})：服务动作 [{}] / 新增 {} 条 / 删除 {} 条",
+                    probe.firewall_info.backend,
+                    fw_req.service_action,
+                    fw_req.add_rules.len(),
+                    fw_req.remove_rule_ids.len()
+                ),
+                risk_note: Some(format!(
+                    "内置防锁死保护：自动优先放行并保护当前 SSH 端口 ({}/tcp)",
+                    probe.ssh_port
+                )),
+                commands: vec![script],
+            });
+            order += 1;
+        }
+    }
+
     // 9. 最后一步：切换网卡静态 IP
     if plan.enable_ip_change {
         if let Some(ip_req) = &plan.ip_config {
@@ -454,27 +490,45 @@ pub async fn execute_batch_plan(
     .await
 }
 
-/// 可复用的拓扑顺序核心执行器（同时支持单机向导与多线程批量并发工作池）
+/// 可复用的拓扑顺序核心执行器（兼容旧签名，内部委托至支持毫秒级真取消的 `execute_batch_plan_with_progress_and_cancel`）
 pub async fn execute_batch_plan_with_progress<F>(
     session: &ActiveSshSession,
     probe: &HostProbeInfo,
     plan: &BatchInitPlan,
     app: Option<&tauri::AppHandle>,
+    on_progress: F,
+) -> Result<BatchExecutionResult>
+where
+    F: FnMut(StepProgressPayload) + Send,
+{
+    execute_batch_plan_with_progress_and_cancel(session, probe, plan, app, None, on_progress).await
+}
+
+/// 可复用的拓扑顺序核心执行器（全链路接入 `CancelHandle`，每个阶段前与远端命令执行中均可毫秒级中止）
+pub async fn execute_batch_plan_with_progress_and_cancel<F>(
+    session: &ActiveSshSession,
+    probe: &HostProbeInfo,
+    plan: &BatchInitPlan,
+    app: Option<&tauri::AppHandle>,
+    cancel: Option<CancelHandle>,
     mut on_progress: F,
 ) -> Result<BatchExecutionResult>
 where
     F: FnMut(StepProgressPayload) + Send,
 {
+    check_cancelled(cancel.as_ref())?;
+
     if probe.os_family == crate::models::OsFamily::Windows {
         let wp = plan
             .windows_plan
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("缺少 Windows 初始化计划参数"))?;
-        return crate::ops::win_init::execute_windows_plan_with_progress(
+        return crate::ops::win_init::execute_windows_plan_with_progress_and_cancel(
             session,
             probe,
             wp,
             app,
+            cancel,
             on_progress,
         )
         .await;
@@ -484,11 +538,12 @@ where
             .esxi_plan
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("缺少 ESXi 初始化计划参数"))?;
-        return crate::ops::esxi_init::execute_esxi_plan_with_progress(
+        return crate::ops::esxi_init::execute_esxi_plan_with_progress_and_cancel(
             session,
             probe,
             ep,
             app,
+            cancel,
             on_progress,
         )
         .await;
@@ -516,6 +571,7 @@ where
                 || cd.clean_history_and_logs
                 || cd.expand_rootfs
             {
+                check_cancelled(cancel.as_ref())?;
                 current += 1;
                 on_progress(StepProgressPayload {
                     current,
@@ -524,7 +580,41 @@ where
                     status: "running".into(),
                     new_target_ip: None,
                 });
-                clone_base::exec_clone_dedup(session, cd, app).await?;
+                if cd.regenerate_ssh_host_keys {
+                    // 与三态 TOFU 引擎联动：登记预期 SSH Host Key 轮换窗口（600s），避免后续重连被误判为 MITM
+                    register_expected_host_key_rotation(
+                        &session.config.host,
+                        session.config.port,
+                        600,
+                    );
+                    if plan.enable_ip_change {
+                        if let Some(ip_cfg) = &plan.ip_config {
+                            if ip_cfg.mode.trim() == "static" {
+                                if let Some(raw_cidr) = ip_cfg.ipv4_cidr.as_deref() {
+                                    let target_ip =
+                                        raw_cidr.split('/').next().unwrap_or(raw_cidr).trim();
+                                    if !target_ip.is_empty() {
+                                        register_expected_host_key_rotation(
+                                            target_ip,
+                                            session.config.port,
+                                            600,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let script = clone_base::build_clone_dedup_script(cd);
+                run_cancellable_script(
+                    session,
+                    &script,
+                    app,
+                    "克隆主机去重",
+                    "克隆去重执行失败",
+                    cancel.as_ref(),
+                )
+                .await?;
             }
         }
     }
@@ -533,6 +623,7 @@ where
     if plan.enable_baseline {
         if let Some(bl) = &plan.baseline {
             if bl.timezone.is_some() || bl.enable_ntp {
+                check_cancelled(cancel.as_ref())?;
                 current += 1;
                 on_progress(StepProgressPayload {
                     current,
@@ -541,13 +632,17 @@ where
                     status: "running".into(),
                     new_target_ip: None,
                 });
-                let tz_script = clone_base::build_timezone_ntp_script(bl);
-                let out = session
-                    .exec_privileged(&tz_script, app, "时区与校时")
-                    .await?;
-                if out.exit_code != 0 {
-                    anyhow::bail!("时区与校时失败: {}", out.combined_error());
-                }
+                let tz_script =
+                    clone_base::build_timezone_ntp_script(bl).map_err(anyhow::Error::msg)?;
+                run_cancellable_script(
+                    session,
+                    &tz_script,
+                    app,
+                    "时区与校时",
+                    "时区与校时失败",
+                    cancel.as_ref(),
+                )
+                .await?;
             }
         }
     }
@@ -555,6 +650,7 @@ where
     // 阶段 3: 一键换源
     if plan.enable_mirror {
         if let Some(mr) = &plan.mirror {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -563,7 +659,17 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            mirrors::exec_switch_mirror(session, probe, mr, app).await?;
+            let script =
+                mirrors::build_mirror_switch_script(probe, mr).map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "一键换源",
+                "切换软件源失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
@@ -571,6 +677,7 @@ where
     if plan.enable_baseline {
         if let Some(bl) = &plan.baseline {
             if !bl.packages.is_empty() || !bl.remove_packages.is_empty() {
+                check_cancelled(cancel.as_ref())?;
                 current += 1;
                 on_progress(StepProgressPayload {
                     current,
@@ -583,42 +690,34 @@ where
                     status: "running".into(),
                     new_target_ip: None,
                 });
-                packages::exec_package_ops(
-                    session,
+                let pkg_script = packages::build_package_ops_script(
                     probe,
                     &bl.packages,
                     &bl.remove_packages,
                     bl.purge_package_configs,
-                    app,
                 )
-                .await?;
+                .map_err(anyhow::Error::msg)?;
+                if !pkg_script.trim().is_empty() {
+                    run_cancellable_script(
+                        session,
+                        &pkg_script,
+                        app,
+                        "软件包管理",
+                        "软件包安装/卸载执行失败",
+                        cancel.as_ref(),
+                    )
+                    .await?;
+                    emit_log(app, "success", "软件包管理", "所选软件包安装/卸载全部执行完成");
+                }
             }
         }
     }
 
-    // 阶段 4b: 独立防火墙管理
-    if plan.enable_firewall_mgmt {
-        if let Some(fw_req) = &plan.firewall_mgmt {
-            current += 1;
-            on_progress(StepProgressPayload {
-                current,
-                total,
-                title: format!(
-                    "应用防火墙策略 (新增{}条 / 删除{}条)",
-                    fw_req.add_rules.len(),
-                    fw_req.remove_rule_ids.len()
-                ),
-                status: "running".into(),
-                new_target_ip: None,
-            });
-            firewall::exec_firewall_mgmt(session, probe, fw_req, app).await?;
-        }
-    }
-
-    // 阶段 4c: 磁盘分区、格式化与挂载点管理
+    // 阶段 4b: 磁盘分区、格式化与挂载点管理
     if plan.enable_storage_mgmt {
         if let Some(st_req) = &plan.storage_mgmt {
             if !st_req.tasks.is_empty() {
+                check_cancelled(cancel.as_ref())?;
                 current += 1;
                 on_progress(StepProgressPayload {
                     current,
@@ -627,51 +726,77 @@ where
                     status: "running".into(),
                     new_target_ip: None,
                 });
-                disks::exec_storage_mgmt(session, probe, st_req, app).await?;
+                let st_script =
+                    disks::build_storage_mgmt_script(probe, st_req).map_err(anyhow::Error::msg)?;
+                run_cancellable_script(
+                    session,
+                    &st_script,
+                    app,
+                    "磁盘分区与挂载",
+                    "磁盘操作失败",
+                    cancel.as_ref(),
+                )
+                .await?;
             }
         }
     }
 
-    // 阶段 5: 其余系统基线配置
+    // 阶段 5: 其余系统基线配置（不含旧版防火墙覆写）
     if plan.enable_baseline {
         if let Some(bl) = &plan.baseline {
-            let main_script = clone_base::build_baseline_main_script(probe, bl, false);
+            let main_script =
+                clone_base::build_baseline_main_script(probe, bl, false).map_err(anyhow::Error::msg)?;
             if main_script.lines().count() > 2 {
+                check_cancelled(cancel.as_ref())?;
                 current += 1;
                 on_progress(StepProgressPayload {
                     current,
                     total,
-                    title: "系统基线调优（防火墙/SELinux/Swap/内核）".into(),
+                    title: "系统基线调优（SELinux/Swap/内核）".into(),
                     status: "running".into(),
                     new_target_ip: None,
                 });
-                let out = session
-                    .exec_privileged(&main_script, app, "系统基线配置")
-                    .await?;
-                if out.exit_code != 0 {
-                    anyhow::bail!("系统基线配置执行失败: {}", out.combined_error());
-                }
+                run_cancellable_script(
+                    session,
+                    &main_script,
+                    app,
+                    "系统基线配置",
+                    "系统基线配置执行失败",
+                    cancel.as_ref(),
+                )
+                .await?;
             }
         }
     }
 
-    // 阶段 5: 创建 / 修改 / 改密 / 删除用户
+    // 阶段 5b: 创建 / 修改 / 改密 / 删除用户
     if plan.enable_create_user {
         if let Some(cu) = &plan.create_user {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
                 total,
-                title: format!("创建用户 {}", cu.username.trim()),
+                title: format!("创建/更新用户 {}", cu.username.trim()),
                 status: "running".into(),
                 new_target_ip: None,
             });
-            users::exec_create_user(session, cu, app).await?;
+            let script = users::build_create_user_script(cu, false).map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "创建用户",
+                "创建用户失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
     if plan.enable_modify_user {
         if let Some(mu) = &plan.modify_user {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -680,12 +805,23 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            users::exec_modify_user(session, mu, app).await?;
+            let script = users::build_modify_user_script(mu, &session.config.username)
+                .map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "修改用户属性",
+                "修改用户失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
     if plan.enable_change_user_pwd {
         if let Some(cp) = &plan.change_user_pwd {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -694,12 +830,23 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            users::exec_change_password(session, cp, app).await?;
+            let script =
+                users::build_change_password_script(cp, false).map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "修改用户密码",
+                "修改密码失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
     if plan.enable_change_root_pwd {
         if let Some(rpwd) = &plan.root_new_password {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -712,12 +859,23 @@ where
                 username: "root".into(),
                 new_password: rpwd.clone(),
             };
-            users::exec_change_password(session, &req, app).await?;
+            let script =
+                users::build_change_password_script(&req, false).map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "修改用户密码",
+                "更新 root 密码失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
     if plan.enable_delete_user {
         if let Some(du) = &plan.delete_user {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -726,13 +884,24 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            users::exec_delete_user(session, du, app).await?;
+            let script = users::build_delete_user_script(du, &session.config.username)
+                .map_err(anyhow::Error::msg)?;
+            run_cancellable_script(
+                session,
+                &script,
+                app,
+                "删除用户",
+                "删除用户失败",
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
     // 阶段 6: SSH 密钥免密与防锁死加固
     if plan.enable_ssh_key {
         if let Some(sk) = &plan.ssh_key {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -741,12 +910,19 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            let res = ssh_hardening::exec_ssh_key_setup(session, sk, app).await?;
+            let res = ssh_hardening::exec_ssh_key_setup_with_cancel(
+                session,
+                sk,
+                app,
+                cancel.as_ref(),
+            )
+            .await?;
             generated_key_path = Some(res.private_key_path);
         }
     } else if plan.enable_sshd_policy_only
         && (plan.sshd_password_auth != "keep" || plan.sshd_permit_root != "keep")
     {
+        check_cancelled(cancel.as_ref())?;
         current += 1;
         on_progress(StepProgressPayload {
             current,
@@ -760,18 +936,23 @@ where
         {
             anyhow::bail!("当前使用密码登录且未同时勾选配置免密密钥，为防止锁死，禁止直接关闭密码登录！请同时勾选「部署 SSH 私钥免密登录」或改用私钥连接后再试。");
         }
-        if plan.sshd_password_auth == "yes" && plan.sshd_permit_root == "keep" {
-            ssh_hardening::exec_enable_password_login(session, app).await?;
+        let script = if plan.sshd_password_auth == "yes" && plan.sshd_permit_root == "keep" {
+            ssh_hardening::build_enable_password_login_script()
         } else {
-            let script = ssh_hardening::build_sshd_hardening_script(
+            ssh_hardening::build_sshd_hardening_script(
                 plan.sshd_password_auth == "no",
                 &plan.sshd_permit_root,
-            );
-            let out = session.exec_privileged(&script, app, "SSH安全策略").await?;
-            if out.exit_code != 0 {
-                anyhow::bail!("更新 SSH 安全策略失败: {}", out.combined_error());
-            }
-        }
+            )
+        };
+        run_cancellable_script(
+            session,
+            &script,
+            app,
+            "SSH安全策略",
+            "更新 SSH 安全策略失败",
+            cancel.as_ref(),
+        )
+        .await?;
     }
 
     let upcoming_ip_mode = if plan.enable_ip_change {
@@ -783,6 +964,7 @@ where
     // 阶段 7: 主机名与 mDNS
     if plan.enable_hostname {
         if let Some(hn) = &plan.hostname {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -791,13 +973,22 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            network::exec_hostname_config(session, probe, hn, upcoming_ip_mode, app).await?;
+            network::exec_hostname_config_with_cancel(
+                session,
+                probe,
+                hn,
+                upcoming_ip_mode,
+                app,
+                cancel.as_ref(),
+            )
+            .await?;
             new_hostname = Some(hn.new_hostname.trim().to_string());
         }
     }
 
     if plan.enable_mdns {
         if let Some(md) = &plan.mdns {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -806,13 +997,14 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            network::exec_mdns_config(session, probe, md, app).await?;
+            network::exec_mdns_config_with_cancel(session, probe, md, app, cancel.as_ref()).await?;
         }
     }
 
     // 阶段 8: 开机脚本部署与启动编排
     if plan.enable_boot_script {
         if let Some(bs) = &plan.boot_script {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -821,13 +1013,51 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            boot_scripts::exec_deploy_boot_script(session, probe, bs, app).await?;
+            let script = boot_scripts::build_boot_script_deploy_script(probe, bs)
+                .map_err(anyhow::Error::msg)?;
+            let out = run_cancellable_script(
+                session,
+                &script,
+                app,
+                "部署开机启动脚本",
+                "部署开机脚本失败",
+                cancel.as_ref(),
+            )
+            .await?;
+            emit_log(
+                app,
+                "success",
+                "部署开机启动脚本",
+                out.stdout.lines().last().unwrap_or("开机脚本部署成功"),
+            );
+        }
+    }
+
+    // 阶段 8b: 独立防火墙管理（[Run-P0-4] 紧挨切换静态 IP 之前执行，彻底避免磁盘/Swap/软件包/开机脚本耗时 >60s 拖爆防火墙 60s 回滚看门狗！）
+    if plan.enable_firewall_mgmt {
+        if let Some(fw_req) = &plan.firewall_mgmt {
+            check_cancelled(cancel.as_ref())?;
+            current += 1;
+            on_progress(StepProgressPayload {
+                current,
+                total,
+                title: format!(
+                    "应用防火墙策略 (新增{}条 / 删除{}条)",
+                    fw_req.add_rules.len(),
+                    fw_req.remove_rule_ids.len()
+                ),
+                status: "running".into(),
+                new_target_ip: None,
+            });
+            firewall::exec_firewall_mgmt_with_cancel(session, probe, fw_req, app, cancel.as_ref())
+                .await?;
         }
     }
 
     // 阶段 9: 收尾切换 IP
     if plan.enable_ip_change {
         if let Some(ip_req) = &plan.ip_config {
+            check_cancelled(cancel.as_ref())?;
             current += 1;
             on_progress(StepProgressPayload {
                 current,
@@ -836,9 +1066,15 @@ where
                 status: "running".into(),
                 new_target_ip: None,
             });
-            new_target_ip =
-                network::exec_ip_config(session, probe, ip_req, new_hostname.as_deref(), app)
-                    .await?;
+            new_target_ip = network::exec_ip_config_with_cancel(
+                session,
+                probe,
+                ip_req,
+                new_hostname.as_deref(),
+                app,
+                cancel.as_ref(),
+            )
+            .await?;
         }
     }
 
@@ -869,4 +1105,123 @@ where
         generated_key_path,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        BaselineConfigReq, BootScriptConfigReq, FirewallConfigReq, FirewallProbeInfo, IpConfigReq,
+        NetworkManagerKind, NicInfo,
+    };
+
+    #[test]
+    fn test_linux_orchestrator_places_firewall_after_slow_steps_and_before_ip_change() {
+        let mut probe = crate::ops::probe::parse_probe_output(
+            "===SECTION:OS===\nID=ubuntu\nVERSION_ID=\"24.04\"\n===SECTION:SOC_ENV===\nPKG_MGR=apt\nINIT_SYS=systemd\n",
+            "10.0.0.10",
+            22,
+            "root",
+            true,
+            true,
+        )
+        .unwrap();
+        probe.network_manager = NetworkManagerKind::Netplan;
+        probe.nics = vec![NicInfo {
+            name: "eth0".into(),
+            mac: "00:11:22:33:44:55".into(),
+            state: "UP".into(),
+            ipv4_cidr: "10.0.0.10/24".into(),
+            gateway: "10.0.0.1".into(),
+            dns: vec!["223.5.5.5".into()],
+            connection_name: String::new(),
+            is_primary: true,
+            is_dhcp: false,
+        }];
+        probe.firewall_type = "ufw".into();
+        probe.firewall_info = FirewallProbeInfo {
+            backend: "ufw".into(),
+            active: false,
+            enabled_on_boot: false,
+            default_incoming: "deny".into(),
+            default_outgoing: "allow".into(),
+            default_zone: String::new(),
+            available_zones: vec![],
+            rules: vec![],
+            listening_ports: vec![],
+        };
+
+        let mut plan: BatchInitPlan = serde_json::from_str("{}").unwrap();
+        plan.enable_baseline = true;
+        plan.baseline = Some(BaselineConfigReq {
+            timezone: Some("Asia/Shanghai".into()),
+            enable_ntp: false,
+            ntp_server: None,
+            packages: vec!["htop".into()],
+            remove_packages: vec![],
+            purge_package_configs: false,
+            disable_firewall: false,
+            firewall_allow_ports: vec![],
+            selinux_target: "keep".into(),
+            swap_action: "create".into(),
+            swap_size_mb: 1024,
+            optimize_limits_nofile: false,
+            enable_bbr: false,
+            enable_ipv4_forward: false,
+            disable_sleep_suspend: false,
+            limit_journal_size: false,
+            cpu_governor: "keep".into(),
+            custom_post_script: None,
+        });
+        plan.enable_boot_script = true;
+        plan.boot_script = Some(BootScriptConfigReq {
+            name: "my_agent".into(),
+            description: "Agent".into(),
+            local_script_path: None,
+            script_content: "echo hi\n".into(),
+            remote_script_path: "/usr/local/bin/my_agent.sh".into(),
+            script_args: String::new(),
+            run_user: "root".into(),
+            working_dir: None,
+            run_type: "oneshot".into(),
+            timing_mode: "immediate".into(),
+            delay_sec: 0,
+            install_target: "multi-user.target".into(),
+            sysv_priority: 95,
+            after_units: vec![],
+            before_units: vec![],
+            timeout_sec: 60,
+            run_immediately: false,
+        });
+        plan.enable_firewall_mgmt = true;
+        plan.firewall_mgmt = Some(FirewallConfigReq {
+            service_action: "enable".into(),
+            auto_install_if_missing: false,
+            default_incoming_policy: "deny".into(),
+            default_outgoing_policy: "allow".into(),
+            target_zone: String::new(),
+            add_rules: vec![],
+            remove_rule_ids: vec![],
+            rollback_timeout_secs: 60,
+        });
+        plan.enable_ip_change = true;
+        plan.ip_config = Some(IpConfigReq {
+            nic_name: "eth0".into(),
+            mode: "static".into(),
+            ipv4_cidr: Some("10.0.10.10/24".into()),
+            gateway: Some("10.0.10.1".into()),
+            rollback_timeout_secs: 60,
+            ..Default::default()
+        });
+
+        let steps = preview_batch_plan(&probe, &plan).unwrap();
+        let stages: Vec<&str> = steps.iter().map(|s| s.stage.as_str()).collect();
+        let pos_pkg = stages.iter().position(|s| *s == "软件包管理").unwrap();
+        let pos_base = stages.iter().position(|s| *s == "系统基线").unwrap();
+        let pos_boot = stages.iter().position(|s| *s == "开机脚本与编排").unwrap();
+        let pos_fw = stages.iter().position(|s| *s == "防火墙管理").unwrap();
+        let pos_ip = stages.iter().position(|s| s.contains("切换网络IP")).unwrap();
+        assert!(pos_pkg < pos_fw && pos_base < pos_fw && pos_boot < pos_fw);
+        assert_eq!(pos_fw + 1, pos_ip);
+    }
 }

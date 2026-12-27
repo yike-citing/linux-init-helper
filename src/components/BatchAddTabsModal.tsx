@@ -21,16 +21,20 @@ import {
   CloudUploadOutlined,
   FolderOpenOutlined,
   HistoryOutlined,
+  KeyOutlined,
   RadarChartOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/tauri";
-import type {
-  DiscoveredMdnsHost,
-  L2DiscoveryReport,
-  LocalKeyFileCandidate,
-  SavedHostProfile,
-  SshAuthMethod,
-  SshConnectionConfig,
+import {
+  LIVE_ISO_DEFAULT_PASSWORD,
+  LIVE_ISO_DEFAULT_USERNAME,
+  type DiscoveredMdnsHost,
+  type L2DiscoveryReport,
+  type LocalKeyFileCandidate,
+  type SavedHostProfile,
+  type SshAuthMethod,
+  type SshConnectionConfig,
+  type VaultStatus,
 } from "../types";
 
 export interface BatchTabSeed {
@@ -38,6 +42,9 @@ export interface BatchTabSeed {
   targetHostname?: string;
   targetStaticIp?: string;
   targetGateway?: string;
+  targetDnsServers?: string[];
+  targetVlanId?: number;
+  targetNicName?: string;
 }
 
 interface Props {
@@ -45,6 +52,8 @@ interface Props {
   savedHosts: SavedHostProfile[];
   localKeys: LocalKeyFileCandidate[];
   localSshDir: string;
+  vaultStatus?: VaultStatus | null;
+  onOpenVaultModal?: () => void;
   onClose: () => void;
   onRefreshLocalKeys: () => void;
   onSubmitBatchTabs: (seeds: BatchTabSeed[], concurrency: number) => void;
@@ -63,6 +72,8 @@ export const BatchAddTabsModal: React.FC<Props> = ({
   savedHosts,
   localKeys,
   localSshDir,
+  vaultStatus,
+  onOpenVaultModal,
   onClose,
   onRefreshLocalKeys,
   onSubmitBatchTabs,
@@ -84,10 +95,13 @@ export const BatchAddTabsModal: React.FC<Props> = ({
   const [staticStartIp, setStaticStartIp] = useState("192.168.1.201");
   const [staticPrefix, setStaticPrefix] = useState(24);
   const [staticGw, setStaticGw] = useState("192.168.1.1");
+  const [staticDnsText, setStaticDnsText] = useState("223.5.5.5, 119.29.29.29");
+  const [staticVlanId, setStaticVlanId] = useState<number | undefined>(undefined);
+  const [staticNicName, setStaticNicName] = useState<string>("");
 
   // CSV state
   const [csvText, setCsvText] = useState(
-    "# 每行一台主机：IP,端口,账号,密码,目标主机名(可选),目标静态IP/掩码(可选),网关(可选)\n# 192.168.1.101,22,root,123456,arm-01,192.168.1.201/24,192.168.1.1\n"
+    "# 每行一台主机：IP,端口,账号,密码,目标主机名(可选),目标静态IP/掩码(可选),网关(可选),DNS(分号分隔,可选),VLAN(可选),网卡名(可选)\n# 192.168.1.101,22,root,123456,arm-01,192.168.1.201/24,192.168.1.1,223.5.5.5;119.29.29.29,10,eth0\n"
   );
 
   // Saved multi-select
@@ -171,6 +185,12 @@ export const BatchAddTabsModal: React.FC<Props> = ({
           targetStaticIp = `${staticBase[0]}.${staticBase[1]}.${staticBase[2]}.${nextOctet}/${staticPrefix}`;
         }
 
+        const dnsServers = assignStaticIp
+          ? staticDnsText
+              .split(/[,;\s]+/)
+              .map((d) => d.trim())
+              .filter(Boolean)
+          : undefined;
         seeds.push({
           config: {
             host: ip,
@@ -184,6 +204,9 @@ export const BatchAddTabsModal: React.FC<Props> = ({
           targetHostname: targetHostname || undefined,
           targetStaticIp,
           targetGateway: assignStaticIp ? staticGw : undefined,
+          targetDnsServers: dnsServers && dnsServers.length > 0 ? dnsServers : undefined,
+          targetVlanId: assignStaticIp && staticVlanId ? staticVlanId : undefined,
+          targetNicName: assignStaticIp && staticNicName.trim() ? staticNicName.trim() : undefined,
         });
       }
       onSubmitBatchTabs(seeds, concurrency);
@@ -204,6 +227,13 @@ export const BatchAddTabsModal: React.FC<Props> = ({
         const p = Number(cols[1]) || 22;
         const u = cols[2] || "root";
         const pwd = cols[3] || "";
+        const dnsCols = cols[7]
+          ? cols[7]
+              .split(/[;\s]+/)
+              .map((d) => d.trim())
+              .filter(Boolean)
+          : undefined;
+        const vlanVal = cols[8] ? Number(cols[8]) : undefined;
         seeds.push({
           config: {
             host: ip,
@@ -216,6 +246,9 @@ export const BatchAddTabsModal: React.FC<Props> = ({
           targetHostname: cols[4] || undefined,
           targetStaticIp: cols[5] || undefined,
           targetGateway: cols[6] || undefined,
+          targetDnsServers: dnsCols && dnsCols.length > 0 ? dnsCols : undefined,
+          targetVlanId: vlanVal && Number.isInteger(vlanVal) && vlanVal >= 1 && vlanVal <= 4094 ? vlanVal : undefined,
+          targetNicName: cols[9] || undefined,
         });
       }
       if (seeds.length === 0) {
@@ -260,13 +293,27 @@ export const BatchAddTabsModal: React.FC<Props> = ({
               .replace(/\{ip4\}/g, lastOct);
           const targetHostAddr =
             h.is_foreign_subnet && h.ipv6_link_local ? h.ipv6_link_local : h.ip;
+          const isDefaultLive = Boolean(
+            h.is_live_installer && h.live_auth_mode !== "custom"
+          );
+          const effectiveUser = isDefaultLive
+            ? LIVE_ISO_DEFAULT_USERNAME
+            : username.trim() || "root";
+          const effectivePwd =
+            authMethod === "password"
+              ? password.trim()
+                ? password
+                : isDefaultLive
+                  ? LIVE_ISO_DEFAULT_PASSWORD
+                  : ""
+              : "";
           return {
             config: {
               host: targetHostAddr,
               port: h.ssh_port || 22,
-              username: username.trim() || "root",
+              username: effectiveUser,
               auth_method: authMethod,
-              password: authMethod === "password" ? password : "",
+              password: effectivePwd,
               private_key_path: authMethod === "private_key" ? keyPath : undefined,
               sudo_password: sudoPwd || undefined,
             },
@@ -285,16 +332,52 @@ export const BatchAddTabsModal: React.FC<Props> = ({
         message.warning("请至少勾选一台常用主机");
         return;
       }
+      const chosenProfiles = selectedSavedIds
+        .map((id) => savedHosts.find((h) => h.id === id))
+        .filter((p): p is SavedHostProfile => Boolean(p));
+
+      const needsVaultSecret = chosenProfiles.some((p) => p.remember_secret);
+      if (needsVaultSecret) {
+        try {
+          const curVault = await api.getVaultStatus();
+          if (curVault.vault_exists && !curVault.unlocked) {
+            message.warning(
+              "加密保险箱当前已锁定，无法读取已保存的主机密码，请先解锁保险箱后再批量添加！"
+            );
+            onOpenVaultModal?.();
+            return;
+          }
+        } catch {
+          if (vaultStatus?.vault_exists && !vaultStatus.unlocked) {
+            message.warning(
+              "加密保险箱当前已锁定，无法读取已保存的主机密码，请先解锁保险箱后再批量添加！"
+            );
+            onOpenVaultModal?.();
+            return;
+          }
+        }
+      }
+
       const seeds: BatchTabSeed[] = [];
-      for (const id of selectedSavedIds) {
-        const profile = savedHosts.find((h) => h.id === id);
-        if (!profile) continue;
+      let secretErrCount = 0;
+      for (const profile of chosenProfiles) {
         let pwd = "";
         let spwd = "";
         if (profile.remember_secret) {
-          const [p, sp] = await api.getSavedHostSecrets(profile.id);
-          pwd = p || "";
-          spwd = sp || "";
+          try {
+            const [p, sp] = await api.getSavedHostSecrets(profile.id);
+            pwd = p || "";
+            spwd = sp || "";
+            if (profile.auth_method === "password" && !pwd) {
+              secretErrCount += 1;
+            }
+          } catch (err) {
+            secretErrCount += 1;
+            message.error(
+              `读取常用主机 ${profile.name} (${profile.host}) 凭据失败: ${String(err)}`
+            );
+            return;
+          }
         }
         seeds.push({
           config: {
@@ -307,6 +390,11 @@ export const BatchAddTabsModal: React.FC<Props> = ({
             sudo_password: spwd || undefined,
           },
         });
+      }
+      if (secretErrCount > 0) {
+        message.warning(
+          `有 ${secretErrCount} 台常用主机未能从保险箱读取到保存的密码（请检查保险箱是否已解锁），相关标签页将按空密码尝试或需手动输入密码`
+        );
       }
       onSubmitBatchTabs(seeds, concurrency);
       onClose();
@@ -385,12 +473,28 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                   </Col>
                   <Col span={12}>
                     {authMethod === "password" ? (
-                      <Input.Password
-                        size="small"
-                        placeholder="统一 SSH 密码（Live 镜像默认填写构建时设置的密码）"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                      />
+                      <Space.Compact style={{ width: "100%" }}>
+                        <Input.Password
+                          size="small"
+                          placeholder="留空时，未改密的 Live 引导镜像将自动填充内置默认密码 (linuxinit)"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                        />
+                        <Button
+                          size="small"
+                          icon={<KeyOutlined />}
+                          onClick={() => {
+                            setUsername(LIVE_ISO_DEFAULT_USERNAME);
+                            setAuthMethod("password");
+                            setPassword(LIVE_ISO_DEFAULT_PASSWORD);
+                            message.success(
+                              `已填入初始化镜像默认凭据 (${LIVE_ISO_DEFAULT_USERNAME} / ${LIVE_ISO_DEFAULT_PASSWORD})`
+                            );
+                          }}
+                        >
+                          默认镜像凭据
+                        </Button>
+                      </Space.Compact>
                     ) : (
                       <Select
                         size="small"
@@ -426,6 +530,16 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                                     : "Live 装机盘"
                                   : h.os_hint}
                               </Tag>
+                              {h.is_live_installer && (
+                                <Tag
+                                  color={h.live_auth_mode !== "custom" ? "success" : "gold"}
+                                  style={{ margin: 0 }}
+                                >
+                                  {h.live_auth_mode !== "custom"
+                                    ? "内置默认凭据自动填充"
+                                    : "自定义凭据"}
+                                </Tag>
+                              )}
                               {h.mac_vendor && (
                                 <Tag style={{ margin: 0 }}>{h.mac_vendor}</Tag>
                               )}
@@ -538,7 +652,28 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                   </Col>
                   <Col span={11}>
                     {authMethod === "password" ? (
-                      <Form.Item label="统一 SSH 密码">
+                      <Form.Item
+                        label={
+                          <Space size={6}>
+                            <span>统一 SSH 密码</span>
+                            <Tag
+                              color="processing"
+                              icon={<KeyOutlined />}
+                              style={{ margin: 0, cursor: "pointer", fontSize: 11 }}
+                              onClick={() => {
+                                setUsername(LIVE_ISO_DEFAULT_USERNAME);
+                                setAuthMethod("password");
+                                setPassword(LIVE_ISO_DEFAULT_PASSWORD);
+                                message.success(
+                                  `已填入初始化镜像默认凭据 (${LIVE_ISO_DEFAULT_USERNAME} / ${LIVE_ISO_DEFAULT_PASSWORD})`
+                                );
+                              }}
+                            >
+                              填充默认引导镜像凭据
+                            </Tag>
+                          </Space>
+                        }
+                      >
                         <Input.Password
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
@@ -601,7 +736,7 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                   同时为每个标签页自动递增预填目标静态 IP（可在各标签页内单独微调）
                 </Checkbox>
                 {assignStaticIp && (
-                  <Row gutter={12} style={{ marginTop: 8 }}>
+                  <Row gutter={[10, 8]} style={{ marginTop: 8 }}>
                     <Col span={10}>
                       <Input
                         addonBefore="起始新IP"
@@ -626,6 +761,33 @@ export const BatchAddTabsModal: React.FC<Props> = ({
                         onChange={(e) => setStaticGw(e.target.value)}
                       />
                     </Col>
+                    <Col span={11}>
+                      <Input
+                        addonBefore="DNS"
+                        placeholder="223.5.5.5, 119.29.29.29"
+                        value={staticDnsText}
+                        onChange={(e) => setStaticDnsText(e.target.value)}
+                      />
+                    </Col>
+                    <Col span={6}>
+                      <InputNumber
+                        style={{ width: "100%" }}
+                        addonBefore="VLAN"
+                        min={1}
+                        max={4094}
+                        placeholder="可选"
+                        value={staticVlanId}
+                        onChange={(v) => setStaticVlanId(v ? Number(v) : undefined)}
+                      />
+                    </Col>
+                    <Col span={7}>
+                      <Input
+                        addonBefore="网卡"
+                        placeholder="留空=单机主网卡"
+                        value={staticNicName}
+                        onChange={(e) => setStaticNicName(e.target.value)}
+                      />
+                    </Col>
                   </Row>
                 )}
               </Form>
@@ -642,7 +804,7 @@ export const BatchAddTabsModal: React.FC<Props> = ({
               <Space direction="vertical" style={{ width: "100%" }} size={10}>
                 <Alert
                   type="info"
-                  message="每行一台主机，逗号或 Tab 分隔：IP, 端口, 账号, 密码(空则用私钥), 目标主机名(可选), 目标静态IP/掩码(可选), 网关(可选)"
+                  message="每行一台主机，逗号或 Tab 分隔：IP, 端口, 账号, 密码(空则用私钥), 主机名(可选), 静态IP/掩码(可选), 网关(可选), DNS分号分隔(可选), VLAN(可选), 网卡名(可选)"
                 />
                 <input
                   type="file"
@@ -680,6 +842,24 @@ export const BatchAddTabsModal: React.FC<Props> = ({
             ),
             children: (
               <div style={{ maxHeight: 280, overflowY: "auto" }}>
+                {vaultStatus?.vault_exists && !vaultStatus.unlocked && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 8 }}
+                    message="加密保险箱当前已锁定"
+                    description={
+                      <Space size={8} wrap>
+                        <span>已勾选记住密码的主机需先解锁保险箱才能读取凭据。</span>
+                        {onOpenVaultModal && (
+                          <Button size="small" type="primary" onClick={onOpenVaultModal}>
+                            立即解锁保险箱
+                          </Button>
+                        )}
+                      </Space>
+                    }
+                  />
+                )}
                 {savedHosts.length === 0 ? (
                   <Alert type="info" message="暂无已保存的常用主机记录" />
                 ) : (

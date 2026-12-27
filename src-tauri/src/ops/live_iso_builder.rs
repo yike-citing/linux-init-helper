@@ -1,19 +1,30 @@
 use crate::models::{
-    BundledLiveIsoEntry, BundledLiveIsosStatus, IsoInspectResult, LiveIsoBuildProgressEvent,
-    LiveIsoBuildReq, LiveIsoBuildResult, OsEditionEntry,
+    BundledLiveIsoEntry, BundledLiveIsosStatus, IpxeHttpIsoBuildReq, IpxeHttpIsoBuildRes,
+    IsoInspectResult, LiveIsoBuildProgressEvent, LiveIsoBuildReq, LiveIsoBuildResult,
+    LiveIsoSlotConfig, LiveIsoSlotPatchReq, LiveIsoSlotPatchRes, OsEditionEntry,
 };
 use crate::ops::vlan_scan::build_boot_vlan_scanner_scripts;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use sha2::{Digest, Sha256};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tauri::Emitter;
 
 const SECTOR_SIZE: usize = 2048;
+
+/// CoreOS 风格 64KB 固定配置槽位魔数（精确 32 字节，全盘仅允许在 2048B 对齐处唯一命中 1 次）
+pub const LINIT_CFG_SLOT_MAGIC: &[u8; 32] = b"LINIT_CFG_SLOT_V1_8F3A2C91_MAGI\0";
+/// CoreOS 风格固定配置槽位总长度（64 KiB，严格 2048B 扇区对齐）
+pub const LINIT_CFG_SLOT_SIZE: usize = 65536;
+const LINIT_CFG_SLOT_HEADER_LEN: usize = 32 + 4 + 32; // Magic(32) + Len(u32 LE) + SHA-256(32)
+const LINIT_CFG_SLOT_MAX_JSON_LEN: usize = LINIT_CFG_SLOT_SIZE - LINIT_CFG_SLOT_HEADER_LEN;
 
 // ==================== Pure-Rust ISO9660 Reader & Inspector ====================
 
@@ -24,6 +35,10 @@ pub struct IsoEntry {
     pub lba: u32,
     pub size: u64,
     pub raw_id: Vec<u8>,
+    /// 扇区内起始字节偏移（标准 ISO9660/区段 UDF 文件为 0；UDF alloc_type==3 内联文件为其真实扇区内偏移）
+    pub byte_offset_in_sector: u16,
+    /// UDF 多区段/稀疏区段列表（`Some(abs_lba)` 为物理扇区，`None` 为未记录/稀疏零填充区段）
+    pub udf_extents: Vec<(Option<u32>, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +51,10 @@ pub struct ParsedIso {
     pub efi_boot_lba: Option<u32>,
     pub efi_boot_sectors_512: u16,
     pub entries: Vec<IsoEntry>,
+    /// 兼容映射（小写路径 -> 已记录物理区段 `Vec<(abs_lba, byte_len)>`，供旧调用方读取）
+    pub udf_extents: HashMap<String, Vec<(u32, u32)>>,
+    /// 完整 UDF 多 Allocation Descriptors 映射表（小写路径 -> `Vec<(Option<abs_lba>, byte_len)>`，保留 `ext_type==1/2` 稀疏零填充区段 `None` 以防逻辑偏移错位）
+    pub udf_extents_v2: HashMap<String, Vec<(Option<u32>, u32)>>,
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -101,7 +120,18 @@ fn read_sector(f: &mut File, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<()
 
 pub fn read_iso_file_bytes(f: &mut File, entry: &IsoEntry, max_bytes: u64) -> Result<Vec<u8>, String> {
     let to_read = entry.size.min(max_bytes) as usize;
-    f.seek(SeekFrom::Start(entry.lba as u64 * SECTOR_SIZE as u64))
+    if to_read == 0 {
+        return Ok(Vec::new());
+    }
+    if !entry.udf_extents.is_empty() {
+        let iso_size = f.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        return read_udf_extents_slice(f, iso_size, &entry.udf_extents, 0, to_read)
+            .ok_or_else(|| format!("ISO 读取多区段 UDF 文件 {} 失败", entry.path));
+    }
+    let start_off = (entry.lba as u64)
+        .saturating_mul(SECTOR_SIZE as u64)
+        .saturating_add(entry.byte_offset_in_sector as u64);
+    f.seek(SeekFrom::Start(start_off))
         .map_err(|e| format!("ISO 文件 seek 失败: {}", e))?;
     let mut out = vec![0u8; to_read];
     f.read_exact(&mut out)
@@ -271,6 +301,8 @@ pub fn parse_iso_structure(path: &Path) -> Result<ParsedIso, String> {
                         lba: ext_lba,
                         size: data_len,
                         raw_id: raw_id.to_vec(),
+                        byte_offset_in_sector: 0,
+                        udf_extents: Vec::new(),
                     });
                     queue.push_back((full_path, ext_lba, data_len as u32));
                 }
@@ -286,6 +318,8 @@ pub fn parse_iso_structure(path: &Path) -> Result<ParsedIso, String> {
                         lba: ext_lba,
                         size: data_len,
                         raw_id: raw_id.to_vec(),
+                        byte_offset_in_sector: 0,
+                        udf_extents: Vec::new(),
                     });
                 }
                 let _ = is_multi_cont;
@@ -295,6 +329,37 @@ pub fn parse_iso_structure(path: &Path) -> Result<ParsedIso, String> {
         }
     }
 
+    // Official Windows 10/11/Server ISOs (>4 GiB) use UDF Bridge where ISO9660
+    // only contains a stub /README.TXT. Fall back to pure-Rust UDF 1.02/1.50 reader.
+    let needs_udf = entries.len() <= 4
+        && !entries.iter().any(|e| {
+            let lp = e.path.to_lowercase();
+            lp.starts_with("/sources")
+                || lp.starts_with("/casper")
+                || lp.starts_with("/apks")
+                || lp == "/.alpine-release"
+                || lp == "/boot.cfg"
+        });
+    let mut udf_extents: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    let mut udf_extents_v2: HashMap<String, Vec<(Option<u32>, u32)>> = HashMap::new();
+    let final_entries = if needs_udf {
+        if let Some((udf_entries, ext_map, ext_map_v2)) =
+            parse_udf_bridge_entries_with_extents(&mut f, size_bytes)
+        {
+            if udf_entries.len() > entries.len() {
+                udf_extents = ext_map;
+                udf_extents_v2 = ext_map_v2;
+                udf_entries
+            } else {
+                entries
+            }
+        } else {
+            entries
+        }
+    } else {
+        entries
+    };
+
     Ok(ParsedIso {
         volume_id,
         size_bytes,
@@ -303,32 +368,9 @@ pub fn parse_iso_structure(path: &Path) -> Result<ParsedIso, String> {
         bios_boot_sectors_512,
         efi_boot_lba,
         efi_boot_sectors_512,
-        entries: {
-            // Official Windows 10/11/Server ISOs (>4 GiB) use UDF Bridge where ISO9660
-            // only contains a stub /README.TXT. Fall back to pure-Rust UDF 1.02/1.50 reader.
-            let needs_udf = entries.len() <= 4
-                && !entries.iter().any(|e| {
-                    let lp = e.path.to_lowercase();
-                    lp.starts_with("/sources")
-                        || lp.starts_with("/casper")
-                        || lp.starts_with("/apks")
-                        || lp == "/.alpine-release"
-                        || lp == "/boot.cfg"
-                });
-            if needs_udf {
-                if let Some(udf_entries) = parse_udf_bridge_entries(&mut f, size_bytes) {
-                    if udf_entries.len() > entries.len() {
-                        udf_entries
-                    } else {
-                        entries
-                    }
-                } else {
-                    entries
-                }
-            } else {
-                entries
-            }
-        },
+        entries: final_entries,
+        udf_extents,
+        udf_extents_v2,
     })
 }
 
@@ -365,13 +407,24 @@ fn decode_udf_dchars(raw: &[u8]) -> String {
     }
 }
 
-/// 解析 UDF File Entry (Tag 261) 或 Extended File Entry (Tag 266) 的第一个 Extent 位置与长度
+#[derive(Debug, Clone)]
+struct UdfFileEntryInfo {
+    is_dir: bool,
+    info_len: u64,
+    is_inline: bool,
+    inline_lba: u32,
+    inline_offset: usize,
+    extents: Vec<(Option<u32>, u32)>, // (Some(abs_lba) = recorded, None = sparse/unrecorded zero-fill; byte_len)
+}
+
+/// 解析 UDF File Entry (Tag 261) 或 Extended File Entry (Tag 266) 的**全部** Allocation Descriptors
+/// 支持 `short_ad` / `long_ad` / `ext_ad`、多区段碎片文件（消除 >1GB 碎片 UDF 文件读取截断 Bug）及 Allocation Extent Descriptor (Tag 258) 链
 fn parse_udf_file_entry(
     f: &mut File,
     size_bytes: u64,
     abs_lba: u32,
     part_start: u32,
-) -> Option<(bool, u32, u64, bool)> {
+) -> Option<UdfFileEntryInfo> {
     let mut sec = [0u8; SECTOR_SIZE];
     if (abs_lba as u64 + 1) * SECTOR_SIZE as u64 > size_bytes {
         return None;
@@ -385,7 +438,7 @@ fn parse_udf_file_entry(
     let file_type = sec[27];
     let is_dir = file_type == 4;
     let flags = read_u16_le(&sec, 34);
-    let alloc_type = flags & 0x03; // 0 = short_ad, 1 = long_ad, 2 = ext_ad, 3 = embedded inline
+    let alloc_type = flags & 0x03; // 0 = short_ad (8B), 1 = long_ad (16B), 2 = ext_ad (20B), 3 = inline
     let (info_len, l_ea, l_ad, ad_off) = if tag_id == 261 {
         let info_len = read_u64_le(&sec, 56);
         let l_ea = read_u32_le(&sec, 168) as usize;
@@ -402,24 +455,171 @@ fn parse_udf_file_entry(
         return None;
     }
     if alloc_type == 3 {
-        // Inline data inside FE itself; caller reads at FE offset if needed
-        return Some((is_dir, abs_lba, info_len, true));
+        return Some(UdfFileEntryInfo {
+            is_dir,
+            info_len,
+            is_inline: true,
+            inline_lba: abs_lba,
+            inline_offset: start,
+            extents: Vec::new(),
+        });
     }
-    if l_ad >= 8 && alloc_type == 0 && start + 8 <= SECTOR_SIZE {
-        let _ext_len = read_u32_le(&sec, start) & 0x3FFF_FFFF;
-        let rel_lba = read_u32_le(&sec, start + 4);
-        return Some((is_dir, part_start.saturating_add(rel_lba), info_len, false));
+
+    let ad_size: usize = match alloc_type {
+        0 => 8,
+        1 => 16,
+        2 => 20,
+        _ => return None,
+    };
+
+    let mut extents: Vec<(Option<u32>, u32)> = Vec::new();
+    let mut cur_buf = sec;
+    let mut cur_start = start;
+    let mut cur_ad_len = l_ad.min(SECTOR_SIZE.saturating_sub(start));
+    let mut aed_hops = 0usize;
+
+    'chain: loop {
+        let mut pos = cur_start;
+        let end = cur_start.saturating_add(cur_ad_len).min(SECTOR_SIZE);
+        let mut next_aed_lba: Option<u32> = None;
+
+        while pos + ad_size <= end {
+            let raw_len = read_u32_le(&cur_buf, pos);
+            let ext_type = (raw_len >> 30) & 0x03;
+            let ext_len = raw_len & 0x3FFF_FFFF;
+            let rel_lba = match alloc_type {
+                0 | 1 => read_u32_le(&cur_buf, pos + 4),
+                2 => read_u32_le(&cur_buf, pos + 12),
+                _ => 0,
+            };
+            pos += ad_size;
+
+            if ext_len == 0 {
+                break;
+            }
+            if ext_type == 3 {
+                // Next Extent of Allocation Descriptors (Tag 258 AED)
+                next_aed_lba = Some(part_start.saturating_add(rel_lba));
+                break;
+            }
+            // ext_type 0 = recorded & allocated; 1 = allocated not recorded (zero-fill), 2 = unallocated/sparse (zero-fill)
+            // MUST preserve ext_type 1/2 as None so subsequent recorded extents keep exact logical offsets!
+            if ext_type == 0 {
+                extents.push((Some(part_start.saturating_add(rel_lba)), ext_len));
+            } else if ext_type == 1 || ext_type == 2 {
+                extents.push((None, ext_len));
+            }
+            if extents.len() >= 4096 {
+                break 'chain;
+            }
+        }
+
+        if let Some(aed_lba) = next_aed_lba {
+            aed_hops += 1;
+            if aed_hops > 32 || (aed_lba as u64 + 1) * SECTOR_SIZE as u64 > size_bytes {
+                break;
+            }
+            if read_sector(f, aed_lba, &mut cur_buf).is_err() {
+                break;
+            }
+            if read_u16_le(&cur_buf, 0) != 258 {
+                break;
+            }
+            // Allocation Extent Descriptor (Tag 258): lengthOfAllocationDescriptors at offset 20, ADs start at offset 24
+            cur_start = 24;
+            cur_ad_len = (read_u32_le(&cur_buf, 20) as usize).min(SECTOR_SIZE - 24);
+        } else {
+            break;
+        }
     }
-    if l_ad >= 16 && alloc_type == 1 && start + 16 <= SECTOR_SIZE {
-        let _ext_len = read_u32_le(&sec, start) & 0x3FFF_FFFF;
-        let rel_lba = read_u32_le(&sec, start + 4);
-        return Some((is_dir, part_start.saturating_add(rel_lba), info_len, false));
+
+    if extents.is_empty() && info_len > 0 {
+        return None;
     }
-    None
+
+    Some(UdfFileEntryInfo {
+        is_dir,
+        info_len,
+        is_inline: false,
+        inline_lba: abs_lba,
+        inline_offset: 0,
+        extents,
+    })
+}
+
+/// 从多 Allocation Descriptors 列表中按逻辑文件偏移 `file_offset` 精确读取 `want_len` 字节（支持跨碎片区段及 `None` 稀疏零填充区段）
+fn read_udf_extents_slice(
+    f: &mut File,
+    iso_size: u64,
+    extents: &[(Option<u32>, u32)],
+    file_offset: u64,
+    want_len: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(want_len);
+    let mut logical_pos: u64 = 0;
+    let target_end = file_offset.saturating_add(want_len as u64);
+
+    for &(opt_lba, ext_len) in extents {
+        let ext_len_u64 = ext_len as u64;
+        let ext_end = logical_pos.saturating_add(ext_len_u64);
+        if ext_end <= file_offset {
+            logical_pos = ext_end;
+            continue;
+        }
+        if logical_pos >= target_end {
+            break;
+        }
+        let skip_in_ext = file_offset.saturating_sub(logical_pos);
+        let avail_in_ext = ext_len_u64.saturating_sub(skip_in_ext);
+        let need_now = ((want_len - out.len()) as u64).min(avail_in_ext) as usize;
+        if need_now == 0 {
+            break;
+        }
+        match opt_lba {
+            Some(abs_lba) => {
+                let phys_off = (abs_lba as u64)
+                    .saturating_mul(SECTOR_SIZE as u64)
+                    .saturating_add(skip_in_ext);
+                if phys_off.saturating_add(need_now as u64) > iso_size {
+                    return None;
+                }
+                let mut chunk = vec![0u8; need_now];
+                f.seek(SeekFrom::Start(phys_off)).ok()?;
+                f.read_exact(&mut chunk).ok()?;
+                out.extend_from_slice(&chunk);
+            }
+            None => {
+                // Unrecorded / sparse extent -> zero-filled per ECMA-167
+                out.resize(out.len() + need_now, 0);
+            }
+        }
+        logical_pos = ext_end;
+        if out.len() >= want_len {
+            break;
+        }
+    }
+
+    if out.len() == want_len {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// 纯 Rust 只读 UDF 1.02/1.50 Bridge 目录树解析（用于识别 Windows 10/11/Server >4GB ISO）
 pub fn parse_udf_bridge_entries(f: &mut File, size_bytes: u64) -> Option<Vec<IsoEntry>> {
+    parse_udf_bridge_entries_with_extents(f, size_bytes).map(|(entries, _, _)| entries)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_udf_bridge_entries_with_extents(
+    f: &mut File,
+    size_bytes: u64,
+) -> Option<(
+    Vec<IsoEntry>,
+    HashMap<String, Vec<(u32, u32)>>,
+    HashMap<String, Vec<(Option<u32>, u32)>>,
+)> {
     // 1. Anchor Volume Descriptor Pointer at sector 256 (or fallback last sector)
     let mut avdp = [0u8; SECTOR_SIZE];
     let mut found_avdp = false;
@@ -473,46 +673,35 @@ pub fn parse_udf_bridge_entries(f: &mut File, size_bytes: u64) -> Option<Vec<Iso
 
     // 4. BFS walk directory File Entries & File Identifier Descriptors (Tag 257)
     let mut entries = Vec::new();
+    let mut ext_map: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    let mut ext_map_v2: HashMap<String, Vec<(Option<u32>, u32)>> = HashMap::new();
     let mut queue: VecDeque<(String, u32)> = VecDeque::new();
     let mut visited: HashSet<u32> = HashSet::new();
     queue.push_back(("/".to_string(), root_fe_lba));
     visited.insert(root_fe_lba);
 
     while let Some((dir_path, dir_fe_lba)) = queue.pop_front() {
-        let Some((true, data_lba, info_len, is_inline)) =
-            parse_udf_file_entry(f, size_bytes, dir_fe_lba, part_start)
-        else {
+        let Some(fe) = parse_udf_file_entry(f, size_bytes, dir_fe_lba, part_start) else {
             continue;
         };
-        let clamped_len = (info_len as usize).min(4 * 1024 * 1024);
-        let dir_bytes = if is_inline {
+        if !fe.is_dir {
+            continue;
+        }
+        let clamped_len = (fe.info_len as usize).min(4 * 1024 * 1024);
+        let dir_bytes = if fe.is_inline {
             let mut fe_sec = [0u8; SECTOR_SIZE];
-            if read_sector(f, data_lba, &mut fe_sec).is_err() {
+            if read_sector(f, fe.inline_lba, &mut fe_sec).is_err() {
                 continue;
             }
-            let tag_id = read_u16_le(&fe_sec, 0);
-            let (l_ea, ad_off) = if tag_id == 261 {
-                (read_u32_le(&fe_sec, 168) as usize, 176usize)
-            } else {
-                (read_u32_le(&fe_sec, 208) as usize, 216usize)
-            };
-            let st = ad_off.saturating_add(l_ea);
-            if st >= SECTOR_SIZE {
+            if fe.inline_offset >= SECTOR_SIZE {
                 continue;
             }
-            let take = clamped_len.min(SECTOR_SIZE - st);
-            fe_sec[st..st + take].to_vec()
+            let take = clamped_len.min(SECTOR_SIZE - fe.inline_offset);
+            fe_sec[fe.inline_offset..fe.inline_offset + take].to_vec()
         } else {
-            if data_lba as u64 * SECTOR_SIZE as u64 + clamped_len as u64 > size_bytes {
+            let Some(buf) = read_udf_extents_slice(f, size_bytes, &fe.extents, 0, clamped_len) else {
                 continue;
-            }
-            let mut buf = vec![0u8; clamped_len];
-            if f.seek(SeekFrom::Start(data_lba as u64 * SECTOR_SIZE as u64)).is_err() {
-                continue;
-            }
-            if f.read_exact(&mut buf).is_err() {
-                continue;
-            }
+            };
             buf
         };
 
@@ -551,19 +740,61 @@ pub fn parse_udf_bridge_entries(f: &mut File, size_bytes: u64) -> Option<Vec<Iso
                                 lba: child_fe_lba,
                                 size: 0,
                                 raw_id: name.into_bytes(),
+                                byte_offset_in_sector: 0,
+                                udf_extents: Vec::new(),
                             });
                             queue.push_back((full_path, child_fe_lba));
                         }
-                    } else if let Some((_, f_lba, f_sz, _)) =
+                    } else if let Some(child_fe) =
                         parse_udf_file_entry(f, size_bytes, child_fe_lba, part_start)
                     {
-                        entries.push(IsoEntry {
-                            path: full_path,
-                            is_dir: false,
-                            lba: f_lba,
-                            size: f_sz,
-                            raw_id: name.into_bytes(),
-                        });
+                        if child_fe.is_inline {
+                            entries.push(IsoEntry {
+                                path: full_path,
+                                is_dir: false,
+                                lba: child_fe.inline_lba,
+                                size: child_fe.info_len,
+                                raw_id: name.into_bytes(),
+                                byte_offset_in_sector: child_fe
+                                    .inline_offset
+                                    .min(u16::MAX as usize)
+                                    as u16,
+                                udf_extents: Vec::new(),
+                            });
+                        } else {
+                            let first_lba = child_fe
+                                .extents
+                                .iter()
+                                .find_map(|&(lba, _)| lba)
+                                .unwrap_or(child_fe.inline_lba);
+                            let has_multi_or_sparse = child_fe.extents.len() > 1
+                                || child_fe.extents.iter().any(|(lba, _)| lba.is_none());
+                            if has_multi_or_sparse {
+                                let lc = full_path.to_lowercase();
+                                ext_map_v2.insert(lc.clone(), child_fe.extents.clone());
+                                let compat: Vec<(u32, u32)> = child_fe
+                                    .extents
+                                    .iter()
+                                    .filter_map(|&(lba, len)| lba.map(|v| (v, len)))
+                                    .collect();
+                                if compat.len() > 1 {
+                                    ext_map.insert(lc, compat);
+                                }
+                            }
+                            entries.push(IsoEntry {
+                                path: full_path,
+                                is_dir: false,
+                                lba: first_lba,
+                                size: child_fe.info_len,
+                                raw_id: name.into_bytes(),
+                                byte_offset_in_sector: 0,
+                                udf_extents: if has_multi_or_sparse {
+                                    child_fe.extents
+                                } else {
+                                    Vec::new()
+                                },
+                            });
+                        }
                     }
                 }
             }
@@ -574,7 +805,7 @@ pub fn parse_udf_bridge_entries(f: &mut File, size_bytes: u64) -> Option<Vec<Iso
     if entries.is_empty() {
         None
     } else {
-        Some(entries)
+        Some((entries, ext_map, ext_map_v2))
     }
 }
 
@@ -688,6 +919,47 @@ pub fn parse_wim_editions_from_file(
     parse_wim_editions_from_xml(&xml_str)
 }
 
+fn parse_wim_editions_from_udf_extents(
+    f: &mut File,
+    iso_size: u64,
+    extents: &[(Option<u32>, u32)],
+    wim_size: u64,
+) -> Vec<OsEditionEntry> {
+    if wim_size < 96 {
+        return Vec::new();
+    }
+    let Some(hdr) = read_udf_extents_slice(f, iso_size, extents, 0, 96) else {
+        return Vec::new();
+    };
+    if &hdr[0..8] != b"MSWIM\0\0\0" && &hdr[0..8] != b"WLPWM\0\0\0" {
+        return Vec::new();
+    }
+    let raw_size = read_u64_le(&hdr, 72) & 0x00FF_FFFF_FFFF_FFFF;
+    let xml_rel_off = read_u64_le(&hdr, 80);
+    if raw_size == 0
+        || raw_size > 4 * 1024 * 1024
+        || xml_rel_off.saturating_add(raw_size) > wim_size
+    {
+        return Vec::new();
+    }
+    let Some(xml_bytes) = read_udf_extents_slice(f, iso_size, extents, xml_rel_off, raw_size as usize)
+    else {
+        return Vec::new();
+    };
+    let xml_str = if xml_bytes.len() >= 2 && xml_bytes[0] == 0xFF && xml_bytes[1] == 0xFE {
+        let mut u16s = Vec::with_capacity((xml_bytes.len() - 2) / 2);
+        let mut i = 2usize;
+        while i + 1 < xml_bytes.len() {
+            u16s.push(u16::from_le_bytes([xml_bytes[i], xml_bytes[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16_lossy(&u16s).to_string()
+    } else {
+        String::from_utf8_lossy(&xml_bytes).to_string()
+    };
+    parse_wim_editions_from_xml(&xml_str)
+}
+
 /// 识别并分类任意本地 OS 安装 ISO（Linux / Windows 10/11/Server / VMware ESXi 7/8）
 pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
     let parsed = parse_iso_structure(path)?;
@@ -708,8 +980,11 @@ pub fn inspect_local_iso(path: &Path) -> Result<IsoInspectResult, String> {
         .or_else(|| find_ci("/sources/install.esd"))
         .or_else(|| find_ci("/sources/install.swm"));
     if let Some(wim_e) = win_wim_entry {
-        let editions =
-            parse_wim_editions_from_file(&mut f, wim_e.lba as u64 * SECTOR_SIZE as u64, wim_e.size);
+        let editions = if let Some(exts) = parsed.udf_extents_v2.get(&wim_e.path.to_lowercase()) {
+            parse_wim_editions_from_udf_extents(&mut f, parsed.size_bytes, exts, wim_e.size)
+        } else {
+            parse_wim_editions_from_file(&mut f, wim_e.lba as u64 * SECTOR_SIZE as u64, wim_e.size)
+        };
         let pretty = editions
             .first()
             .map(|e| e.display_name.clone())
@@ -1096,7 +1371,432 @@ impl TarBuilder {
     }
 }
 
-/// 生成包含 OpenSSH、mDNS (Avahi + UDP 53535 广播)、`VLAN 1..4094` 扫描器与预置凭据的 `headless.apkovl.tar.gz`
+// ==================== Pure-Rust SHA-512 Crypt (`$6$`) & CoreOS-Style 64KB Config Slot ====================
+
+const CRYPT_B64_ALPHABET: &[u8; 64] =
+    b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn crypt_b64_from_24bit(b2: u8, b1: u8, b0: u8, count: usize, out: &mut String) {
+    let mut w: u32 = ((b2 as u32) << 16) | ((b1 as u32) << 8) | (b0 as u32);
+    for _ in 0..count {
+        out.push(CRYPT_B64_ALPHABET[(w & 0x3f) as usize] as char);
+        w >>= 6;
+    }
+}
+
+/// 纯 Rust 标准 POSIX/glibc/musl SHA-512 crypt (`$6$<salt>$<hash>`, 5000 rounds)
+/// 严格遵循 Ulrich Drepper 规范，可被 Alpine/BusyBox/Linux `chpasswd -e` 原生验证
+pub fn sha512_crypt_with_salt(password: &str, salt: &str) -> Result<String, String> {
+    let salt_trimmed: String = salt
+        .chars()
+        .take(16)
+        .filter(|c| CRYPT_B64_ALPHABET.contains(&(*c as u8)))
+        .collect();
+    if salt_trimmed.is_empty() {
+        return Err("SHA-512 crypt 盐值无效".to_string());
+    }
+    let key = password.as_bytes();
+    let salt_b = salt_trimmed.as_bytes();
+    let key_len = key.len();
+    let salt_len = salt_b.len();
+
+    // Step 4-8: Digest B = SHA512(key || salt || key)
+    let mut h_b = Sha512::new();
+    h_b.update(key);
+    h_b.update(salt_b);
+    h_b.update(key);
+    let digest_b = h_b.finalize();
+
+    // Step 1-3, 9-12: Digest A
+    let mut h_a = Sha512::new();
+    h_a.update(key);
+    h_a.update(salt_b);
+    let mut rem = key_len;
+    while rem > 64 {
+        h_a.update(&digest_b[..]);
+        rem -= 64;
+    }
+    h_a.update(&digest_b[..rem]);
+
+    let mut cnt = key_len;
+    while cnt > 0 {
+        if (cnt & 1) != 0 {
+            h_a.update(&digest_b[..]);
+        } else {
+            h_a.update(key);
+        }
+        cnt >>= 1;
+    }
+    let mut digest_a = h_a.finalize();
+
+    // Step 13-16: Digest DP -> P sequence of length key_len
+    let mut h_dp = Sha512::new();
+    for _ in 0..key_len {
+        h_dp.update(key);
+    }
+    let digest_dp = h_dp.finalize();
+    let mut p_bytes = Vec::with_capacity(key_len);
+    let mut p_rem = key_len;
+    while p_rem > 64 {
+        p_bytes.extend_from_slice(&digest_dp[..]);
+        p_rem -= 64;
+    }
+    p_bytes.extend_from_slice(&digest_dp[..p_rem]);
+
+    // Step 17-20: Digest DS -> S sequence of length salt_len
+    let mut h_ds = Sha512::new();
+    for _ in 0..(16 + digest_a[0] as usize) {
+        h_ds.update(salt_b);
+    }
+    let digest_ds = h_ds.finalize();
+    let s_bytes = &digest_ds[..salt_len];
+
+    // Step 21: 5000 rounds
+    for round in 0..5000usize {
+        let mut h_c = Sha512::new();
+        if (round & 1) != 0 {
+            h_c.update(&p_bytes);
+        } else {
+            h_c.update(&digest_a[..]);
+        }
+        if (round % 3) != 0 {
+            h_c.update(s_bytes);
+        }
+        if (round % 7) != 0 {
+            h_c.update(&p_bytes);
+        }
+        if (round & 1) != 0 {
+            h_c.update(&digest_a[..]);
+        } else {
+            h_c.update(&p_bytes);
+        }
+        digest_a = h_c.finalize();
+    }
+
+    // Step 22: Crypt Base64 output in exact SHA-512 permutation order
+    let mut encoded = String::with_capacity(86);
+    const TRIPLES: [(usize, usize, usize); 21] = [
+        (0, 21, 42),
+        (22, 43, 1),
+        (44, 2, 23),
+        (3, 24, 45),
+        (25, 46, 4),
+        (47, 5, 26),
+        (6, 27, 48),
+        (28, 49, 7),
+        (50, 8, 29),
+        (9, 30, 51),
+        (31, 52, 10),
+        (53, 11, 32),
+        (12, 33, 54),
+        (34, 55, 13),
+        (56, 14, 35),
+        (15, 36, 57),
+        (37, 58, 16),
+        (59, 17, 38),
+        (18, 39, 60),
+        (40, 61, 19),
+        (62, 20, 41),
+    ];
+    for (i2, i1, i0) in TRIPLES {
+        crypt_b64_from_24bit(digest_a[i2], digest_a[i1], digest_a[i0], 4, &mut encoded);
+    }
+    crypt_b64_from_24bit(0, 0, digest_a[63], 2, &mut encoded);
+
+    Ok(format!("$6${}${}", salt_trimmed, encoded))
+}
+
+/// 生成随机 16 字节盐值并计算纯 Rust SHA-512 crypt (`$6$...`) 密码哈希（绝不落明文）
+pub fn hash_password_sha512_crypt(password: &str) -> Result<String, String> {
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    let salt: String = raw
+        .iter()
+        .map(|&b| CRYPT_B64_ALPHABET[(b as usize) % CRYPT_B64_ALPHABET.len()] as char)
+        .collect();
+    sha512_crypt_with_salt(password, &salt)
+}
+
+fn slot_default_true() -> bool {
+    true
+}
+
+/// 写入 `/linit-cfg.bin` 槽位的严格无明文 JSON 载荷结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LiveIsoSlotJsonPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_password_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l2_auth_token: Option<String>,
+    #[serde(default)]
+    ssh_authorized_keys: Vec<String>,
+    #[serde(default = "slot_default_true")]
+    passive_vlan_sniff: bool,
+    #[serde(default)]
+    vlan_allowlist: Vec<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    console_hint: Option<String>,
+}
+
+/// 将 `LiveIsoSlotConfig` 编码为 64 KiB 固定槽位帧（自动将明文密码转为 `$6$` SHA-512 哈希，绝不明文存储密码！）
+pub fn encode_live_iso_config_slot(cfg: &LiveIsoSlotConfig) -> Result<(Vec<u8>, String), String> {
+    let mut l2_auth_token: Option<String> = None;
+    let resolved_hash = if let Some(h) = cfg
+        .root_password_sha512
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !h.starts_with('$') || h.contains('\n') || h.contains('\r') || h.contains(':') {
+            return Err("root_password_sha512 格式无效（必须为 $6$.../$5$.../$y$... 等标准 crypt 哈希，禁止明文）".to_string());
+        }
+        Some(h.to_string())
+    } else if let Some(plain) = cfg
+        .root_password_plain
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        l2_auth_token = Some(crate::ops::l2_discover::compute_l2_auth_token_from_password(
+            plain,
+        ));
+        Some(hash_password_sha512_crypt(plain)?)
+    } else {
+        None
+    };
+
+    let clean_keys: Vec<String> = cfg
+        .ssh_authorized_keys
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty() && !k.contains('\n') && !k.contains('\r'))
+        .collect();
+    let mut clean_vlans: Vec<u16> = cfg
+        .vlan_allowlist
+        .iter()
+        .copied()
+        .filter(|&v| v >= 1 && v <= 4094)
+        .collect();
+    clean_vlans.sort_unstable();
+    clean_vlans.dedup();
+
+    let payload = LiveIsoSlotJsonPayload {
+        root_password_sha512: resolved_hash,
+        l2_auth_token,
+        ssh_authorized_keys: clean_keys,
+        passive_vlan_sniff: cfg.passive_vlan_sniff,
+        vlan_allowlist: clean_vlans,
+        console_hint: cfg
+            .console_hint
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("序列化 /linit-cfg.bin JSON 失败: {}", e))?;
+    if json_bytes.len() > LINIT_CFG_SLOT_MAX_JSON_LEN {
+        return Err(format!(
+            "配置槽位 JSON 载荷 ({} B) 超出 64 KiB 槽位上限 ({} B)",
+            json_bytes.len(),
+            LINIT_CFG_SLOT_MAX_JSON_LEN
+        ));
+    }
+
+    let digest = Sha256::digest(&json_bytes);
+    let sha_hex = hex::encode(digest);
+
+    let mut slot = vec![0u8; LINIT_CFG_SLOT_SIZE];
+    slot[0..32].copy_from_slice(LINIT_CFG_SLOT_MAGIC);
+    slot[32..36].copy_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    slot[36..68].copy_from_slice(&digest[..]);
+    slot[68..68 + json_bytes.len()].copy_from_slice(&json_bytes);
+    Ok((slot, sha_hex))
+}
+
+/// 校验并解码 64 KiB `/linit-cfg.bin` 槽位字节（严格验证 Magic、长度与 SHA-256 完整性防篡改）
+pub fn decode_live_iso_config_slot(slot: &[u8]) -> Result<(LiveIsoSlotConfig, String), String> {
+    if slot.len() != LINIT_CFG_SLOT_SIZE {
+        return Err(format!(
+            "配置槽位长度无效：期望 {} 字节，实际 {} 字节",
+            LINIT_CFG_SLOT_SIZE,
+            slot.len()
+        ));
+    }
+    if &slot[0..32] != LINIT_CFG_SLOT_MAGIC {
+        return Err("配置槽位魔数不匹配".to_string());
+    }
+    let payload_len = read_u32_le(slot, 32) as usize;
+    if payload_len == 0 || payload_len > LINIT_CFG_SLOT_MAX_JSON_LEN {
+        return Err(format!("配置槽位 JSON 长度越界: {}", payload_len));
+    }
+    let expected_sha = &slot[36..68];
+    let json_slice = &slot[68..68 + payload_len];
+    let actual_sha = Sha256::digest(json_slice);
+    if actual_sha.as_slice() != expected_sha {
+        return Err("配置槽位 SHA-256 完整性校验失败（镜像槽位可能已损坏或被篡改）".to_string());
+    }
+    let parsed: LiveIsoSlotJsonPayload = serde_json::from_slice(json_slice)
+        .map_err(|e| format!("解析配置槽位 JSON 失败: {}", e))?;
+    Ok((
+        LiveIsoSlotConfig {
+            root_password_sha512: parsed.root_password_sha512,
+            root_password_plain: None,
+            ssh_authorized_keys: parsed.ssh_authorized_keys,
+            passive_vlan_sniff: parsed.passive_vlan_sniff,
+            vlan_allowlist: parsed.vlan_allowlist,
+            console_hint: parsed.console_hint,
+        },
+        hex::encode(actual_sha),
+    ))
+}
+
+fn scan_iso_for_slot_magic(path: &Path) -> Result<(u64, Vec<u64>), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("无法读取母盘 ISO 元数据: {}", e))?;
+    let file_len = meta.len();
+    if file_len < LINIT_CFG_SLOT_SIZE as u64 {
+        return Err("母盘 ISO 体积过小，不包含 64KB 配置槽位".to_string());
+    }
+    let mut f = File::open(path).map_err(|e| format!("打开母盘 ISO 失败: {}", e))?;
+    let magic = LINIT_CFG_SLOT_MAGIC;
+    let overlap = magic.len() - 1;
+    let chunk_size = 4 * 1024 * 1024;
+    let mut buf = vec![0u8; chunk_size + overlap];
+    let mut carry = 0usize;
+    let mut file_pos: u64 = 0;
+    let mut hits: Vec<u64> = Vec::new();
+
+    loop {
+        let n = f
+            .read(&mut buf[carry..carry + chunk_size])
+            .map_err(|e| format!("流式扫描母盘 ISO 失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        let valid_len = carry + n;
+        let window_base_off = file_pos - carry as u64;
+        if valid_len >= magic.len() {
+            let mut search_from = 0usize;
+            while search_from + magic.len() <= valid_len {
+                if let Some(rel) = buf[search_from..valid_len]
+                    .windows(magic.len())
+                    .position(|w| w == magic)
+                {
+                    let abs_off = window_base_off + (search_from + rel) as u64;
+                    if hits.last().copied() != Some(abs_off) {
+                        hits.push(abs_off);
+                        if hits.len() >= 8 {
+                            return Ok((file_len, hits));
+                        }
+                    }
+                    search_from += rel + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        file_pos += n as u64;
+        if valid_len >= overlap {
+            buf.copy_within(valid_len - overlap..valid_len, 0);
+            carry = overlap;
+        } else {
+            carry = valid_len;
+        }
+    }
+
+    Ok((file_len, hits))
+}
+
+/// CoreOS 风格 64KB 固定槽位 `/linit-cfg.bin` 原地秒级 Patch：
+/// 流式扫描母盘中 `LINIT_CFG_SLOT_MAGIC`，严格校验全盘仅唯一 1 处命中且 2048B 扇区对齐，
+/// 复制或原地仅覆写该 64KB 槽位（不动目录表、El Torito、MBR/GPT 与 Secure Boot 签名链，耗时 `<50ms`）
+pub fn patch_live_iso_config_slot(req: &LiveIsoSlotPatchReq) -> Result<LiveIsoSlotPatchRes, String> {
+    let t0 = Instant::now();
+    let base_raw = req.base_iso_path.trim();
+    let out_raw = req.output_iso_path.trim();
+    if base_raw.is_empty() || out_raw.is_empty() {
+        return Err("base_iso_path 与 output_iso_path 均不能为空".to_string());
+    }
+    let base_path = PathBuf::from(base_raw);
+    let out_path = PathBuf::from(out_raw);
+    if !base_path.is_file() {
+        return Err(format!("找不到母盘 ISO 文件: {}", base_path.display()));
+    }
+
+    let (slot_bytes, payload_sha256) = encode_live_iso_config_slot(&req.config)?;
+    let (file_len, hits) = scan_iso_for_slot_magic(&base_path)?;
+
+    if hits.is_empty() {
+        return Err(
+            "母盘 ISO 中未找到 LINIT_CFG_SLOT_MAGIC 64KB 配置槽位，请先使用 v0.5.0 重新制作或获取新版预置母盘"
+                .to_string(),
+        );
+    }
+    if hits.len() > 1 {
+        return Err(format!(
+            "安全拦截：母盘 ISO 中检测到 {} 处 LINIT_CFG_SLOT_MAGIC 命中（偏移 {:?}），必须全盘唯一 1 处命中才允许原地补丁",
+            hits.len(),
+            hits
+        ));
+    }
+    let slot_offset = hits[0];
+    if slot_offset % (SECTOR_SIZE as u64) != 0 {
+        return Err(format!(
+            "安全拦截：配置槽位偏移 {} 未按 2048B 扇区对齐，拒绝写入",
+            slot_offset
+        ));
+    }
+    if slot_offset.saturating_add(LINIT_CFG_SLOT_SIZE as u64) > file_len {
+        return Err(format!(
+            "安全拦截：配置槽位范围 [{}..{}] 超出 ISO 文件长度 {}",
+            slot_offset,
+            slot_offset.saturating_add(LINIT_CFG_SLOT_SIZE as u64),
+            file_len
+        ));
+    }
+
+    let same_file = match (fs::canonicalize(&base_path), fs::canonicalize(&out_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => base_path == out_path,
+    };
+    if !same_file {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {}", e))?;
+        }
+        fs::copy(&base_path, &out_path)
+            .map_err(|e| format!("复制母盘 ISO 到输出路径失败: {}", e))?;
+    }
+
+    let mut target_f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&out_path)
+        .map_err(|e| format!("以读写方式打开目标 ISO 失败: {}", e))?;
+    target_f
+        .seek(SeekFrom::Start(slot_offset))
+        .map_err(|e| format!("定位配置槽位偏移 {} 失败: {}", slot_offset, e))?;
+    target_f
+        .write_all(&slot_bytes)
+        .map_err(|e| format!("写入 64KB 配置槽位失败: {}", e))?;
+    target_f
+        .sync_data()
+        .map_err(|e| format!("刷盘同步目标 ISO 失败: {}", e))?;
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    Ok(LiveIsoSlotPatchRes {
+        output_path: out_path.to_string_lossy().to_string(),
+        slot_offset,
+        elapsed_ms,
+        payload_sha256: payload_sha256.clone(),
+        message: format!(
+            "已在 {} ms 内完成 64KB 配置槽位无损补丁（偏移 0x{:X}，2048B 对齐，未改动目录表/El Torito/Secure Boot 签名链，SHA-256={}）",
+            elapsed_ms,
+            slot_offset,
+            &payload_sha256[..12]
+        ),
+    })
+}
+
+/// 生成包含 OpenSSH/Dropbear、mDNS (Avahi + UDP 53535 双栈)、安全被动 VLAN 嗅探与 64KB 槽位读取逻辑的 `headless.apkovl.tar.gz`
 pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>) -> Result<Vec<u8>, String> {
     let mut tar = TarBuilder::new();
     for dir in [
@@ -1147,7 +1847,7 @@ pub fn build_apkovl_tar_gz(req: &LiveIsoBuildReq, resolved_pubkey: Option<&str>)
         "etc/linux-init-live.marker",
         0o644,
         format!(
-            "mode=live_installer\nversion=0.3.1\nhostname_prefix={}\nvlan_scan={}\nmdns={}\n",
+            "mode=live_installer\nversion=0.3.1\nslot_version=0.5.0\nhostname_prefix={}\nvlan_scan={}\nmdns={}\n",
             hn_prefix,
             if req.enable_vlan_scan { 1 } else { 0 },
             if req.enable_mdns { 1 } else { 0 }
@@ -1194,25 +1894,13 @@ VersionAddendum LinuxInitLive
         tar.add_file("root/.ssh/authorized_keys", 0o600, format!("{}\n", pk).as_bytes());
     }
 
-    // Layer-2 auth token store (SHA-256 salted tokens ONLY, never plaintext passwords!)
-    let mut l2_tok_lines = Vec::new();
+    // Layer-2 auth token store: ONLY independent pre-shared password hash (NEVER public SSH key!)
     if !req.root_password.is_empty() {
-        l2_tok_lines.push(format!(
-            "PW_TOKEN={}",
-            crate::ops::l2_discover::compute_l2_auth_token_from_password(&req.root_password)
-        ));
-    }
-    if let Some(pk) = resolved_pubkey.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        l2_tok_lines.push(format!(
-            "PK_TOKEN={}",
-            crate::ops::l2_discover::compute_l2_auth_token_from_pubkey(pk)
-        ));
-    }
-    if !l2_tok_lines.is_empty() {
+        let pw_tok = crate::ops::l2_discover::compute_l2_auth_token_from_password(&req.root_password);
         tar.add_file(
             "etc/linux-init-l2.token",
             0o600,
-            format!("{}\n", l2_tok_lines.join("\n")).as_bytes(),
+            format!("PW_TOKEN={}\n", pw_tok).as_bytes(),
         );
     }
 
@@ -1256,6 +1944,7 @@ publish-domain=yes
     <port>22</port>
     <txt-record>mode=live_installer</txt-record>
     <txt-record>os=LinuxInitLive</txt-record>
+    <txt-record>auth=default</txt-record>
   </service>
   <service>
     <type>_ssh._tcp</type>
@@ -1266,7 +1955,7 @@ publish-domain=yes
         tar.add_file("etc/avahi/services/linux-init-live.service", 0o644, avahi_svc.as_bytes());
 
         let update_mdns_sh = r#"#!/bin/sh
-# Updates Avahi service TXT metadata with SMBIOS SN/UUID/model, discovered VLANs, MAC, and disk summary
+# Updates Avahi service TXT metadata using active carrier==1 physical NICs (never blind alphabetical first NIC!)
 set -u
 read_dmi() {
   VAL=$(cat "/sys/class/dmi/id/$1" 2>/dev/null | tr -d '\r\n' || true)
@@ -1275,8 +1964,39 @@ read_dmi() {
     *) echo "$VAL" ;;
   esac
 }
+list_carrier_phys_nics() {
+  for p in /sys/class/net/*; do
+    [ -d "$p" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    [ -e "$p/device" ] || continue
+    [ "$(cat "$p/carrier" 2>/dev/null || echo 0)" = "1" ] && echo "$d"
+  done
+}
+pick_active_nic() {
+  _c=$(list_carrier_phys_nics | head -n1)
+  if [ -n "$_c" ]; then
+    echo "$_c"
+    return 0
+  fi
+  for p in /sys/class/net/*; do
+    [ -d "$p" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    [ -e "$p/device" ] && { echo "$d"; return 0; }
+  done
+}
 HN=$(hostname 2>/dev/null || echo linux-init-live)
-MAC=$(cat /sys/class/net/$(ls /sys/class/net | grep -Ev '^(lo|docker|veth|br-)' | head -n1)/address 2>/dev/null || echo "")
+ACTIVE_NICS=$(list_carrier_phys_nics)
+BEST_NIC=$(pick_active_nic)
+MAC=""
+[ -n "$BEST_NIC" ] && MAC=$(cat "/sys/class/net/${BEST_NIC}/address" 2>/dev/null || echo "")
 SN=$(read_dmi product_serial)
 UUID=$(read_dmi product_uuid)
 VENDOR=$(read_dmi sys_vendor)
@@ -1286,12 +2006,19 @@ VLANS=""
 if [ -s /run/linux-init/vlan_report.tsv ]; then
   VLANS=$(awk -F'|' '{v=($3==""?"untag":$3); printf "%s%s:%s", (NR>1?",":""), v, $6}' /run/linux-init/vlan_report.tsv 2>/dev/null | cut -c1-120)
 else
-  _NIC=$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)
-  [ -n "$_NIC" ] && VLANS=$(ip -4 -o addr show dev "$_NIC" 2>/dev/null | awk '{printf "untag:%s", $4; exit}' || true)
+  for _n in $ACTIVE_NICS; do
+    _v4=$(ip -4 -o addr show dev "$_n" 2>/dev/null | awk '{print $4; exit}' || true)
+    [ -n "$_v4" ] && VLANS="${VLANS}${VLANS:+,}untag:${_v4}"
+  done
 fi
 MEM_MB=$(awk '/MemTotal/ {printf "%dM", $2/1024}' /proc/meminfo 2>/dev/null || echo "")
 DISKS=$(lsblk -dno NAME,SIZE 2>/dev/null | grep -Ev '^(loop|ram|zram|sr)' | tr '\n' ',' | sed 's/,$//' | cut -c1-80 || true)
 HW="RAM:${MEM_MB} ${DISKS}"
+SW_HINT=""
+[ -f /run/linux-init/lldp_switch.txt ] && SW_HINT=$(head -n1 /run/linux-init/lldp_switch.txt 2>/dev/null | cut -c1-64)
+AUTH_MODE="default"
+[ -f /run/linux-init/auth_mode.txt ] && AUTH_MODE=$(head -n1 /run/linux-init/auth_mode.txt 2>/dev/null | tr -d '\r\n' || echo "default")
+[ -z "$AUTH_MODE" ] && AUTH_MODE="default"
 
 if [ -d /etc/avahi/services ]; then
   cat > /etc/avahi/services/linux-init-live.service <<EOF
@@ -1304,6 +2031,7 @@ if [ -d /etc/avahi/services ]; then
     <port>22</port>
     <txt-record>mode=live_installer</txt-record>
     <txt-record>os=LinuxInitLive</txt-record>
+    <txt-record>auth=${AUTH_MODE}</txt-record>
     <txt-record>mac=${MAC}</txt-record>
     <txt-record>sn=${SN}</txt-record>
     <txt-record>uuid=${UUID}</txt-record>
@@ -1323,22 +2051,95 @@ EOF
   fi
 fi
 "#;
-        let update_mdns_sh = update_mdns_sh.replace(
-            "HW=\"RAM:${MEM_MB} ${DISKS}\"",
-            "HW=\"RAM:${MEM_MB} ${DISKS}\"\nSW_HINT=\"\"\n[ -f /run/linux-init/lldp_switch.txt ] && SW_HINT=$(head -n1 /run/linux-init/lldp_switch.txt 2>/dev/null | cut -c1-64)",
-        );
         tar.add_file("usr/local/bin/linux-init-update-mdns", 0o755, update_mdns_sh.as_bytes());
 
-        // Lightweight UDP4/UDP6 53535 responder with signed LINIT2|SETIP support
+        // Lightweight UDP4/UDP6 53535 responder (zero python3, carrier==1 multi-NIC aware!)
         let udp_reply_sh = r#"#!/bin/sh
 # Reads one UDP datagram on stdin (dd returns immediately without waiting for EOF!);
-# handles discovery probes and signed LINIT2|SETIP requests
+# replies using the matching carrier==1 physical NIC's own MAC & fe80:: (never blind alphabetical first NIC!)
 set -u
 REQ=$(dd bs=512 count=1 2>/dev/null | tr -d '\0\r\n' || true)
 [ -z "$REQ" ] && exit 0
 
-primary_nic() {
-  ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1
+list_carrier_phys_nics() {
+  for p in /sys/class/net/*; do
+    [ -d "$p" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    [ -e "$p/device" ] || continue
+    [ "$(cat "$p/carrier" 2>/dev/null || echo 0)" = "1" ] && echo "$d"
+  done
+}
+
+pick_reply_nic() {
+  # 1. If socat provides peer address, preserve %iface scope (IPv6 link-local) before falling back to routing table
+  if [ -n "${SOCAT_PEERADDR:-}" ]; then
+    _peer="${SOCAT_PEERADDR#[}"
+    _peer="${_peer%]}"
+    _rt_dev=""
+    case "$_peer" in
+      *%*)
+        _scope="${_peer#*%}"
+        if [ -n "$_scope" ]; then
+          if [ -e "/sys/class/net/${_scope}" ]; then
+            _rt_dev="$_scope"
+          else
+            # Numeric ifindex scope (e.g. fe80::1%3) -> resolve via /sys/class/net/*/ifindex
+            for _np in /sys/class/net/*; do
+              if [ "$(cat "$_np/ifindex" 2>/dev/null || echo '')" = "$_scope" ]; then
+                _rt_dev=$(basename "$_np")
+                break
+              fi
+            done
+          fi
+        fi
+        ;;
+    esac
+    if [ -z "$_rt_dev" ]; then
+      _peer_noscope="${_peer%%\%*}"
+      _rt_dev=$(ip route get "$_peer_noscope" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+    fi
+    if [ -n "$_rt_dev" ] && [ ! -e "/sys/class/net/${_rt_dev}/device" ]; then
+      # Unwrap VLAN subinterface (e.g. vl.100 or eth0.100) via kernel lower_* symlink to physical NIC
+      for _low in "/sys/class/net/${_rt_dev}"/lower_*; do
+        if [ -e "$_low" ]; then
+          _rt_dev=$(basename "$(readlink -f "$_low" 2>/dev/null || echo "$_low")")
+          break
+        fi
+      done
+    fi
+    if [ -n "$_rt_dev" ] && [ -e "/sys/class/net/${_rt_dev}/device" ] && [ "$(cat "/sys/class/net/${_rt_dev}/carrier" 2>/dev/null || echo 0)" = "1" ]; then
+      echo "$_rt_dev"
+      return 0
+    fi
+  fi
+  # 2. Prefer carrier==1 physical NIC that already has an IPv4 lease
+  for _n in $(list_carrier_phys_nics); do
+    if ip -4 addr show dev "$_n" 2>/dev/null | grep -q 'inet '; then
+      echo "$_n"
+      return 0
+    fi
+  done
+  # 3. Any carrier==1 physical NIC
+  _c=$(list_carrier_phys_nics | head -n1)
+  if [ -n "$_c" ]; then
+    echo "$_c"
+    return 0
+  fi
+  # 4. Last fallback: first physical device
+  for p in /sys/class/net/*; do
+    [ -e "$p/device" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    echo "$d"
+    return 0
+  done
 }
 
 read_dmi() {
@@ -1355,14 +2156,23 @@ verify_and_apply_setip() {
   _cidr=$(echo "$_msg" | awk -F'|' '{print $4}')
   _nonce=$(echo "$_msg" | awk -F'|' '{print $5}')
   _sig=$(echo "$_msg" | awk -F'|' '{print tolower($6)}')
-  _nic=$(primary_nic)
+  # Match target MAC across ALL carrier==1 physical NICs (not just one)
+  _nic=""
+  _my_mac=""
+  for _cand in $(list_carrier_phys_nics); do
+    _cmac=$(cat "/sys/class/net/${_cand}/address" 2>/dev/null | tr -d ':-' | tr 'A-Z' 'a-z')
+    if [ "$_tmac" = "$_cmac" ]; then
+      _nic="$_cand"
+      _my_mac="$_cmac"
+      break
+    fi
+  done
   [ -z "$_nic" ] && exit 0
-  _my_mac=$(cat "/sys/class/net/${_nic}/address" 2>/dev/null | tr -d ':-' | tr 'A-Z' 'a-z')
-  [ "$_tmac" != "$_my_mac" ] && exit 0
   echo "$_cidr" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}/([1-9]|[12][0-9]|3[0-2])$' || exit 0
   [ ! -f /etc/linux-init-l2.token ] && exit 0
   _ok=0
   while IFS='=' read -r _k _tok; do
+    [ "$_k" != "PW_TOKEN" ] && continue
     [ -z "$_tok" ] && continue
     _exp=$(printf 'LINIT2-SETIP|%s|%s|%s|%s' "$_tmac" "$_cidr" "$_nonce" "$_tok" | sha256sum | awk '{print $1}')
     if [ "$_exp" = "$_sig" ]; then
@@ -1386,8 +2196,13 @@ case "$REQ" in
 esac
 
 HN=$(hostname 2>/dev/null || echo linux-init-live)
-NIC=$(primary_nic)
-MAC=$(cat "/sys/class/net/${NIC}/address" 2>/dev/null || echo "")
+NIC=$(pick_reply_nic)
+MAC=""
+FE80=""
+if [ -n "$NIC" ]; then
+  MAC=$(cat "/sys/class/net/${NIC}/address" 2>/dev/null || echo "")
+  FE80=$(ip -6 -o addr show dev "$NIC" scope link 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || echo "")
+fi
 SN=$(read_dmi product_serial)
 UUID=$(read_dmi product_uuid)
 VENDOR=$(read_dmi sys_vendor)
@@ -1395,205 +2210,126 @@ PROD=$(read_dmi product_name)
 MODEL=$(printf '%s %s' "$VENDOR" "$PROD" | sed 's/^ *//;s/ *$//' | cut -c1-64)
 SW_HINT=""
 [ -f /run/linux-init/lldp_switch.txt ] && SW_HINT=$(head -n1 /run/linux-init/lldp_switch.txt 2>/dev/null | cut -c1-64)
-FE80=$(ip -6 -o addr show dev "$NIC" scope link 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || echo "")
 VLANS=""
 if [ -s /run/linux-init/vlan_report.tsv ]; then
   VLANS=$(awk -F'|' '{v=($3==""?"untag":$3); printf "%s%s:%s", (NR>1?",":""), v, $6}' /run/linux-init/vlan_report.tsv 2>/dev/null | cut -c1-120)
-else
+elif [ -n "$NIC" ]; then
   VLANS=$(ip -4 -o addr show dev "$NIC" 2>/dev/null | awk '{printf "untag:%s", $4; exit}' || true)
 fi
 MEM_MB=$(awk '/MemTotal/ {printf "%dM", $2/1024}' /proc/meminfo 2>/dev/null || echo "")
-printf 'LINUX_INIT_ALIVE|%s|22|%s|%s|RAM:%s|LinuxInitLive|%s|%s|%s|%s|%s' "$HN" "$MAC" "$VLANS" "$MEM_MB" "$SN" "$UUID" "$MODEL" "$SW_HINT" "$FE80"
+AUTH_MODE="default"
+[ -f /run/linux-init/auth_mode.txt ] && AUTH_MODE=$(head -n1 /run/linux-init/auth_mode.txt 2>/dev/null | tr -d '\r\n' || echo "default")
+[ -z "$AUTH_MODE" ] && AUTH_MODE="default"
+printf 'LINUX_INIT_ALIVE|%s|22|%s|%s|RAM:%s|LinuxInitLive|%s|%s|%s|%s|%s|%s' "$HN" "$MAC" "$VLANS" "$MEM_MB" "$SN" "$UUID" "$MODEL" "$SW_HINT" "$FE80" "$AUTH_MODE"
 "#;
         tar.add_file("usr/local/libexec/linux-init-udp-reply.sh", 0o755, udp_reply_sh.as_bytes());
 
+        // Zero-python dual-stack UDP4 + UDP6 53535 responder (socat primary + BusyBox udpsvd fallback)
         let udp_resp_sh = r#"#!/bin/sh
-# Dual-stack UDP4 (broadcast) + UDP6 (ff02::1 link-local) 53535 responder
+# Zero-python dual-stack UDP4 (broadcast) + UDP6 (ff02::1 link-local) 53535 responder
 set -u
 if command -v socat >/dev/null 2>&1; then
   socat -T 2 UDP6-RECVFROM:53535,reuseaddr,ipv6only=1,fork EXEC:/usr/local/libexec/linux-init-udp-reply.sh >/dev/null 2>&1 &
   exec socat -T 2 UDP4-RECVFROM:53535,broadcast,reuseaddr,fork EXEC:/usr/local/libexec/linux-init-udp-reply.sh
-elif command -v python3 >/dev/null 2>&1; then
-  exec python3 - << 'PYEOF'
-import socket, subprocess, os
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-sock.bind(("0.0.0.0", 53535))
-while True:
-    data, addr = sock.recvfrom(512)
-    if b"LINUX_INIT_DISCOVER" not in data:
-        continue
-    hn = socket.gethostname()
-    mac = ""
-    try:
-        for n in sorted(os.listdir("/sys/class/net")):
-            if n == "lo" or "." in n or n.startswith(("docker", "veth", "br-")):
-                continue
-            mac = open(f"/sys/class/net/{n}/address").read().strip()
-            break
-    except Exception:
-        pass
-    msg = f"LINUX_INIT_ALIVE|{hn}|22|{mac}||RAM:|LinuxInitLive"
-    try:
-        sock.sendto(msg.encode(), addr)
-    except Exception:
-        sock.sendto(msg.encode(), ("255.255.255.255", addr[1]))
-PYEOF
+elif command -v udpsvd >/dev/null 2>&1; then
+  exec udpsvd -E 0.0.0.0 53535 /usr/local/libexec/linux-init-udp-reply.sh
 fi
 exit 0
 "#;
         tar.add_file("usr/local/bin/linux-init-udp-responder", 0o755, udp_resp_sh.as_bytes());
 
-        // Pure Layer-2 passive sniffer (802.1Q VLAN tags + LLDP 0x88CC switch/port hint) via Linux AF_PACKET/socat or python3
+        // Zero-python pure passive L2 sniffer (802.1Q VLAN / LLDP / ARP / IPv6 RA via /proc/net + ip + tcpdump)
         let l2_sniff_sh = r#"#!/bin/sh
-# Passively sniffs 1.5s of raw L2 frames to learn active 802.1Q VLANs and LLDP switch port hint
+# Zero-python passive L2 sniffer: inspects kernel /proc/net, ip neigh/route, and short read-only tcpdump
+# to discover 802.1Q VLAN tags & LLDP switch/port hints with 0 transmitted packets!
 set -u
 mkdir -p /run/linux-init
-NIC="${1:-$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)}"
-[ -z "$NIC" ] && exit 0
-if command -v python3 >/dev/null 2>&1; then
-  timeout 2 python3 - "$NIC" << 'PYEOF' 2>/dev/null || true
-import socket, struct, sys, time
-nic = sys.argv[1]
-s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
-s.bind((nic, 0))
-s.settimeout(0.2)
-vlans = set()
-sw_name, port_id = "", ""
-end = time.time() + 1.5
-while time.time() < end:
-    try:
-        pkt = s.recv(2048)
-    except Exception:
-        continue
-    if len(pkt) < 14:
-        continue
-    off = 12
-    et = struct.unpack("!H", pkt[off:off+2])[0]
-    off += 2
-    if et in (0x8100, 0x88a8) and len(pkt) >= off + 4:
-        vid = struct.unpack("!H", pkt[off:off+2])[0] & 0x0fff
-        if 1 <= vid <= 4094:
-            vlans.add(vid)
-        et = struct.unpack("!H", pkt[off+2:off+4])[0]
-        off += 4
-    if et == 0x88cc:
-        p = off
-        while p + 2 <= len(pkt):
-            hdr = struct.unpack("!H", pkt[p:p+2])[0]
-            t, l = hdr >> 9, hdr & 0x1ff
-            p += 2
-            if t == 0 or p + l > len(pkt):
-                break
-            v = pkt[p:p+l]
-            p += l
-            if t == 2 and len(v) > 1:
-                port_id = v[1:].decode("utf-8", "ignore").strip()
-            elif t == 5:
-                sw_name = v.decode("utf-8", "ignore").strip()
-if vlans:
-    open("/run/linux-init/l2_vlans.txt", "w").write(" ".join(str(x) for x in sorted(vlans)) + "\n")
-if sw_name or port_id:
-    open("/run/linux-init/lldp_switch.txt", "w").write(f"{sw_name}:{port_id}".strip(":") + "\n")
-PYEOF
+NIC="${1:-}"
+if [ -z "$NIC" ]; then
+  for p in /sys/class/net/*; do
+    [ -e "$p/device" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    if [ "$(cat "$p/carrier" 2>/dev/null || echo 0)" = "1" ]; then
+      NIC="$d"
+      break
+    fi
+  done
 fi
+[ -z "$NIC" ] && exit 0
+
+VLANS_TMP="/tmp/l2_vlans.$$"
+: > "$VLANS_TMP"
+
+# 1. Inspect existing kernel 802.1Q VLAN table (/proc/net/vlan/config)
+if [ -r /proc/net/vlan/config ]; then
+  awk -F'|' -v n="$NIC" 'NR>2{gsub(/ /,"",$1); gsub(/ /,"",$2); gsub(/ /,"",$3); if($3==n && $2+0>=1 && $2+0<=4094) print $2}' /proc/net/vlan/config >> "$VLANS_TMP" 2>/dev/null || true
+fi
+
+# 2. Record passive ARP & IPv6 RA / neighbor observations (zero packets transmitted)
+{
+  ip -6 route show dev "$NIC" 2>/dev/null | grep -i 'ra' || true
+  ip -6 neigh show dev "$NIC" 2>/dev/null | head -n 16 || true
+  awk -v n="$NIC" 'NR>1 && $6==n {print "ARP",$1,$4}' /proc/net/arp 2>/dev/null | head -n 16 || true
+} > /run/linux-init/l2_passive_obs.txt 2>/dev/null || true
+
+# 3. Short passive read-only tcpdump capture for 802.1Q VLAN tags & LLDP only (never fill -c budget with ARP/ICMPv6!)
+if command -v tcpdump >/dev/null 2>&1; then
+  CAP_OUT="/tmp/l2_cap.$$"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 3 tcpdump -nn -e -l -i "$NIC" -c 64 '(vlan or ether proto 0x88cc)' > "$CAP_OUT" 2>/dev/null || true
+  else
+    tcpdump -nn -e -l -i "$NIC" -c 32 '(vlan or ether proto 0x88cc)' > "$CAP_OUT" 2>/dev/null &
+    _tpid=$!
+    sleep 2
+    kill "$_tpid" 2>/dev/null || true
+  fi
+  if [ -s "$CAP_OUT" ]; then
+    awk '{
+      for(i=1;i<=NF;i++){
+        if($i=="vlan"){
+          v=$(i+1); gsub(/[^0-9]/,"",v);
+          if(v+0>=1 && v+0<=4094) print v;
+        }
+      }
+    }' "$CAP_OUT" >> "$VLANS_TMP" 2>/dev/null || true
+
+    # Extract LLDP System Name / Port ID if present in verbose/summary output
+    SW_LINE=$(grep -i 'LLDP' "$CAP_OUT" 2>/dev/null | head -n1 | cut -c1-64 || true)
+    if [ -n "$SW_LINE" ] && [ ! -s /run/linux-init/lldp_switch.txt ]; then
+      echo "$SW_LINE" > /run/linux-init/lldp_switch.txt
+    fi
+  fi
+  rm -f "$CAP_OUT"
+fi
+
+# Isolate per-NIC sniff results into l2_vlans_${NIC}.txt, then merge & deduplicate into global l2_vlans.txt
+rm -f "/run/linux-init/l2_vlans_${NIC}.txt"
+if [ -s "$VLANS_TMP" ]; then
+  sort -nu "$VLANS_TMP" | tr '\n' ' ' | sed 's/ $/\n/' > "/run/linux-init/l2_vlans_${NIC}.txt"
+fi
+cat /run/linux-init/l2_vlans_*.txt 2>/dev/null | tr ' ' '\n' | awk '/^[0-9]+$/ && $1+0>=1 && $1+0<=4094' | sort -nu | tr '\n' ' ' | sed 's/ $/\n/' > /run/linux-init/l2_vlans.txt 2>/dev/null || true
+[ ! -s /run/linux-init/l2_vlans.txt ] && rm -f /run/linux-init/l2_vlans.txt
+rm -f "$VLANS_TMP"
 exit 0
 "#;
         tar.add_file("usr/local/bin/linux-init-l2-sniff", 0o755, l2_sniff_sh.as_bytes());
 
-        // Pure Layer-2 EtherType 0x88B5 responder (when python3 is present on Live media)
+        // Zero-python L2 responder companion: periodically refreshes per-carrier-NIC IPv6 fe80:: presence & mDNS TXT
         let l2_resp_sh = r#"#!/bin/sh
+# Carrier-NIC L2 presence helper (pure BusyBox/POSIX shell, no external interpreter required)
+# Relies on dual-stack UDP4/UDP6 53535 (socat), Avahi mDNS, and IPv6 fe80:: direct SSH.
 set -u
-command -v python3 >/dev/null 2>&1 || exit 0
-NIC=$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-|\.)' | head -n1)
-[ -z "$NIC" ] && exit 0
-exec python3 - "$NIC" << 'PYEOF'
-import hashlib, os, re, socket, struct, subprocess, sys
-nic = sys.argv[1]
-s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x88B5))
-s.bind((nic, 0))
-def read_dmi(k):
-    try:
-        v = open(f"/sys/class/dmi/id/{k}").read().strip()
-        if v in ("", "To be filled by O.E.M.", "Default string", "None", "System Serial Number", "Not Specified", "N/A"):
-            return ""
-        return v
-    except Exception:
-        return ""
-def my_mac():
-    txt = open(f"/sys/class/net/{nic}/address").read().strip().lower()
-    return txt, bytes.fromhex(txt.replace(":", ""))
-def load_tokens():
-    toks = []
-    try:
-        for line in open("/etc/linux-init-l2.token"):
-            if "=" in line:
-                toks.append(line.strip().split("=", 1)[1].strip())
-    except Exception:
-        pass
-    return toks
-def send_l2(dst_mac, payload):
-    _, src_b = my_mac()
-    frame = dst_mac + src_b + b"\x88\xb5" + payload.encode("utf-8", "ignore")
-    if len(frame) < 60:
-        frame += b"\x00" * (60 - len(frame))
-    s.send(frame)
-while True:
-    try:
-        pkt = s.recv(2048)
-    except Exception:
-        continue
-    if len(pkt) < 14:
-        continue
-    src_mac = pkt[6:12]
-    data = pkt[14:].split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
-    if data.startswith("LINIT2|DISCOVER"):
-        hn = socket.gethostname()
-        mac_s, _ = my_mac()
-        sn = read_dmi("product_serial")
-        uid = read_dmi("product_uuid")
-        mdl = (read_dmi("sys_vendor") + " " + read_dmi("product_name")).strip()[:64]
-        sw = open("/run/linux-init/lldp_switch.txt").read().strip()[:64] if os.path.exists("/run/linux-init/lldp_switch.txt") else ""
-        vlans = ""
-        if os.path.exists("/run/linux-init/vlan_report.tsv"):
-            rows = []
-            for ln in open("/run/linux-init/vlan_report.tsv"):
-                c = ln.strip().split("|")
-                if len(c) >= 6:
-                    rows.append(f"{c[2] or 'untag'}:{c[5]}")
-            vlans = ",".join(rows)[:100]
-        v4, v6 = "", ""
-        try:
-            o4 = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", nic]).decode()
-            m4 = re.search(r"inet ([0-9.]+)/", o4)
-            if m4: v4 = m4.group(1)
-            o6 = subprocess.check_output(["ip", "-6", "-o", "addr", "show", "dev", nic, "scope", "link"]).decode()
-            m6 = re.search(r"inet6 ([0-9a-fA-F:]+)/", o6)
-            if m6: v6 = m6.group(1)
-        except Exception:
-            pass
-        send_l2(src_mac, f"LINIT2|ALIVE|{hn}|22|{mac_s}|{vlans}||LinuxInitLive|{sn}|{uid}|{mdl}|{sw}|{v4}|{v6}")
-    elif data.startswith("LINIT2|SETIP|"):
-        cols = data.split("|")
-        if len(cols) != 6:
-            continue
-        tmac, cidr, nonce, sig = cols[2].lower().replace(":", "").replace("-", ""), cols[3].strip(), cols[4].strip(), cols[5].strip().lower()
-        mac_s, _ = my_mac()
-        if tmac != mac_s.replace(":", ""):
-            continue
-        if not re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/([1-9]|[12][0-9]|3[0-2])$", cidr):
-            continue
-        ok = False
-        for tok in load_tokens():
-            exp = hashlib.sha256(f"LINIT2-SETIP|{tmac}|{cidr}|{nonce}|{tok}".encode()).hexdigest()
-            if exp == sig:
-                ok = True
-                break
-        if ok:
-            subprocess.call(["ip", "addr", "replace", cidr, "dev", nic])
-            send_l2(src_mac, f"LINIT2|SETIP_OK|{mac_s}|{cidr}")
-PYEOF
+mkdir -p /run/linux-init
+while true; do
+  if [ -x /usr/local/bin/linux-init-update-mdns ]; then
+    /usr/local/bin/linux-init-update-mdns >/dev/null 2>&1 || true
+  fi
+  sleep 30
+done
 "#;
         tar.add_file("usr/local/bin/linux-init-l2-responder", 0o755, l2_resp_sh.as_bytes());
     }
@@ -1602,35 +2338,72 @@ PYEOF
     tar.add_file("usr/local/libexec/linux-init-dhcp-probe.sh", 0o755, dhcp_hook.as_bytes());
     tar.add_file("usr/local/bin/linux-init-vlan-scan", 0o755, vlan_scanner.as_bytes());
 
-    let root_pwd_escaped = req.root_password.replace('\'', "'\"'\"'");
-    let set_pwd_line = if req.root_password.is_empty() {
-        "echo '[INFO] 未设置 root 密码，请使用预置 SSH 私钥免密登录。'".to_string()
+    // Pre-hash default root password using pure-Rust SHA-512 crypt ($6$...) — NEVER store plaintext in scripts!
+    let default_root_hash = if req.root_password.is_empty() {
+        String::new()
     } else {
-        format!(
-            "printf 'root:%s\\n' '{}' | chpasswd -c sha512 2>/dev/null || printf 'root:%s\\n' '{}' | chpasswd 2>/dev/null || true\npasswd -u root >/dev/null 2>&1 || true",
-            root_pwd_escaped, root_pwd_escaped
-        )
+        hash_password_sha512_crypt(&req.root_password)?
     };
+    let default_root_hash_q = default_root_hash.replace('\'', "'\"'\"'");
 
     let bootstrap_sh = format!(
         r#"#!/bin/sh
-# LinuxInitLive automatic boot bootstrap script
+# LinuxInitLive automatic boot bootstrap script (chmod 0700, pure POSIX shell, hashed credentials only)
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+STATE_DIR="/run/linux-init"
+mkdir -p "$STATE_DIR"
 
-# 1. Assign unique hostname <prefix>-<last6_mac> and bring up loopback
+list_phys_nics() {{
+  for p in /sys/class/net/*; do
+    [ -d "$p" ] || continue
+    d=$(basename "$p")
+    case "$d" in
+      lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
+    esac
+    [ -d "$p/wireless" ] && continue
+    [ -e "$p/device" ] && echo "$d"
+  done
+}}
+
+list_carrier_nics() {{
+  for d in $(list_phys_nics); do
+    [ "$(cat "/sys/class/net/${{d}}/carrier" 2>/dev/null || echo 0)" = "1" ] && echo "$d"
+  done
+}}
+
+# 1. Bring up loopback and all physical NICs first so link carrier negotiates early
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
-MAC_HEX=$(cat /sys/class/net/$(ls /sys/class/net 2>/dev/null | grep -Ev '^(lo|docker|veth|br-)' | head -n1)/address 2>/dev/null | tr -d ':' | tail -c 7 | head -c 6 || echo "000000")
+sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
+FOUND_NIC=0
+for dev in $(list_phys_nics); do
+  FOUND_NIC=1
+  ip link set "$dev" up 2>/dev/null || true
+done
+if [ "$FOUND_NIC" = "1" ]; then
+  for _w in 1 2 3; do
+    [ -n "$(list_carrier_nics)" ] && break
+    sleep 1
+  done
+fi
+
+# Pick first carrier==1 physical NIC (never blind alphabetical first NIC!) for unique hostname suffix
+ID_NIC=$(list_carrier_nics | head -n1)
+[ -z "$ID_NIC" ] && ID_NIC=$(list_phys_nics | head -n1)
+MAC_HEX="000000"
+if [ -n "$ID_NIC" ]; then
+  MAC_HEX=$(cat "/sys/class/net/${{ID_NIC}}/address" 2>/dev/null | tr -d ':' | tail -c 7 | head -c 6 || echo "000000")
+fi
 [ -z "$MAC_HEX" ] && MAC_HEX="000000"
 HOST_NAME="{hn_prefix}-${{MAC_HEX}}"
 echo "$HOST_NAME" > /etc/hostname
 hostname "$HOST_NAME" 2>/dev/null || echo "$HOST_NAME" > /proc/sys/kernel/hostname
 
-# 2. Ensure /etc/shells lists /bin/sh & /bin/ash (Dropbear checks valid login shell) and set root password
+# 2. Ensure /etc/shells lists /bin/sh & /bin/ash (Dropbear checks valid login shell)
 touch /etc/shells
 grep -qx '/bin/sh' /etc/shells 2>/dev/null || echo '/bin/sh' >> /etc/shells
 grep -qx '/bin/ash' /etc/shells 2>/dev/null || echo '/bin/ash' >> /etc/shells
-{set_pwd_line}
 
 # 3. Install core seed APKs baked inside initramfs first (guarantees Dropbear+socat even on Ventoy!)
 if [ -d /linux-init-seed-apks ] && ls /linux-init-seed-apks/*.apk >/dev/null 2>&1; then
@@ -1655,7 +2428,7 @@ if [ -z "$MEDIA_ROOT" ]; then
   for dev in /dev/sr0 /dev/cdrom /dev/sd[a-z][0-9]* /dev/sd[a-z] /dev/nvme[0-9]*n[0-9]*p[0-9]*; do
     [ -b "$dev" ] || continue
     if mount -o ro "$dev" /mnt/linux-init-media 2>/dev/null; then
-      if [ -f /mnt/linux-init-media/linux-init-live.marker ] || [ -d /mnt/linux-init-media/linux-init-apks ] || [ -d /mnt/linux-init-media/LINUX_INIT_APKS ]; then
+      if [ -f /mnt/linux-init-media/linux-init-live.marker ] || [ -f /mnt/linux-init-media/linit-cfg.bin ] || [ -d /mnt/linux-init-media/linux-init-apks ] || [ -d /mnt/linux-init-media/LINUX_INIT_APKS ]; then
         MEDIA_ROOT="/mnt/linux-init-media"
         [ -d "$MEDIA_ROOT/linux-init-apks" ] && APK_DIR_NAME="linux-init-apks"
         [ -z "$APK_DIR_NAME" ] && [ -d "$MEDIA_ROOT/LINUX_INIT_APKS" ] && APK_DIR_NAME="LINUX_INIT_APKS"
@@ -1666,17 +2439,335 @@ if [ -z "$MEDIA_ROOT" ]; then
   done
 fi
 
+# 3b. Load configuration by strict priority:
+#     (1) Writable USB partition linit-config.json > (2) ISO /linit-cfg.bin (SHA-256 verified) > (3) Built-in defaults
+CFG_JSON_FILE=""
+CFG_SOURCE="default"
+USB_CFG_MNT=""
+
+for cand in /media/*/linit-config.json "$MEDIA_ROOT/linit-config.json"; do
+  if [ -n "$cand" ] && [ -f "$cand" ]; then
+    CFG_JSON_FILE="$cand"
+    CFG_SOURCE="usb:$cand"
+    break
+  fi
+done
+
+if [ -z "$CFG_JSON_FILE" ]; then
+  mkdir -p /mnt/linit-usb-cfg
+  # Only scan removable media (/sys/block/*/removable == 1) or explicitly labeled config volumes;
+  # NEVER mount internal host data/RAID/NVMe disks!
+  for _blk in /sys/block/*; do
+    [ -d "$_blk" ] || continue
+    _bname=$(basename "$_blk")
+    case "$_bname" in
+      loop*|ram*|zram*|dm-*|md*|sr*) continue ;;
+    esac
+    _rem=$(cat "$_blk/removable" 2>/dev/null || echo 0)
+    for _cand in "/dev/${{_bname}}" "/dev/${{_bname}}"[0-9]* "/dev/${{_bname}}p"[0-9]*; do
+      [ -b "$_cand" ] || continue
+      _allow=0
+      if [ "$_rem" = "1" ]; then
+        _allow=1
+      elif command -v blkid >/dev/null 2>&1; then
+        _bline=$(blkid "$_cand" 2>/dev/null || true)
+        case "$_bline" in
+          *'LABEL="LINIT_CFG"'*|*'LABEL="LINUX_INIT_CFG"'*|*'LABEL="LINIT-CFG"'*) _allow=1 ;;
+        esac
+      fi
+      [ "$_allow" = "1" ] || continue
+      if mount -o ro "$_cand" /mnt/linit-usb-cfg 2>/dev/null; then
+        if [ -f /mnt/linit-usb-cfg/linit-config.json ]; then
+          (umask 077; cp -f /mnt/linit-usb-cfg/linit-config.json /tmp/linit-usb-cfg.json 2>/dev/null || true)
+          chmod 600 /tmp/linit-usb-cfg.json 2>/dev/null || true
+          CFG_JSON_FILE="/tmp/linit-usb-cfg.json"
+          CFG_SOURCE="usb:$_cand"
+          umount /mnt/linit-usb-cfg 2>/dev/null || true
+          break 2
+        fi
+        umount /mnt/linit-usb-cfg 2>/dev/null || true
+      fi
+    done
+  done
+fi
+
+if [ -z "$CFG_JSON_FILE" ] && [ -n "$MEDIA_ROOT" ]; then
+  SLOT_FILE=""
+  for sc in "$MEDIA_ROOT/linit-cfg.bin" "$MEDIA_ROOT/LINIT_CFG.BIN" "$MEDIA_ROOT/LINIT-CFG.BIN"; do
+    if [ -f "$sc" ]; then
+      SLOT_FILE="$sc"
+      break
+    fi
+  done
+  if [ -n "$SLOT_FILE" ]; then
+    # Split magic literal into two pieces so this script itself never triggers a false double-magic hit in the ISO
+    M_P1="LINIT_CFG_SLOT_V1_"
+    M_P2="8F3A2C91_MAGI"
+    EXP_MAGIC_HEX=$(printf '%s%s\0' "$M_P1" "$M_P2" | od -v -An -tx1 | tr -d ' \n' | tr 'A-Z' 'a-z')
+    GOT_MAGIC_HEX=$(dd if="$SLOT_FILE" bs=1 count=32 2>/dev/null | od -v -An -tx1 | tr -d ' \n' | tr 'A-Z' 'a-z')
+    if [ "$GOT_MAGIC_HEX" = "$EXP_MAGIC_HEX" ]; then
+      SLOT_LEN=$(dd if="$SLOT_FILE" bs=1 skip=32 count=4 2>/dev/null | od -v -An -tu1 | awk '{{for(i=1;i<=NF;i++){{a[n++]=$i}}}} END{{if(n==4) print a[0]+a[1]*256+a[2]*65536+a[3]*16777216; else print 0}}')
+      EXP_SHA=$(dd if="$SLOT_FILE" bs=1 skip=36 count=32 2>/dev/null | od -v -An -tx1 | tr -d ' \n' | tr 'A-Z' 'a-z')
+      if [ "$SLOT_LEN" -gt 0 ] && [ "$SLOT_LEN" -le 65468 ]; then
+        # Isolate umask 077 in a subshell so main shell keeps default umask 022 (avoids crashing avahi-daemon!)
+        (umask 077; dd if="$SLOT_FILE" bs=68 skip=1 2>/dev/null | head -c "$SLOT_LEN" > /tmp/linit-slot.json 2>/dev/null || true)
+        GOT_SHA=$(sha256sum /tmp/linit-slot.json 2>/dev/null | awk '{{print tolower($1)}}')
+        if [ -n "$EXP_SHA" ] && [ "$GOT_SHA" = "$EXP_SHA" ]; then
+          CFG_JSON_FILE="/tmp/linit-slot.json"
+          CFG_SOURCE="iso-slot:/linit-cfg.bin"
+        else
+          echo "[WARN] /linit-cfg.bin SHA-256 校验失败，已拒绝加载并回退默认配置" > /dev/tty1 2>/dev/null || true
+          rm -f /tmp/linit-slot.json
+        fi
+      fi
+    fi
+  fi
+fi
+
+# Zero-python POSIX awk character-by-character JSON string/array/bool/int state-machine extractor
+# Correctly decodes \", \\, \/, \t, \uXXXX and OpenSSH keys containing [fe80::1] or command="..."!
+json_extract() {{
+  _jf="$1"
+  _jkey="$2"
+  _jmode="$3"
+  awk -v target="$_jkey" -v mode="$_jmode" '
+    function skip_ws(   c) {{
+      while (p <= n) {{
+        c = substr(doc, p, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") p++
+        else break
+      }}
+    }}
+    function hexval(h,   idx) {{
+      idx = index("0123456789abcdef", tolower(h))
+      return idx > 0 ? idx - 1 : -1
+    }}
+    function parse_str(   out, ch, esc, h1, h2, h3, h4, code) {{
+      out = ""
+      if (substr(doc, p, 1) != "\"") return ""
+      p++
+      while (p <= n) {{
+        ch = substr(doc, p, 1)
+        p++
+        if (ch == "\"") return out
+        if (ch == "\\") {{
+          if (p > n) break
+          esc = substr(doc, p, 1)
+          p++
+          if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+          else if (esc == "n") out = out "\n"
+          else if (esc == "r") out = out "\r"
+          else if (esc == "t") out = out "\t"
+          else if (esc == "b") out = out "\b"
+          else if (esc == "f") out = out "\f"
+          else if (esc == "u" && p + 3 <= n) {{
+            h1 = hexval(substr(doc, p, 1))
+            h2 = hexval(substr(doc, p + 1, 1))
+            h3 = hexval(substr(doc, p + 2, 1))
+            h4 = hexval(substr(doc, p + 3, 1))
+            p += 4
+            if (h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0) {{
+              code = ((h1 * 16 + h2) * 16 + h3) * 16 + h4
+              if (code >= 32 && code <= 126) out = out sprintf("%c", code)
+            }}
+          }} else out = out esc
+        }} else {{
+          out = out ch
+        }}
+      }}
+      return out
+    }}
+    function skip_val(   ch, depth) {{
+      skip_ws()
+      ch = substr(doc, p, 1)
+      if (ch == "\"") {{ parse_str(); return }}
+      if (ch == "{{" || ch == "[") {{
+        depth = 0
+        while (p <= n) {{
+          ch = substr(doc, p, 1)
+          if (ch == "\"") {{ parse_str(); continue }}
+          if (ch == "{{" || ch == "[") depth++
+          else if (ch == "}}" || ch == "]") {{
+            depth--
+            p++
+            if (depth <= 0) return
+            continue
+          }}
+          p++
+        }}
+        return
+      }}
+      while (p <= n) {{
+        ch = substr(doc, p, 1)
+        if (ch == "," || ch == "}}" || ch == "]" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break
+        p++
+      }}
+    }}
+    {{ doc = doc $0 "\n" }}
+    END {{
+      n = length(doc)
+      p = 1
+      if (substr(doc, 1, 3) == "\357\273\277") p = 4
+      skip_ws()
+      if (substr(doc, p, 1) != "{{") exit 0
+      p++
+      while (p <= n) {{
+        skip_ws()
+        if (p > n || substr(doc, p, 1) == "}}") break
+        if (substr(doc, p, 1) != "\"") break
+        k = parse_str()
+        skip_ws()
+        if (substr(doc, p, 1) != ":") break
+        p++
+        skip_ws()
+        if (k == target) {{
+          if (mode == "str") {{
+            if (substr(doc, p, 1) == "\"") print parse_str()
+            exit 0
+          }} else if (mode == "str_arr") {{
+            if (substr(doc, p, 1) == "[") {{
+              p++
+              while (p <= n) {{
+                skip_ws()
+                if (p > n || substr(doc, p, 1) == "]") break
+                if (substr(doc, p, 1) == "\"") {{
+                  v = parse_str()
+                  if (length(v) > 0) print v
+                }} else {{
+                  skip_val()
+                }}
+                skip_ws()
+                if (substr(doc, p, 1) == ",") p++
+                else if (substr(doc, p, 1) == "]") break
+                else break
+              }}
+            }}
+            exit 0
+          }} else if (mode == "int_arr") {{
+            if (substr(doc, p, 1) == "[") {{
+              p++
+              while (p <= n) {{
+                skip_ws()
+                if (p > n || substr(doc, p, 1) == "]") break
+                num = ""
+                while (p <= n && substr(doc, p, 1) ~ /^[0-9]$/) {{
+                  num = num substr(doc, p, 1)
+                  p++
+                }}
+                if (length(num) > 0) print num
+                else skip_val()
+                skip_ws()
+                if (substr(doc, p, 1) == ",") p++
+                else if (substr(doc, p, 1) == "]") break
+                else break
+              }}
+            }}
+            exit 0
+          }} else if (mode == "bool") {{
+            if (substr(doc, p, 4) == "true") print "true"
+            else if (substr(doc, p, 5) == "false") print "false"
+            exit 0
+          }}
+          exit 0
+        }} else {{
+          skip_val()
+        }}
+        skip_ws()
+        if (substr(doc, p, 1) == ",") p++
+        else break
+      }}
+    }}
+  ' "$_jf"
+}}
+
+# Apply resolved credentials & policy (using chpasswd -e with SHA-512 crypt hashes!)
+ROOT_HASH='{default_root_hash_q}'
+PASSIVE_VLAN="1"
+VLAN_ALLOWLIST=""
+CONSOLE_HINT=""
+
+if [ -n "$CFG_JSON_FILE" ] && [ -f "$CFG_JSON_FILE" ]; then
+  SLOT_HASH=$(json_extract "$CFG_JSON_FILE" "root_password_sha512" "str" 2>/dev/null | head -n1)
+  SLOT_PLAIN=$(json_extract "$CFG_JSON_FILE" "root_password_plain" "str" 2>/dev/null | head -n1)
+  SLOT_L2_TOK=$(json_extract "$CFG_JSON_FILE" "l2_auth_token" "str" 2>/dev/null | head -n1)
+  if [ -n "$SLOT_L2_TOK" ]; then
+    (umask 077; printf 'PW_TOKEN=%s\n' "$SLOT_L2_TOK" > /etc/linux-init-l2.token)
+    chmod 600 /etc/linux-init-l2.token 2>/dev/null || true
+  fi
+  if [ -n "$SLOT_HASH" ]; then
+    if [ "$SLOT_HASH" != "$ROOT_HASH" ] && [ -z "$SLOT_L2_TOK" ]; then
+      # Password hash changed via slot without matching L2 token -> purge stale master ISO L2 token
+      rm -f /etc/linux-init-l2.token
+    fi
+    ROOT_HASH="$SLOT_HASH"
+  elif [ -n "$SLOT_PLAIN" ]; then
+    # Legacy plaintext fallback from writable USB JSON: convert immediately via chpasswd -c sha512 and sync L2 token
+    printf 'root:%s\n' "$SLOT_PLAIN" | chpasswd -c sha512 2>/dev/null || true
+    passwd -u root >/dev/null 2>&1 || true
+    if [ -z "$SLOT_L2_TOK" ]; then
+      _usb_l2=$(printf 'linit-l2-pw|%s' "$SLOT_PLAIN" | sha256sum | awk '{{print $1}}')
+      (umask 077; printf 'PW_TOKEN=%s\n' "$_usb_l2" > /etc/linux-init-l2.token)
+      chmod 600 /etc/linux-init-l2.token 2>/dev/null || true
+    fi
+    ROOT_HASH=""
+  fi
+  unset SLOT_PLAIN SLOT_L2_TOK
+
+  # Extract ssh_authorized_keys via POSIX awk JSON state machine & OVERWRITE (not append!) to allow key revocation
+  KEYS_TMP="/tmp/linit-slot-keys.$$"
+  (umask 077; json_extract "$CFG_JSON_FILE" "ssh_authorized_keys" "str_arr" > "$KEYS_TMP" 2>/dev/null || true)
+  if [ -s "$KEYS_TMP" ]; then
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    (umask 077; awk 'length($0) > 10 && !seen[$0]++' "$KEYS_TMP" > /root/.ssh/authorized_keys)
+    chmod 600 /root/.ssh/authorized_keys
+  fi
+  rm -f "$KEYS_TMP"
+
+  SLOT_PASSIVE=$(json_extract "$CFG_JSON_FILE" "passive_vlan_sniff" "bool" 2>/dev/null | head -n1)
+  if [ "$SLOT_PASSIVE" = "false" ]; then
+    PASSIVE_VLAN="0"
+  fi
+  VLAN_ALLOWLIST=$(json_extract "$CFG_JSON_FILE" "vlan_allowlist" "int_arr" 2>/dev/null | tr '\n' ' ')
+  CONSOLE_HINT=$(json_extract "$CFG_JSON_FILE" "console_hint" "str" 2>/dev/null | head -n1)
+  rm -f /tmp/linit-slot.json /tmp/linit-usb-cfg.json
+fi
+
+if [ -n "$ROOT_HASH" ]; then
+  printf 'root:%s\n' "$ROOT_HASH" | chpasswd -e 2>/dev/null || true
+  passwd -u root >/dev/null 2>&1 || true
+fi
+DEFAULT_L2_TOK=$(printf 'linit-l2-pw|linuxinit' | sha256sum | awk '{{print $1}}')
+CUR_L2_TOK=$(awk -F= '$1=="PW_TOKEN"{{print $2; exit}}' /etc/linux-init-l2.token 2>/dev/null || true)
+if [ -n "$CUR_L2_TOK" ] && [ "$CUR_L2_TOK" = "$DEFAULT_L2_TOK" ]; then
+  AUTH_MODE="default"
+else
+  AUTH_MODE="custom"
+fi
+echo "$AUTH_MODE" > "$STATE_DIR/auth_mode.txt"
+echo "$PASSIVE_VLAN" > "$STATE_DIR/slot_passive_vlan"
+[ -n "$VLAN_ALLOWLIST" ] && echo "$VLAN_ALLOWLIST" > "$STATE_DIR/slot_vlan_allowlist"
+[ -n "$CONSOLE_HINT" ] && echo "$CONSOLE_HINT" > "$STATE_DIR/console_hint.txt"
+echo "$CFG_SOURCE" > "$STATE_DIR/cfg_source.txt"
+
+# 3c. Install offline APKs with full shared-library fallback bundle
 if [ -n "$MEDIA_ROOT" ]; then
   if [ -n "$APK_DIR_NAME" ] && ls "$MEDIA_ROOT/$APK_DIR_NAME"/*.apk >/dev/null 2>&1; then
+    APK_DIR="$MEDIA_ROOT/$APK_DIR_NAME"
     REPO_ARG=""
     [ -d "$MEDIA_ROOT/apks" ] && REPO_ARG="--repository $MEDIA_ROOT/apks"
-    if ! apk add --no-network --allow-untrusted --force-non-repository $REPO_ARG "$MEDIA_ROOT/$APK_DIR_NAME"/*.apk >/tmp/linux-init-apk.log 2>&1; then
-      apk add --no-network --allow-untrusted --force-non-repository "$MEDIA_ROOT/$APK_DIR_NAME"/*.apk >>/tmp/linux-init-apk.log 2>&1 || true
+    if ! apk add --no-network --allow-untrusted --force-non-repository $REPO_ARG "$APK_DIR"/*.apk >/tmp/linux-init-apk.log 2>&1; then
+      apk add --no-network --allow-untrusted --force-non-repository "$APK_DIR"/*.apk >>/tmp/linux-init-apk.log 2>&1 || true
     fi
-    if ! command -v dropbear >/dev/null 2>&1 || ! command -v wimlib-imagex >/dev/null 2>&1; then
-      for pkg_pat in 'skalibs-libs-*.apk' 'utmps-libs-*.apk' 'dropbear-*.apk' 'socat-*.apk' 'nbd-client-*.apk' 'sfdisk-*.apk' 'dosfstools-*.apk' 'ntfs-3g-*.apk' 'wimlib-*.apk' 'efivar-libs-*.apk' 'efibootmgr-*.apk' 'squashfs-tools-*.apk'; do
-        if ls "$MEDIA_ROOT/$APK_DIR_NAME"/$pkg_pat >/dev/null 2>&1; then
-          apk add --no-network --allow-untrusted --force-non-repository "$MEDIA_ROOT/$APK_DIR_NAME"/$pkg_pat >>/tmp/linux-init-apk.log 2>&1 || true
+    if ! command -v dropbear >/dev/null 2>&1 || ! command -v wimlib-imagex >/dev/null 2>&1 || ! command -v parted >/dev/null 2>&1; then
+      # Collect all shared-library APKs so per-package fallback installs NEVER fail due to missing .so dependencies!
+      LIB_APKS=""
+      for _lf in "$APK_DIR"/lib*.apk "$APK_DIR"/*-libs-*.apk "$APK_DIR"/musl-*.apk "$APK_DIR"/zlib-*.apk "$APK_DIR"/zstd-*.apk "$APK_DIR"/xz-*.apk "$APK_DIR"/lz4-*.apk "$APK_DIR"/lzo-*.apk "$APK_DIR"/expat-*.apk "$APK_DIR"/popt-*.apk "$APK_DIR"/ncurses-*.apk "$APK_DIR"/readline-*.apk "$APK_DIR"/openssl-*.apk "$APK_DIR"/fuse*.apk "$APK_DIR"/skalibs-*.apk "$APK_DIR"/utmps-*.apk "$APK_DIR"/efivar-*.apk "$APK_DIR"/device-mapper-*.apk "$APK_DIR"/e2fsprogs-libs-*.apk; do
+        [ -f "$_lf" ] && LIB_APKS="${{LIB_APKS}} $_lf"
+      done
+      for pkg_pat in 'dropbear-*.apk' 'socat-*.apk' 'nbd-client-*.apk' 'sfdisk-*.apk' 'parted-*.apk' 'util-linux-misc-*.apk' 'partx-*.apk' 'wipefs-*.apk' 'dosfstools-*.apk' 'exfatprogs-*.apk' 'btrfs-progs-*.apk' 'ntfs-3g-*.apk' 'wimlib-*.apk' 'efibootmgr-*.apk' 'squashfs-tools-*.apk' 'grub-*.apk' 'tcpdump-*.apk' 'avahi-*.apk'; do
+        if ls "$APK_DIR"/$pkg_pat >/dev/null 2>&1; then
+          apk add --no-network --allow-untrusted --force-non-repository $LIB_APKS "$APK_DIR"/$pkg_pat >>/tmp/linux-init-apk.log 2>&1 || true
         fi
       done
     fi
@@ -1708,23 +2799,7 @@ else
   fi
 fi
 
-# 3b. Enable IPv6 link-local (fe80::), bring up NICs, fast DHCP with background -b retry
-sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
-sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
-FOUND_NIC=0
-for p in /sys/class/net/*; do
-  [ -d "$p" ] || continue
-  dev=$(basename "$p")
-  case "$dev" in
-    lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
-  esac
-  [ -d "$p/wireless" ] && continue
-  if [ -e "$p/device" ]; then
-    FOUND_NIC=1
-    ip link set "$dev" up 2>/dev/null || true
-  fi
-done
-
+# 3d. Fast DHCP on ALL carrier==1 physical NICs (preserves each NIC's IPv6 fe80::)
 if [ "$FOUND_NIC" = "0" ]; then
   {{
     echo "=================================================================="
@@ -1733,28 +2808,11 @@ if [ "$FOUND_NIC" = "0" ]; then
     echo "=================================================================="
   }} > /dev/tty1 2>/dev/null || true
 else
-  for _w in 1 2 3; do
-    _up=0
-    for p in /sys/class/net/*; do
-      [ -e "$p/device" ] || continue
-      [ "$(cat "$p/carrier" 2>/dev/null || echo 0)" = "1" ] && _up=1
-    done
-    [ "$_up" = "1" ] && break
-    sleep 1
-  done
   if [ -x /usr/local/libexec/linux-init-dhcp-probe.sh ]; then
-    for p in /sys/class/net/*; do
-      [ -d "$p" ] || continue
-      dev=$(basename "$p")
-      case "$dev" in
-        lo|docker*|veth*|br-*|virbr*|tun*|tap*|wg*|sit*|ip6tnl*|*.*) continue ;;
-      esac
-      [ -d "$p/wireless" ] && continue
-      if [ -e "$p/device" ]; then
-        if ! ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
-          if ! udhcpc -i "$dev" -n -q -t 4 -T 1 -s /usr/local/libexec/linux-init-dhcp-probe.sh >/dev/null 2>&1; then
-            udhcpc -i "$dev" -t 4 -T 1 -A 3 -b -s /usr/local/libexec/linux-init-dhcp-probe.sh >/dev/null 2>&1 || true
-          fi
+    for dev in $(list_carrier_nics); do
+      if ! ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
+        if ! udhcpc -i "$dev" -n -q -t 4 -T 1 -s /usr/local/libexec/linux-init-dhcp-probe.sh >/dev/null 2>&1; then
+          udhcpc -i "$dev" -t 4 -T 1 -A 3 -b -s /usr/local/libexec/linux-init-dhcp-probe.sh >/dev/null 2>&1 || true
         fi
       fi
     done
@@ -1780,24 +2838,30 @@ elif command -v sshd >/dev/null 2>&1; then
 fi
 
 {{
-  echo "LinuxInitLive v0.3.1 ($HOST_NAME) — $SSH_STATUS (user: root)"
+  if [ "$AUTH_MODE" = "default" ]; then
+    echo "LinuxInitLive v0.5.0 ($HOST_NAME) — $SSH_STATUS (user: root, default pass: linuxinit, cfg: $CFG_SOURCE)"
+  else
+    echo "LinuxInitLive v0.5.0 ($HOST_NAME) — $SSH_STATUS (user: root, auth: custom, cfg: $CFG_SOURCE)"
+  fi
+  [ -n "$CONSOLE_HINT" ] && echo "  Console: $CONSOLE_HINT"
   ip -4 -o addr show 2>/dev/null | awk '$2!="lo"{{printf "  IPv4: %s %s\n", $2, $4}}'
   ip -6 -o addr show scope link 2>/dev/null | awk '$2!="lo"{{printf "  IPv6 L2: %s %s\n", $2, $4}}'
   [ "$FOUND_NIC" = "0" ] && echo "  [警告] 未检测到网卡驱动，物理机请改用 standard 全驱版 ISO"
   echo ""
 }} > /etc/issue 2>/dev/null || true
 
-# 5. Start VLAN 1..{vlan_max} DHCP + connectivity scanner
+# 5. Start safe passive VLAN & network discovery (Stage 1 = 0-packet passive sniff by default)
 if [ "{enable_vlan}" = "1" ] && [ -x /usr/local/bin/linux-init-vlan-scan ]; then
   /usr/local/bin/linux-init-vlan-scan &
 fi
 
-# 6. Start mDNS (avahi-daemon) & UDP 53535 broadcast responder for Console batch discovery
+# 6. Start mDNS (avahi-daemon) & dual-stack UDP 53535 responder for Console batch discovery
 if [ "{enable_mdns}" = "1" ]; then
   if command -v avahi-daemon >/dev/null 2>&1; then
     grep -q '^avahi:' /etc/group 2>/dev/null || addgroup -S avahi 2>/dev/null || true
     grep -q '^avahi:' /etc/passwd 2>/dev/null || adduser -S -D -H -G avahi avahi 2>/dev/null || true
     mkdir -p /var/run/avahi-daemon
+    chmod 755 /var/run/avahi-daemon 2>/dev/null || true
     /usr/local/bin/linux-init-update-mdns >/dev/null 2>&1 || true
     avahi-daemon -D >/dev/null 2>&1 || true
   fi
@@ -1810,13 +2874,13 @@ if [ "{enable_mdns}" = "1" ]; then
 fi
 "#,
         hn_prefix = hn_prefix,
-        set_pwd_line = set_pwd_line,
-        vlan_max = req.vlan_scan_max.clamp(1, 4094),
+        default_root_hash_q = default_root_hash_q,
         enable_vlan = if req.enable_vlan_scan { 1 } else { 0 },
         enable_mdns = if req.enable_mdns { 1 } else { 0 },
     );
 
-    tar.add_file("etc/local.d/10-linux-init-bootstrap.start", 0o755, bootstrap_sh.as_bytes());
+    // Tighten bootstrap script permission to 0o700 (root-only, never world-readable!)
+    tar.add_file("etc/local.d/10-linux-init-bootstrap.start", 0o700, bootstrap_sh.as_bytes());
     tar.finish_gzip()
 }
 
@@ -1885,6 +2949,9 @@ fn make_iso_id(name: &str, is_dir: bool) -> Vec<u8> {
             out.push('_');
         }
     }
+    if out.is_empty() {
+        out.push_str("ITEM");
+    }
     if out.len() > 28 {
         out.truncate(28);
     }
@@ -1894,17 +2961,109 @@ fn make_iso_id(name: &str, is_dir: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn build_rr_nm_field(name: &str) -> Vec<u8> {
-    let nb = name.as_bytes();
-    let max_chunk = nb.len().min(200);
-    let mut su = Vec::with_capacity(5 + max_chunk);
+/// 生成同目录内保证 100% 唯一的 ISO9660 标识符（当长文件名截断至 28 字符发生碰撞时自动附加 `_1`/`_2`... 去重后缀）
+fn make_unique_iso_id(name: &str, is_dir: bool, used: &mut HashSet<Vec<u8>>) -> Vec<u8> {
+    let base_raw = make_iso_id(name, is_dir);
+    if used.insert(base_raw.clone()) {
+        return base_raw;
+    }
+
+    let cleaned = String::from_utf8_lossy(&base_raw).to_string();
+    let no_ver = cleaned.strip_suffix(";1").unwrap_or(&cleaned);
+    let (stem, ext) = if !is_dir {
+        if let Some(dot) = no_ver.rfind('.') {
+            let ext_part = &no_ver[dot..];
+            if ext_part.len() <= 8 && dot > 0 {
+                (&no_ver[..dot], ext_part)
+            } else {
+                (no_ver, "")
+            }
+        } else {
+            (no_ver, "")
+        }
+    } else {
+        (no_ver, "")
+    };
+
+    for idx in 1u32..100_000 {
+        let suffix = format!("_{}", idx);
+        let max_stem = 28usize.saturating_sub(suffix.len() + ext.len());
+        let mut cand = String::with_capacity(30);
+        cand.push_str(&stem[..stem.len().min(max_stem)]);
+        cand.push_str(&suffix);
+        cand.push_str(ext);
+        if !is_dir {
+            cand.push_str(";1");
+        }
+        let cand_bytes = cand.into_bytes();
+        if used.insert(cand_bytes.clone()) {
+            return cand_bytes;
+        }
+    }
+    base_raw
+}
+
+const MAX_ISO_DIR_RECORD_LEN: usize = 254;
+
+fn build_rr_nm_field_bounded(name: &str, max_nm_bytes: usize) -> Vec<u8> {
+    if max_nm_bytes < 6 {
+        return Vec::new();
+    }
+    let max_name_bytes = (max_nm_bytes - 5).min(200);
+    let mut cut = name.len().min(max_name_bytes);
+    while cut > 0 && !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return Vec::new();
+    }
+    let nb = &name.as_bytes()[..cut];
+    let mut su = Vec::with_capacity(5 + nb.len());
     su.push(b'N');
     su.push(b'M');
-    su.push((5 + max_chunk) as u8);
+    su.push((5 + nb.len()) as u8);
     su.push(1);
     su.push(0);
-    su.extend_from_slice(&nb[..max_chunk]);
+    su.extend_from_slice(nb);
     su
+}
+
+fn clamp_susp_entries_for_dir_record(su: &[u8], max_su_len: usize) -> Vec<u8> {
+    if su.len() <= max_su_len {
+        return su.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_su_len);
+    let mut pos = 0usize;
+    while pos + 4 <= su.len() {
+        let sig0 = su[pos];
+        let sig1 = su[pos + 1];
+        let elen = su[pos + 2] as usize;
+        if elen < 4 || pos + elen > su.len() {
+            break;
+        }
+        let avail = max_su_len.saturating_sub(out.len());
+        if elen <= avail {
+            out.extend_from_slice(&su[pos..pos + elen]);
+        } else if sig0 == b'N' && sig1 == b'M' && elen >= 5 && avail >= 6 {
+            let raw_name = &su[pos + 5..pos + elen];
+            let mut cut = raw_name.len().min(avail - 5);
+            if let Ok(s) = std::str::from_utf8(raw_name) {
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+            }
+            if cut > 0 {
+                out.push(b'N');
+                out.push(b'M');
+                out.push((5 + cut) as u8);
+                out.push(su[pos + 3]);
+                out.push(su[pos + 4]);
+                out.extend_from_slice(&raw_name[..cut]);
+            }
+        }
+        pos += elen;
+    }
+    out
 }
 
 /// SUSP SP (Sharing Protocol indicator) + RRIP ER (Rock Ridge 1.12 Extension Reference)
@@ -1958,10 +3117,15 @@ fn build_dir_record_with_su(
     su: &[u8],
 ) -> Vec<u8> {
     let pad_after_id = if id.len() % 2 == 0 { 1 } else { 0 };
-    let mut rec_len = 33 + id.len() + pad_after_id + su.len();
+    let base_len = 33 + id.len() + pad_after_id;
+    // Dynamically clamp SUSP/RR (especially NM) so total ISO9660 directory record length NEVER exceeds 254B (u8 max even)
+    let max_su_len = MAX_ISO_DIR_RECORD_LEN.saturating_sub(base_len);
+    let eff_su = clamp_susp_entries_for_dir_record(su, max_su_len);
+    let mut rec_len = base_len + eff_su.len();
     if rec_len % 2 != 0 {
         rec_len += 1;
     }
+    debug_assert!(rec_len <= MAX_ISO_DIR_RECORD_LEN);
     let mut rec = vec![0u8; rec_len];
     rec[0] = rec_len as u8;
     rec[1] = 0; // ext attr length
@@ -1975,8 +3139,8 @@ fn build_dir_record_with_su(
     write_both_endian_u16(&mut rec, 28, 1); // volume sequence number
     rec[32] = id.len() as u8;
     rec[33..33 + id.len()].copy_from_slice(id);
-    let su_off = 33 + id.len() + pad_after_id;
-    rec[su_off..su_off + su.len()].copy_from_slice(su);
+    let su_off = base_len;
+    rec[su_off..su_off + eff_su.len()].copy_from_slice(&eff_su);
     rec
 }
 
@@ -1987,9 +3151,12 @@ fn build_dir_record(
     id: &[u8],
     rr_name: Option<&str>,
 ) -> Vec<u8> {
+    let pad_after_id = if id.len() % 2 == 0 { 1 } else { 0 };
+    let base_len = 33 + id.len() + pad_after_id;
     let mut su = build_rr_px_field((flags & 0x02) != 0);
     if let Some(name) = rr_name {
-        su.extend_from_slice(&build_rr_nm_field(name));
+        let max_nm_bytes = MAX_ISO_DIR_RECORD_LEN.saturating_sub(base_len + su.len());
+        su.extend_from_slice(&build_rr_nm_field_bounded(name, max_nm_bytes));
     }
     build_dir_record_with_su(lba, size, flags, id, &su)
 }
@@ -2278,13 +3445,19 @@ fn update_isolinux_boot_info_table(isolinux_bytes: &mut [u8], new_lba_2048: u32)
 fn build_el_torito_catalog(
     bios_lba: Option<u32>,
     bios_sectors_512: u16,
+    bios_media_type: u8,
     efi_lba: Option<u32>,
     efi_sectors_512: u16,
 ) -> Vec<u8> {
     let mut cat = vec![0u8; SECTOR_SIZE];
     // Validation Entry (offset 0..32)
+    // Pure-EFI ISO MUST set Platform ID = 0xEF BEFORE computing Validation Entry checksum!
     cat[0] = 0x01; // Header ID
-    cat[1] = 0x00; // Platform ID: 80x86
+    cat[1] = if bios_lba.is_none() && efi_lba.is_some() {
+        0xEF // UEFI
+    } else {
+        0x00 // 80x86 BIOS
+    };
     cat[4..28].copy_from_slice(b"LinuxInitTool\0\0\0\0\0\0\0\0\0\0\0");
     cat[30] = 0x55;
     cat[31] = 0xAA;
@@ -2302,8 +3475,13 @@ fn build_el_torito_catalog(
     let mut off = 64usize;
     if let Some(blba) = bios_lba {
         cat[32] = 0x88; // Bootable
-        cat[33] = 0x00; // No emulation
-        cat[38..40].copy_from_slice(&bios_sectors_512.max(4).to_le_bytes());
+        cat[33] = bios_media_type; // 0x00 = No emulation (isolinux.bin), 0x02 = 1.44MB floppy emulation
+        let load_cnt = if bios_media_type == 0x02 {
+            1u16
+        } else {
+            bios_sectors_512.max(4)
+        };
+        cat[38..40].copy_from_slice(&load_cnt.to_le_bytes());
         cat[40..44].copy_from_slice(&blba.to_le_bytes());
     } else if let Some(elba) = efi_lba {
         cat[32] = 0x88;
@@ -2400,174 +3578,16 @@ fn should_prune_in_slim_mode(entry_path: &str, has_bundled_dropbear: bool) -> bo
     false
 }
 
-/// 纯 Rust 流式重打包 Minimal Bootable Live ISO（保留 BIOS/UEFI El Torito 与 Syslinux Hybrid MBR，可选无损瘦身）
-pub fn repack_minimal_live_iso_with_opts(
-    base_iso_path: &Path,
+/// 通用纯 Rust 流式 ISO9660 + Rock Ridge + Joliet Level 3 + El Torito (+ 可选 Hybrid MBR) 写入器
+fn write_iso9660_tree_to_file(
+    root: DirNode,
+    mut base_file: Option<&mut File>,
+    mut sys_area: Vec<u8>,
+    bios_boot_rel_path: Option<&str>,
+    efi_boot_rel_path: Option<&str>,
+    effective_volume_label: &str,
     output_iso_path: &Path,
-    apkovl_gz: Vec<u8>,
-    extra_apks: &[(String, Vec<u8>)],
-    payload_isos: &[PathBuf],
-    volume_label: &str,
-    slim_image: bool,
 ) -> Result<(u64, String), String> {
-    let has_bundled_dropbear = extra_apks
-        .iter()
-        .any(|(name, _)| name.to_lowercase().starts_with("dropbear-"));
-    let parsed = parse_iso_structure(base_iso_path)?;
-    let mut base_file = File::open(base_iso_path).map_err(|e| format!("打开基础 ISO 失败: {}", e))?;
-
-    // Preserve Sector 0 Syslinux Hybrid MBR (isohdpfx.bin) if present
-    let mut sys_area = vec![0u8; 16 * SECTOR_SIZE];
-    base_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| format!("seek sector 0 失败: {}", e))?;
-    base_file
-        .read_exact(&mut sys_area)
-        .map_err(|e| format!("读取 system area 失败: {}", e))?;
-    // Clear stale GPT headers/entries from sectors 1..15 while keeping sector 0 Hybrid MBR (isohdpfx.bin)
-    sys_area[512..].fill(0);
-
-    let mut root = DirNode::new("");
-    let mut bios_boot_rel_path: Option<String> = None;
-    let mut efi_boot_rel_path: Option<String> = None;
-
-    // Check if base ISO already carries /linux-init-orig-initrd-size (re-customizing a bundled Live ISO!)
-    let prev_orig_initrd_size: Option<u64> = parsed
-        .entries
-        .iter()
-        .find(|e| !e.is_dir && e.path.eq_ignore_ascii_case("/linux-init-orig-initrd-size"))
-        .and_then(|e| read_iso_file_bytes(&mut base_file, e, 128).ok())
-        .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok());
-
-    // Collect core seed APKs (skalibs-libs, utmps-libs, dropbear, readline, socat) from extra_apks OR existing /linux-init-apks/
-    let seed_prefixes = ["skalibs-libs-", "utmps-libs-", "dropbear-", "readline-", "socat-"];
-    let mut seed_apks: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut seed_seen: HashSet<String> = HashSet::new();
-    for (fname, data) in extra_apks {
-        let lc = fname.to_lowercase();
-        if seed_prefixes.iter().any(|p| lc.starts_with(p)) && seed_seen.insert(lc) {
-            seed_apks.push((fname.clone(), data.clone()));
-        }
-    }
-    for e in &parsed.entries {
-        if !e.is_dir && e.path.to_lowercase().starts_with("/linux-init-apks/") {
-            if let Some(fname) = e.path.rsplit('/').next() {
-                let lc = fname.to_lowercase();
-                if seed_prefixes.iter().any(|p| lc.starts_with(p)) && seed_seen.insert(lc) {
-                    if let Ok(bytes) = read_iso_file_bytes(&mut base_file, e, 4 * 1024 * 1024) {
-                        seed_apks.push((fname.to_string(), bytes));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut orig_initrd_size_recorded: Option<u64> = prev_orig_initrd_size;
-
-    for e in &parsed.entries {
-        if e.is_dir {
-            continue;
-        }
-        let lc = e.path.to_lowercase();
-        if lc == "/linux-init-orig-initrd-size"
-            || lc == "/headless.apkovl.tar.gz"
-            || lc == "/linux-init-live.marker"
-        {
-            continue;
-        }
-        if slim_image && should_prune_in_slim_mode(&e.path, has_bundled_dropbear) {
-            continue;
-        }
-        if parsed.bios_boot_lba == Some(e.lba) || lc.ends_with("/isolinux.bin") {
-            bios_boot_rel_path = Some(e.path.clone());
-        }
-        if parsed.efi_boot_lba == Some(e.lba) || lc.ends_with("/efi.img") || lc.ends_with("/efiboot.img") {
-            efi_boot_rel_path = Some(e.path.clone());
-        }
-
-        // Bake fallback apkovl + Dropbear/socat seed APKs + patched /init into Alpine initramfs
-        if lc.starts_with("/boot/initramfs-") && e.size <= 96 * 1024 * 1024 {
-            let max_base = prev_orig_initrd_size
-                .filter(|s| *s > 0 && *s <= e.size)
-                .unwrap_or(e.size);
-            let mut base_initrd = vec![0u8; max_base as usize];
-            if base_file
-                .seek(SeekFrom::Start(e.lba as u64 * SECTOR_SIZE as u64))
-                .is_ok()
-                && base_file.read_exact(&mut base_initrd).is_ok()
-            {
-                if let Ok(seed_gz) = build_initramfs_seed_cpio_gz(&base_initrd, &apkovl_gz, &seed_apks) {
-                    orig_initrd_size_recorded = Some(max_base);
-                    base_initrd.extend_from_slice(&seed_gz);
-                    root.insert_file(&e.path, FileSource::InMemory(base_initrd));
-                    continue;
-                }
-            }
-        }
-
-        // Fast-boot patch for syslinux.cfg / grub.cfg
-        if lc == "/boot/syslinux/syslinux.cfg" || lc == "/isolinux/isolinux.cfg" {
-            if let Ok(raw) = read_iso_file_bytes(&mut base_file, e, 256 * 1024) {
-                root.insert_file(&e.path, FileSource::InMemory(patch_syslinux_cfg(&raw)));
-                continue;
-            }
-        }
-        if lc == "/boot/grub/grub.cfg" {
-            if let Ok(raw) = read_iso_file_bytes(&mut base_file, e, 256 * 1024) {
-                root.insert_file(&e.path, FileSource::InMemory(patch_grub_cfg(&raw)));
-                continue;
-            }
-        }
-
-        if lc.ends_with("/isolinux.bin") {
-            let raw = read_iso_file_bytes(&mut base_file, e, 4 * 1024 * 1024)?;
-            root.insert_file(&e.path, FileSource::InMemory(raw));
-            continue;
-        }
-
-        root.insert_file(
-            &e.path,
-            FileSource::BaseIsoSlice {
-                offset: e.lba as u64 * SECTOR_SIZE as u64,
-                size: e.size,
-            },
-        );
-    }
-
-    // Inject headless.apkovl.tar.gz, offline apks, marker, orig-initrd-size, and optional payload ISOs
-    root.insert_file("/headless.apkovl.tar.gz", FileSource::InMemory(apkovl_gz));
-    root.insert_file(
-        "/linux-init-live.marker",
-        FileSource::InMemory(b"LinuxInitLive\n".to_vec()),
-    );
-    if let Some(orig_sz) = orig_initrd_size_recorded {
-        root.insert_file(
-            "/linux-init-orig-initrd-size",
-            FileSource::InMemory(format!("{}\n", orig_sz).into_bytes()),
-        );
-    }
-    for (fname, data) in extra_apks {
-        root.insert_file(
-            &format!("/linux-init-apks/{}", fname),
-            FileSource::InMemory(data.clone()),
-        );
-    }
-    for p_iso in payload_isos {
-        let meta = fs::metadata(p_iso)
-            .map_err(|e| format!("无法读取待内嵌 ISO {}: {}", p_iso.display(), e))?;
-        let fname = p_iso
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "payload.iso".to_string());
-        root.insert_file(
-            &format!("/payload/{}", fname),
-            FileSource::LocalFile {
-                path: p_iso.clone(),
-                size: meta.len(),
-            },
-        );
-    }
-
     // Flatten directory list in strict ECMA-119 BFS order (level -> parent -> sorted name)
     // Required by Windows cdfs.sys Joliet Path Table lookup and Rufus/UltraISO extraction!
     struct FlatDir {
@@ -2584,10 +3604,10 @@ pub fn repack_minimal_live_iso_with_opts(
     }
 
     let mut dirs: Vec<FlatDir> = Vec::new();
-    let mut bfs_queue: VecDeque<(usize, String, DirNode)> = VecDeque::new();
-    bfs_queue.push_back((0, "/".to_string(), root));
+    let mut bfs_queue: VecDeque<(usize, String, Vec<u8>, DirNode)> = VecDeque::new();
+    bfs_queue.push_back((0, "/".to_string(), vec![0x00], root));
 
-    while let Some((parent_idx, full_path, node)) = bfs_queue.pop_front() {
+    while let Some((parent_idx, full_path, assigned_iso_id, node)) = bfs_queue.pop_front() {
         let my_idx = dirs.len();
         let base_name = if my_idx == 0 {
             ""
@@ -2595,13 +3615,32 @@ pub fn repack_minimal_live_iso_with_opts(
             full_path.rsplit('/').next().unwrap_or("")
         };
         let DirNode {
-            iso_id,
+            iso_id: _orig_id,
             children_dirs,
             children_files,
         } = node;
+
+        // Per-directory unique ISO9660 identifier allocator (eliminates truncate(28) collisions!)
+        let mut used_ids: HashSet<Vec<u8>> = HashSet::new();
+        let mut queued_children: Vec<(String, Vec<u8>, DirNode)> =
+            Vec::with_capacity(children_dirs.len());
+        for (cname, cnode) in children_dirs {
+            let unique_dir_id = make_unique_iso_id(&cname, true, &mut used_ids);
+            queued_children.push((cname, unique_dir_id, cnode));
+        }
+
+        let files: Vec<(String, Vec<u8>, Vec<u8>, FileSource)> = children_files
+            .into_iter()
+            .map(|(n, s)| {
+                let iso_id = make_unique_iso_id(&n, false, &mut used_ids);
+                let joliet_id = encode_joliet_id(&n, false);
+                (n, iso_id, joliet_id, s)
+            })
+            .collect();
+
         dirs.push(FlatDir {
             path: full_path.clone(),
-            iso_id: if my_idx == 0 { vec![0x00] } else { iso_id },
+            iso_id: if my_idx == 0 { vec![0x00] } else { assigned_iso_id },
             joliet_id: if my_idx == 0 {
                 vec![0x00]
             } else {
@@ -2609,14 +3648,7 @@ pub fn repack_minimal_live_iso_with_opts(
             },
             parent_idx,
             child_dir_indices: Vec::new(),
-            files: children_files
-                .into_iter()
-                .map(|(n, s)| {
-                    let iso_id = make_iso_id(&n, false);
-                    let joliet_id = encode_joliet_id(&n, false);
-                    (n, iso_id, joliet_id, s)
-                })
-                .collect(),
+            files,
             lba: 0,
             dir_size: 0,
             j_lba: 0,
@@ -2626,13 +3658,13 @@ pub fn repack_minimal_live_iso_with_opts(
             dirs[parent_idx].child_dir_indices.push(my_idx);
         }
         // BTreeMap keeps children sorted alphabetically by name
-        for (cname, cnode) in children_dirs {
+        for (cname, unique_dir_id, cnode) in queued_children {
             let child_path = if full_path == "/" {
                 format!("/{}", cname)
             } else {
                 format!("{}/{}", full_path, cname)
             };
-            bfs_queue.push_back((my_idx, child_path, cnode));
+            bfs_queue.push_back((my_idx, child_path, unique_dir_id, cnode));
         }
     }
 
@@ -2648,16 +3680,6 @@ pub fn repack_minimal_live_iso_with_opts(
         .sum();
     let joliet_pt_sectors = ((joliet_pt_raw_len + SECTOR_SIZE - 1) / SECTOR_SIZE).max(1) as u32;
 
-    // Reserve sectors:
-    // 0..16       : System area (Hybrid MBR)
-    // 16          : PVD (ISO9660 + Rock Ridge)
-    // 17          : El Torito Boot Record
-    // 18          : Joliet Level 3 SVD (UTF-16BE exact case-preserved names!)
-    // 19          : VDST
-    // 20..        : ISO L-Path, ISO M-Path, Joliet L-Path, Joliet M-Path
-    // boot_cat_lba: El Torito Boot Catalog
-    // ..          : ISO9660+RR directory sectors
-    // ..          : Joliet UCS-2BE directory sectors
     let pvd_lba = 16u32;
     let boot_rec_lba = 17u32;
     let svd_lba = 18u32;
@@ -2736,6 +3758,7 @@ pub fn repack_minimal_live_iso_with_opts(
     }
 
     // Pass 2: assign exact LBAs to all file extents (shared between ISO9660+RR and Joliet!)
+    // Every file extent begins at cur_lba * 2048 -> strictly 2048B sector aligned!
     struct FileExtent {
         lba: u32,
         src: FileSource,
@@ -2762,11 +3785,11 @@ pub fn repack_minimal_live_iso_with_opts(
             let flba = cur_lba;
             file_first_lba.insert((di, fi), flba);
 
-            if bios_boot_rel_path.as_deref() == Some(full_p.as_str()) {
+            if bios_boot_rel_path == Some(full_p.as_str()) {
                 new_bios_lba = Some(flba);
                 new_bios_sz = sz;
             }
-            if efi_boot_rel_path.as_deref() == Some(full_p.as_str()) {
+            if efi_boot_rel_path == Some(full_p.as_str()) {
                 new_efi_lba = Some(flba);
                 new_efi_sz = sz;
             }
@@ -2781,7 +3804,7 @@ pub fn repack_minimal_live_iso_with_opts(
     }
 
     // Patch isolinux.bin boot-info-table with new exact LBA!
-    if let (Some(bpath), Some(blba)) = (&bios_boot_rel_path, new_bios_lba) {
+    if let (Some(bpath), Some(blba)) = (bios_boot_rel_path, new_bios_lba) {
         if bpath.to_lowercase().ends_with("isolinux.bin") {
             for ext in &mut extents {
                 if ext.lba == blba {
@@ -2856,14 +3879,6 @@ pub fn repack_minimal_live_iso_with_opts(
     pvd[8..40].fill(b' ');
     pvd[8..13].copy_from_slice(b"LINUX");
     pvd[40..72].fill(b' ');
-    let effective_volume_label = if volume_label == "LINUX_INIT_LIVE"
-        && payload_isos.is_empty()
-        && !parsed.volume_id.trim().is_empty()
-    {
-        parsed.volume_id.trim()
-    } else {
-        volume_label
-    };
     let vl_bytes = effective_volume_label.as_bytes();
     let vl_len = vl_bytes.len().min(32);
     pvd[40..40 + vl_len].copy_from_slice(&vl_bytes[..vl_len]);
@@ -2914,12 +3929,26 @@ pub fn repack_minimal_live_iso_with_opts(
     vdst[6] = 1;
 
     // Build El Torito Boot Catalog
-    let bios_sec_512 = if new_bios_sz > 0 { 4u16 } else { 0u16 };
+    // Support 1.44MB floppy emulation (media_type=0x02, sector_count=1) when BIOS image is 1,474,560 bytes,
+    // no-emulation (media_type=0x00, 4 sectors) for isolinux.bin, or Pure UEFI (Platform ID 0xEF) when bios_lba is None.
+    let (bios_media_type, bios_sec_512) = if new_bios_sz == 1_474_560 {
+        (0x02u8, 1u16)
+    } else if new_bios_sz > 0 {
+        (0x00u8, 4u16)
+    } else {
+        (0x00u8, 0u16)
+    };
     let efi_sec_512 = ((new_efi_sz + 511) / 512).min(u16::MAX as u64) as u16;
-    let boot_cat = build_el_torito_catalog(new_bios_lba, bios_sec_512, new_efi_lba, efi_sec_512);
+    let boot_cat = build_el_torito_catalog(
+        new_bios_lba,
+        bios_sec_512,
+        bios_media_type,
+        new_efi_lba,
+        efi_sec_512,
+    );
 
     // Patch Syslinux Hybrid MBR (sector 0) if present
-    if sys_area[510] == 0x55 && sys_area[511] == 0xAA {
+    if sys_area.len() >= 512 && sys_area[510] == 0x55 && sys_area[511] == 0xAA {
         if let Some(blba) = new_bios_lba {
             let lba_512 = blba.saturating_mul(4);
             sys_area[432..436].copy_from_slice(&lba_512.to_le_bytes());
@@ -3071,7 +4100,10 @@ pub fn repack_minimal_live_iso_with_opts(
                 hasher.update(&bytes);
             }
             FileSource::BaseIsoSlice { offset, size } => {
-                stream_copy_slice(&mut base_file, offset, size, &mut writer, &mut hasher)?;
+                let bf = base_file
+                    .as_deref_mut()
+                    .ok_or_else(|| "内部错误：缺少基础 ISO 文件句柄".to_string())?;
+                stream_copy_slice(bf, offset, size, &mut writer, &mut hasher)?;
             }
             FileSource::LocalFile { path, size } => {
                 let mut pf = File::open(&path)
@@ -3094,6 +4126,229 @@ pub fn repack_minimal_live_iso_with_opts(
     let total_bytes = total_sectors as u64 * SECTOR_SIZE as u64;
     let sha256_hex = hex::encode(hasher.finalize());
     Ok((total_bytes, sha256_hex))
+}
+
+fn repack_minimal_live_iso_with_slot(
+    base_iso_path: &Path,
+    output_iso_path: &Path,
+    apkovl_gz: Vec<u8>,
+    extra_apks: &[(String, Vec<u8>)],
+    payload_isos: &[PathBuf],
+    volume_label: &str,
+    slim_image: bool,
+    initial_slot_cfg: Option<&LiveIsoSlotConfig>,
+) -> Result<(u64, String), String> {
+    let has_bundled_dropbear = extra_apks
+        .iter()
+        .any(|(name, _)| name.to_lowercase().starts_with("dropbear-"));
+    let parsed = parse_iso_structure(base_iso_path)?;
+    let mut base_file = File::open(base_iso_path).map_err(|e| format!("打开基础 ISO 失败: {}", e))?;
+
+    // Preserve Sector 0 Syslinux Hybrid MBR (isohdpfx.bin) if present
+    let mut sys_area = vec![0u8; 16 * SECTOR_SIZE];
+    base_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek sector 0 失败: {}", e))?;
+    base_file
+        .read_exact(&mut sys_area)
+        .map_err(|e| format!("读取 system area 失败: {}", e))?;
+    // Clear stale GPT headers/entries from sectors 1..15 while keeping sector 0 Hybrid MBR (isohdpfx.bin)
+    sys_area[512..].fill(0);
+
+    let mut root = DirNode::new("");
+    let mut bios_boot_rel_path: Option<String> = None;
+    let mut efi_boot_rel_path: Option<String> = None;
+
+    // Check if base ISO already carries /linux-init-orig-initrd-size (re-customizing a bundled Live ISO!)
+    let prev_orig_initrd_size: Option<u64> = parsed
+        .entries
+        .iter()
+        .find(|e| !e.is_dir && e.path.eq_ignore_ascii_case("/linux-init-orig-initrd-size"))
+        .and_then(|e| read_iso_file_bytes(&mut base_file, e, 128).ok())
+        .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok());
+
+    // Collect core seed APKs (skalibs-libs, utmps-libs, dropbear, readline, socat) from extra_apks OR existing /linux-init-apks/
+    let seed_prefixes = ["skalibs-libs-", "utmps-libs-", "dropbear-", "readline-", "socat-"];
+    let mut seed_apks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seed_seen: HashSet<String> = HashSet::new();
+    for (fname, data) in extra_apks {
+        let lc = fname.to_lowercase();
+        if seed_prefixes.iter().any(|p| lc.starts_with(p)) && seed_seen.insert(lc) {
+            seed_apks.push((fname.clone(), data.clone()));
+        }
+    }
+    for e in &parsed.entries {
+        if !e.is_dir && e.path.to_lowercase().starts_with("/linux-init-apks/") {
+            if let Some(fname) = e.path.rsplit('/').next() {
+                let lc = fname.to_lowercase();
+                if seed_prefixes.iter().any(|p| lc.starts_with(p)) && seed_seen.insert(lc) {
+                    if let Ok(bytes) = read_iso_file_bytes(&mut base_file, e, 4 * 1024 * 1024) {
+                        seed_apks.push((fname.to_string(), bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut orig_initrd_size_recorded: Option<u64> = prev_orig_initrd_size;
+
+    for e in &parsed.entries {
+        if e.is_dir {
+            continue;
+        }
+        let lc = e.path.to_lowercase();
+        if lc == "/linux-init-orig-initrd-size"
+            || lc == "/headless.apkovl.tar.gz"
+            || lc == "/linux-init-live.marker"
+            || lc == "/linit-cfg.bin"
+        {
+            continue;
+        }
+        if slim_image && should_prune_in_slim_mode(&e.path, has_bundled_dropbear) {
+            continue;
+        }
+        if parsed.bios_boot_lba == Some(e.lba) || lc.ends_with("/isolinux.bin") {
+            bios_boot_rel_path = Some(e.path.clone());
+        }
+        if parsed.efi_boot_lba == Some(e.lba)
+            || lc.ends_with("/efi.img")
+            || lc.ends_with("/efiboot.img")
+        {
+            efi_boot_rel_path = Some(e.path.clone());
+        }
+
+        // Bake fallback apkovl + Dropbear/socat seed APKs + patched /init into Alpine initramfs
+        if lc.starts_with("/boot/initramfs-") && e.size <= 96 * 1024 * 1024 {
+            let max_base = prev_orig_initrd_size
+                .filter(|s| *s > 0 && *s <= e.size)
+                .unwrap_or(e.size);
+            let mut base_initrd = vec![0u8; max_base as usize];
+            if base_file
+                .seek(SeekFrom::Start(e.lba as u64 * SECTOR_SIZE as u64))
+                .is_ok()
+                && base_file.read_exact(&mut base_initrd).is_ok()
+            {
+                if let Ok(seed_gz) = build_initramfs_seed_cpio_gz(&base_initrd, &apkovl_gz, &seed_apks) {
+                    orig_initrd_size_recorded = Some(max_base);
+                    base_initrd.extend_from_slice(&seed_gz);
+                    root.insert_file(&e.path, FileSource::InMemory(base_initrd));
+                    continue;
+                }
+            }
+        }
+
+        // Fast-boot patch for syslinux.cfg / grub.cfg
+        if lc == "/boot/syslinux/syslinux.cfg" || lc == "/isolinux/isolinux.cfg" {
+            if let Ok(raw) = read_iso_file_bytes(&mut base_file, e, 256 * 1024) {
+                root.insert_file(&e.path, FileSource::InMemory(patch_syslinux_cfg(&raw)));
+                continue;
+            }
+        }
+        if lc == "/boot/grub/grub.cfg" {
+            if let Ok(raw) = read_iso_file_bytes(&mut base_file, e, 256 * 1024) {
+                root.insert_file(&e.path, FileSource::InMemory(patch_grub_cfg(&raw)));
+                continue;
+            }
+        }
+
+        if lc.ends_with("/isolinux.bin") {
+            let raw = read_iso_file_bytes(&mut base_file, e, 4 * 1024 * 1024)?;
+            root.insert_file(&e.path, FileSource::InMemory(raw));
+            continue;
+        }
+
+        root.insert_file(
+            &e.path,
+            FileSource::BaseIsoSlice {
+                offset: e.lba as u64 * SECTOR_SIZE as u64,
+                size: e.size,
+            },
+        );
+    }
+
+    // Always embed CoreOS-style 64 KiB 2048B-aligned /linit-cfg.bin slot in ISO root
+    let default_slot_cfg = LiveIsoSlotConfig {
+        passive_vlan_sniff: true,
+        ..Default::default()
+    };
+    let (slot_bytes, _slot_sha) =
+        encode_live_iso_config_slot(initial_slot_cfg.unwrap_or(&default_slot_cfg))?;
+    root.insert_file("/linit-cfg.bin", FileSource::InMemory(slot_bytes));
+
+    // Inject headless.apkovl.tar.gz, offline apks, marker, orig-initrd-size, and optional payload ISOs
+    root.insert_file("/headless.apkovl.tar.gz", FileSource::InMemory(apkovl_gz));
+    root.insert_file(
+        "/linux-init-live.marker",
+        FileSource::InMemory(b"LinuxInitLive\n".to_vec()),
+    );
+    if let Some(orig_sz) = orig_initrd_size_recorded {
+        root.insert_file(
+            "/linux-init-orig-initrd-size",
+            FileSource::InMemory(format!("{}\n", orig_sz).into_bytes()),
+        );
+    }
+    for (fname, data) in extra_apks {
+        root.insert_file(
+            &format!("/linux-init-apks/{}", fname),
+            FileSource::InMemory(data.clone()),
+        );
+    }
+    for p_iso in payload_isos {
+        let meta = fs::metadata(p_iso)
+            .map_err(|e| format!("无法读取待内嵌 ISO {}: {}", p_iso.display(), e))?;
+        let fname = p_iso
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "payload.iso".to_string());
+        root.insert_file(
+            &format!("/payload/{}", fname),
+            FileSource::LocalFile {
+                path: p_iso.clone(),
+                size: meta.len(),
+            },
+        );
+    }
+
+    let effective_volume_label = if volume_label == "LINUX_INIT_LIVE"
+        && payload_isos.is_empty()
+        && !parsed.volume_id.trim().is_empty()
+    {
+        parsed.volume_id.trim()
+    } else {
+        volume_label
+    };
+
+    write_iso9660_tree_to_file(
+        root,
+        Some(&mut base_file),
+        sys_area,
+        bios_boot_rel_path.as_deref(),
+        efi_boot_rel_path.as_deref(),
+        effective_volume_label,
+        output_iso_path,
+    )
+}
+
+/// 纯 Rust 流式重打包 Minimal Bootable Live ISO（保留 BIOS/UEFI El Torito 与 Syslinux Hybrid MBR，默认嵌入 2048B 对齐 64KB `/linit-cfg.bin` 槽位，可选无损瘦身）
+pub fn repack_minimal_live_iso_with_opts(
+    base_iso_path: &Path,
+    output_iso_path: &Path,
+    apkovl_gz: Vec<u8>,
+    extra_apks: &[(String, Vec<u8>)],
+    payload_isos: &[PathBuf],
+    volume_label: &str,
+    slim_image: bool,
+) -> Result<(u64, String), String> {
+    repack_minimal_live_iso_with_slot(
+        base_iso_path,
+        output_iso_path,
+        apkovl_gz,
+        extra_apks,
+        payload_isos,
+        volume_label,
+        slim_image,
+        None,
+    )
 }
 
 /// 向后兼容 6 参数重打包入口（默认关闭瘦身过滤）
@@ -3549,47 +4804,36 @@ fn try_bundle_offline_apks(
         return collected;
     }
 
-    let mut wanted_roots: Vec<&str> = if slim_image {
-        vec![
-            "dropbear",
-            "sfdisk",
-            "avahi",
-            "e2fsprogs",
-            "dosfstools",
-            "xfsprogs",
-            "ntfs-3g-progs",
-            "wimlib",
-            "efibootmgr",
-            "squashfs-tools",
-            "kexec-tools",
-            "lsblk",
-            "nbd-client",
-            "socat",
-            "cpio",
-        ]
-    } else {
-        vec![
-            "openssh",
-            "avahi",
-            "parted",
-            "sfdisk",
-            "e2fsprogs",
-            "dosfstools",
-            "xfsprogs",
-            "ntfs-3g-progs",
-            "wimlib",
-            "efibootmgr",
-            "squashfs-tools",
-            "kexec-tools",
-            "lsblk",
-            "nbd-client",
-            "socat",
-            "cpio",
-        ]
-    };
-    if include_fallback_grub || !slim_image {
-        wanted_roots.extend(["grub", "grub-bios", "grub-efi"]);
-    }
+    // Ensure complete offline storage/partition/bootloader toolset regardless of slim_image flag!
+    let mut wanted_roots: Vec<&str> = vec![
+        if slim_image { "dropbear" } else { "openssh" },
+        "avahi",
+        "parted",
+        "sfdisk",
+        "e2fsprogs",
+        "dosfstools",
+        "exfatprogs",
+        "btrfs-progs",
+        "xfsprogs",
+        "ntfs-3g-progs",
+        "util-linux-misc",
+        "partx",
+        "wipefs",
+        "grub",
+        "grub-bios",
+        "grub-efi",
+        "wimlib",
+        "efibootmgr",
+        "squashfs-tools",
+        "kexec-tools",
+        "lsblk",
+        "nbd-client",
+        "socat",
+        "cpio",
+        "tcpdump",
+    ];
+    let _ = include_fallback_grub;
+    wanted_roots.dedup();
     let mut queue: VecDeque<String> = wanted_roots.iter().map(|s| (*s).to_string()).collect();
     let mut resolved: HashSet<String> = HashSet::new();
 
@@ -3916,7 +5160,19 @@ pub fn build_minimal_live_iso_blocking(
         ),
     );
     let out_path = PathBuf::from(req.output_iso_path.trim());
-    let (size_bytes, sha256) = repack_minimal_live_iso_with_opts(
+    let initial_slot = LiveIsoSlotConfig {
+        root_password_sha512: if req.root_password.is_empty() {
+            None
+        } else {
+            Some(hash_password_sha512_crypt(&req.root_password)?)
+        },
+        root_password_plain: None,
+        ssh_authorized_keys: resolved_pubkey.into_iter().collect(),
+        passive_vlan_sniff: true,
+        vlan_allowlist: Vec::new(),
+        console_hint: None,
+    };
+    let (size_bytes, sha256) = repack_minimal_live_iso_with_slot(
         &base_iso_path,
         &out_path,
         apkovl_gz,
@@ -3924,6 +5180,7 @@ pub fn build_minimal_live_iso_blocking(
         &payload_paths,
         "LINUX_INIT_LIVE",
         req.slim_image,
+        Some(&initial_slot),
     )?;
 
     let total_apks_count = if !extra_apks.is_empty() {
@@ -3932,11 +5189,11 @@ pub fn build_minimal_live_iso_blocking(
         base_apk_count
     };
     let summary = format!(
-        "引导镜像已生成：{}（{:.1} MB，{}，离线包 {} 个，内嵌系统 ISO {} 个）",
+        "引导镜像已生成：{}（{:.1} MB，{}，离线包 {} 个，内嵌系统 ISO {} 个，已预置 64KB 秒级补丁槽位 /linit-cfg.bin）",
         out_path.display(),
         size_bytes as f64 / (1024.0 * 1024.0),
         if req.slim_image {
-            "无损瘦身 Dropbear+sfdisk"
+            "无损瘦身 Dropbear+parted+GRUB"
         } else {
             "完整标准包"
         },
@@ -3953,4 +5210,919 @@ pub fn build_minimal_live_iso_blocking(
         embedded_isos_count: payload_paths.len(),
         summary,
     })
+}
+
+// ==================== 1.5MB `ipxe-http.iso` Enterprise DHCP-Snooping Bypass Builder ====================
+
+fn locate_cached_ipxe_binary(names: &[&str]) -> Option<(String, Vec<u8>)> {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+    if let Ok(d) = crate::storage::app_data_dir() {
+        dirs_to_check.push(d.join("iso_cache").join("netboot"));
+        dirs_to_check.push(d.join("iso_cache"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            dirs_to_check.push(p.join("netboot"));
+            dirs_to_check.push(p.join("data").join("iso_cache").join("netboot"));
+            dirs_to_check.push(p.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs_to_check.push(cwd.join("release"));
+        dirs_to_check.push(cwd.join("release").join("netboot"));
+    }
+    for dir in dirs_to_check {
+        for &fname in names {
+            let cand = dir.join(fname);
+            if cand.is_file() {
+                if let Ok(bytes) = fs::read(&cand) {
+                    if bytes.len() >= 512 && bytes.len() <= 2_600_000 {
+                        return Some((fname.to_string(), bytes));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 生成合规的最小 UEFI x86_64 PE/COFF 引导骨架（当本地尚未下载 `snponly.efi`/`ipxe.efi` 时用于生成结构合法的可验证 ISO 骨架）
+fn build_uefi_efi_stub_binary(boot_ipxe_script: &str) -> Vec<u8> {
+    let mut stub = vec![0u8; 4096];
+    // DOS MZ header
+    stub[0] = b'M';
+    stub[1] = b'Z';
+    stub[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+    // PE\0\0 signature + COFF File Header (Machine = 0x8664 AMD64)
+    stub[0x80..0x84].copy_from_slice(b"PE\0\0");
+    stub[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    stub[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    stub[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+    stub[0x96..0x98].copy_from_slice(&0x0206u16.to_le_bytes()); // Characteristics
+    // PE32+ Optional Header magic = 0x020B, Subsystem = 10 (EFI_APPLICATION)
+    stub[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    stub[0xDC..0xDE].copy_from_slice(&10u16.to_le_bytes());
+    // Embed readable boot.ipxe payload inside stub tail for diagnostics
+    let script_b = boot_ipxe_script.as_bytes();
+    let copy_len = script_b.len().min(stub.len() - 0x400);
+    stub[0x400..0x400 + copy_len].copy_from_slice(&script_b[..copy_len]);
+    stub
+}
+
+fn locate_cached_bios_floppy_image() -> Option<(String, Vec<u8>)> {
+    let (name, bytes) = locate_cached_ipxe_binary(&["ipxe.dsk", "ipxe-bios.img"])?;
+    if bytes.len() == 1_474_560 && bytes[510] == 0x55 && bytes[511] == 0xAA {
+        Some((name, bytes))
+    } else {
+        None
+    }
+}
+
+fn fat12_set_entry(fat: &mut [u8], cluster: u16, val: u16) {
+    let off = (cluster as usize * 3) / 2;
+    if off + 1 >= fat.len() {
+        return;
+    }
+    if cluster % 2 == 0 {
+        fat[off] = (val & 0xFF) as u8;
+        fat[off + 1] = (fat[off + 1] & 0xF0) | (((val >> 8) & 0x0F) as u8);
+    } else {
+        fat[off] = (fat[off] & 0x0F) | (((val << 4) & 0xF0) as u8);
+        fat[off + 1] = ((val >> 4) & 0xFF) as u8;
+    }
+}
+
+fn write_fat_dir_entry(
+    slot: &mut [u8],
+    name_8_3: &[u8; 11],
+    attr: u8,
+    start_cluster: u16,
+    file_size: u32,
+) {
+    slot[0..11].copy_from_slice(name_8_3);
+    slot[11] = attr;
+    slot[26..28].copy_from_slice(&start_cluster.to_le_bytes());
+    slot[28..32].copy_from_slice(&file_size.to_le_bytes());
+}
+
+/// 纯 Rust 构建标准 FAT12 EFI System Partition (`efiboot.img`, 1.44 MiB 或按需 2.88 MiB)
+/// 内含 `/EFI/BOOT/BOOTX64.EFI`、`/STARTUP.NSH` 与 `/BOOT.IPX`
+fn build_fat12_esp_image(
+    efi_binary: &[u8],
+    boot_ipxe: &[u8],
+    startup_nsh: &[u8],
+) -> Result<Vec<u8>, String> {
+    let payload_total = efi_binary.len() + boot_ipxe.len() + startup_nsh.len();
+    let (total_sectors, sectors_per_cluster, sectors_per_track): (u16, u8, u16) =
+        if payload_total <= 1_380_000 {
+            (2880, 1, 18) // Standard 1.44 MiB (80 cyl * 2 heads * 18 spt)
+        } else if payload_total <= 2_800_000 {
+            (5760, 2, 36) // Standard 2.88 MiB (80 cyl * 2 heads * 36 spt)
+        } else {
+            return Err(format!(
+                "UEFI iPXE 二进制体积过大 ({} B)，超出 FAT12 ESP 上限",
+                payload_total
+            ));
+        };
+
+    let bytes_per_sector: usize = 512;
+    let reserved_sectors: usize = 1;
+    let num_fats: usize = 2;
+    let sectors_per_fat: usize = 9;
+    let root_entries: usize = 224;
+    let root_dir_sectors: usize = (root_entries * 32) / bytes_per_sector; // 14
+    let fat1_off = reserved_sectors * bytes_per_sector;
+    let fat2_off = fat1_off + sectors_per_fat * bytes_per_sector;
+    let root_off = fat2_off + sectors_per_fat * bytes_per_sector;
+    let data_off = root_off + root_dir_sectors * bytes_per_sector;
+    let cluster_bytes = sectors_per_cluster as usize * bytes_per_sector;
+
+    let mut img = vec![0u8; total_sectors as usize * bytes_per_sector];
+
+    // Boot sector + BIOS Parameter Block (FAT12)
+    img[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    img[3..11].copy_from_slice(b"MSDOS5.0");
+    img[11..13].copy_from_slice(&(bytes_per_sector as u16).to_le_bytes());
+    img[13] = sectors_per_cluster;
+    img[14..16].copy_from_slice(&(reserved_sectors as u16).to_le_bytes());
+    img[16] = num_fats as u8;
+    img[17..19].copy_from_slice(&(root_entries as u16).to_le_bytes());
+    img[19..21].copy_from_slice(&total_sectors.to_le_bytes());
+    img[21] = 0xF0; // Media descriptor
+    img[22..24].copy_from_slice(&(sectors_per_fat as u16).to_le_bytes());
+    img[24..26].copy_from_slice(&sectors_per_track.to_le_bytes());
+    img[26..28].copy_from_slice(&2u16.to_le_bytes());
+    img[38] = 0x29;
+    img[39..43].copy_from_slice(&0x2026_0500u32.to_le_bytes());
+    img[43..54].copy_from_slice(b"LINIT_IPXE ");
+    img[54..62].copy_from_slice(b"FAT12   ");
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    let mut fat = vec![0u8; sectors_per_fat * bytes_per_sector];
+    fat12_set_entry(&mut fat, 0, 0xFF0);
+    fat12_set_entry(&mut fat, 1, 0xFFF);
+
+    // Reserve Cluster 2 for /EFI and Cluster 3 for /EFI/BOOT
+    let efi_dir_cluster: u16 = 2;
+    let boot_dir_cluster: u16 = 3;
+    fat12_set_entry(&mut fat, efi_dir_cluster, 0xFFF);
+    fat12_set_entry(&mut fat, boot_dir_cluster, 0xFFF);
+    let mut next_cluster: u16 = 4;
+
+    let max_clusters: u16 =
+        (((img.len() - data_off) / cluster_bytes) + 2).min(4080) as u16;
+
+    let mut alloc_file = |data: &[u8]| -> Result<u16, String> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let need = ((data.len() + cluster_bytes - 1) / cluster_bytes) as u16;
+        if next_cluster.saturating_add(need) > max_clusters {
+            return Err("FAT12 ESP 镜像空间不足".to_string());
+        }
+        let first = next_cluster;
+        for i in 0..need {
+            let cur = first + i;
+            let next_val = if i + 1 == need { 0xFFF } else { cur + 1 };
+            fat12_set_entry(&mut fat, cur, next_val);
+            let src_start = i as usize * cluster_bytes;
+            let src_end = (src_start + cluster_bytes).min(data.len());
+            let dst_start = data_off + (cur as usize - 2) * cluster_bytes;
+            img[dst_start..dst_start + (src_end - src_start)]
+                .copy_from_slice(&data[src_start..src_end]);
+        }
+        next_cluster += need;
+        Ok(first)
+    };
+
+    let bootx64_cluster = alloc_file(efi_binary)?;
+    let startup_cluster = alloc_file(startup_nsh)?;
+    let ipxe_script_cluster = alloc_file(boot_ipxe)?;
+
+    // Root directory entries
+    write_fat_dir_entry(&mut img[root_off..root_off + 32], b"LINIT_IPXE ", 0x08, 0, 0);
+    write_fat_dir_entry(
+        &mut img[root_off + 32..root_off + 64],
+        b"EFI        ",
+        0x10,
+        efi_dir_cluster,
+        0,
+    );
+    write_fat_dir_entry(
+        &mut img[root_off + 64..root_off + 96],
+        b"STARTUP NSH",
+        0x20,
+        startup_cluster,
+        startup_nsh.len() as u32,
+    );
+    write_fat_dir_entry(
+        &mut img[root_off + 96..root_off + 128],
+        b"BOOT    IPX",
+        0x20,
+        ipxe_script_cluster,
+        boot_ipxe.len() as u32,
+    );
+
+    // /EFI directory (Cluster 2)
+    let efi_off = data_off + (efi_dir_cluster as usize - 2) * cluster_bytes;
+    write_fat_dir_entry(&mut img[efi_off..efi_off + 32], b".          ", 0x10, efi_dir_cluster, 0);
+    write_fat_dir_entry(&mut img[efi_off + 32..efi_off + 64], b"..         ", 0x10, 0, 0);
+    write_fat_dir_entry(
+        &mut img[efi_off + 64..efi_off + 96],
+        b"BOOT       ",
+        0x10,
+        boot_dir_cluster,
+        0,
+    );
+
+    // /EFI/BOOT directory (Cluster 3)
+    let boot_off = data_off + (boot_dir_cluster as usize - 2) * cluster_bytes;
+    write_fat_dir_entry(&mut img[boot_off..boot_off + 32], b".          ", 0x10, boot_dir_cluster, 0);
+    write_fat_dir_entry(
+        &mut img[boot_off + 32..boot_off + 64],
+        b"..         ",
+        0x10,
+        efi_dir_cluster,
+        0,
+    );
+    write_fat_dir_entry(
+        &mut img[boot_off + 64..boot_off + 96],
+        b"BOOTX64 EFI",
+        0x20,
+        bootx64_cluster,
+        efi_binary.len() as u32,
+    );
+
+    // Mirror FAT1 & FAT2
+    img[fat1_off..fat1_off + fat.len()].copy_from_slice(&fat);
+    img[fat2_off..fat2_off + fat.len()].copy_from_slice(&fat);
+    Ok(img)
+}
+
+/// 生成 `~1.5MB ipxe-http.iso`（穿透企业交换机 DHCP Snooping / 禁 ProxyDHCP 的 HTTP 直连启动盘）：
+/// - 内嵌指向 `req.console_http_url` 的 `boot.ipxe` 自动引导脚本
+/// - 若本地缓存存在 `snponly.efi`/`ipxe.efi`/`undionly.kpxe`，直接打包为标准 FAT12 ESP + El Torito UEFI/BIOS 双引导镜像
+/// - 若本地暂无缓存二进制，仍生成结构完全合规的 ISO9660 + El Torito + FAT12 ESP 引导骨架并返回明确提示
+pub fn build_ipxe_http_boot_iso(req: &IpxeHttpIsoBuildReq) -> Result<IpxeHttpIsoBuildRes, String> {
+    let out_raw = req.output_iso_path.trim();
+    if out_raw.is_empty() {
+        return Err("请指定 ipxe-http.iso 输出路径".to_string());
+    }
+    let console_url = req.console_http_url.trim();
+    if !console_url.starts_with("http://") && !console_url.starts_with("https://") {
+        return Err(format!(
+            "console_http_url 必须以 http:// 或 https:// 开头: {}",
+            console_url
+        ));
+    }
+
+    let boot_ipxe = if let Some(custom) = req
+        .fallback_ipxe_script
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if custom.ends_with('\n') {
+            custom.to_string()
+        } else {
+            format!("{}\n", custom)
+        }
+    } else {
+        let sep = if console_url.contains('?') { "&" } else { "?" };
+        format!(
+            "#!ipxe\n\
+echo [LinuxInit] Enterprise DHCP-Snooping Bypass HTTP Boot ISO\n\
+echo [LinuxInit] Target Console: {url}\n\
+:retry_dhcp\n\
+dhcp || goto retry_dhcp\n\
+echo [LinuxInit] IP=${{net0/ip}} MAC=${{net0/mac}} -> Chaining HTTP boot script...\n\
+chain --autofree {url}{sep}mac=${{net0/mac:hexhyp}}&uuid=${{uuid}} || shell\n",
+            url = console_url,
+            sep = sep
+        )
+    };
+
+    let startup_nsh = "@echo -off\r\necho [LinuxInit] Launching UEFI HTTP Boot Chainloader...\r\n\\EFI\\BOOT\\BOOTX64.EFI\r\n";
+
+    let cached_efi = locate_cached_ipxe_binary(&["snponly.efi", "ipxe.efi"]);
+    // NEVER treat undionly.kpxe / ipxe.lkrn as a 4-sector no-emulation BIOS CD boot image (crashes real BIOS)!
+    // Only emit a BIOS El Torito entry when a genuine 1.44MB floppy disk image (ipxe.dsk) is cached (media type 0x02).
+    let cached_bios_floppy = locate_cached_bios_floppy_image();
+    let cached_aux_lkrn = locate_cached_ipxe_binary(&["ipxe.lkrn"]);
+
+    let (efi_bin, has_real_efi, efi_label) = match cached_efi {
+        Some((name, bytes)) => (bytes, true, name),
+        None => (
+            build_uefi_efi_stub_binary(&boot_ipxe),
+            false,
+            "skeleton-uefi-stub".to_string(),
+        ),
+    };
+
+    let esp_img = build_fat12_esp_image(&efi_bin, boot_ipxe.as_bytes(), startup_nsh.as_bytes())?;
+
+    let grub_cfg = format!(
+        "set timeout=5\n\
+set default=0\n\
+\n\
+menuentry \"LinuxInitTool UEFI HTTP Boot (iPXE Chainload)\" {{\n\
+    echo \"[LinuxInit] Launching UEFI iPXE...\"\n\
+    echo \"[LinuxInit] If generic ipxe.efi enters iPXE> prompt, run: dhcp && chain {url}\"\n\
+    chainloader /efi/boot/bootx64.efi\n\
+}}\n\
+\n\
+menuentry \"LinuxInitTool BIOS GRUB2 Chainload (ipxe.lkrn + boot.ipxe)\" {{\n\
+    if [ -f /boot/ipxe.lkrn ]; then\n\
+        linux16 /boot/ipxe.lkrn\n\
+        initrd16 /boot.ipxe\n\
+    else\n\
+        echo \"[LinuxInit] /boot/ipxe.lkrn not present; boot via UEFI or Minimal Live ISO.\"\n\
+        sleep 5\n\
+    fi\n\
+}}\n",
+        url = console_url
+    );
+
+    let (bios_boot_rel_path, has_real_bios_floppy, bios_label): (Option<String>, bool, String) =
+        match &cached_bios_floppy {
+            Some((name, _)) => (Some(format!("/boot/{}", name)), true, format!("{} (1.44MB floppy 0x02)", name)),
+            None => (None, false, "pure-uefi-only (no invalid 4-sector BIOS image)".to_string()),
+        };
+
+    let readme = format!(
+        "LinuxInitTool Enterprise DHCP-Snooping Bypass HTTP Boot ISO\n\
+Console HTTP URL : {url}\n\
+UEFI Payload     : {efi} (real={has_efi})\n\
+BIOS El Torito   : {bios} (real_floppy={has_bios})\n\
+\n\
+UEFI Usage:\n\
+  Mount this ISO via BMC/iDRAC/iLO/IPMI Virtual Media or Ventoy.\n\
+  NOTE: If {efi} is a generic official build without an embedded auto-run script,\n\
+  press Ctrl+B (or wait for iPXE> prompt) and execute:\n\
+      dhcp && chain {url}\n\
+  A GRUB2 chainload config is also provided at /boot/grub/grub.cfg.\n",
+        url = console_url,
+        efi = efi_label,
+        has_efi = has_real_efi,
+        bios = bios_label,
+        has_bios = has_real_bios_floppy
+    );
+
+    let mut root = DirNode::new("");
+    root.insert_file("/boot.ipxe", FileSource::InMemory(boot_ipxe.into_bytes()));
+    root.insert_file("/boot/grub/grub.cfg", FileSource::InMemory(grub_cfg.into_bytes()));
+    root.insert_file("/efi/efiboot.img", FileSource::InMemory(esp_img));
+    if let Some((_, floppy_bytes)) = cached_bios_floppy {
+        if let Some(ref rel_p) = bios_boot_rel_path {
+            root.insert_file(rel_p, FileSource::InMemory(floppy_bytes));
+        }
+    }
+    if let Some((_, lkrn_bytes)) = cached_aux_lkrn {
+        root.insert_file("/boot/ipxe.lkrn", FileSource::InMemory(lkrn_bytes));
+    }
+    root.insert_file("/readme.txt", FileSource::InMemory(readme.into_bytes()));
+
+    let out_path = PathBuf::from(out_raw);
+    let (size_bytes, sha256) = write_iso9660_tree_to_file(
+        root,
+        None,
+        vec![0u8; 16 * SECTOR_SIZE],
+        bios_boot_rel_path.as_deref(),
+        Some("/efi/efiboot.img"),
+        "LINIT_IPXE_HTTP",
+        &out_path,
+    )?;
+
+    let message = if has_real_efi {
+        format!(
+            "已生成穿透 DHCP Snooping 的 iPXE HTTP 引导镜像 ({:.2} MB，UEFI={}，BIOS={}，SHA-256={})；提示：若采用的 {} 为未内嵌脚本的官方通用版，UEFI 启动进入 iPXE> 提示符后需执行 `dhcp && chain {}`（同时已附带 /boot/grub/grub.cfg 链式引导配置）",
+            size_bytes as f64 / (1024.0 * 1024.0),
+            efi_label,
+            bios_label,
+            &sha256[..12],
+            efi_label,
+            console_url
+        )
+    } else {
+        format!(
+            "已生成合规纯 UEFI El Torito (Platform ID 0xEF) + FAT12 ESP 引导骨架 ({:.2} MB，内嵌指向 {} 的 boot.ipxe 与 /boot/grub/grub.cfg，SHA-256={})；提示：本机缓存尚未检测到 snponly.efi/ipxe.efi，请先下载 iPXE 引导链后重新生成；若使用官方未内嵌脚本的通用 ipxe.efi，需在 iPXE> 提示符执行 `dhcp && chain {}`",
+            size_bytes as f64 / (1024.0 * 1024.0),
+            console_url,
+            &sha256[..12],
+            console_url
+        )
+    };
+
+    Ok(IpxeHttpIsoBuildRes {
+        output_path: out_path.to_string_lossy().to_string(),
+        size_bytes,
+        message,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+
+    fn create_minimal_base_iso(path: &Path) {
+        let mut img = vec![0u8; 32 * SECTOR_SIZE];
+        // PVD at 16
+        img[16 * SECTOR_SIZE] = 1;
+        img[16 * SECTOR_SIZE + 1..16 * SECTOR_SIZE + 6].copy_from_slice(b"CD001");
+        img[16 * SECTOR_SIZE + 6] = 1;
+        img[16 * SECTOR_SIZE + 40..16 * SECTOR_SIZE + 51].copy_from_slice(b"ALPINE_TEST");
+        img[16 * SECTOR_SIZE + 80..16 * SECTOR_SIZE + 84].copy_from_slice(&32u32.to_le_bytes());
+        img[16 * SECTOR_SIZE + 128..16 * SECTOR_SIZE + 130]
+            .copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+        let rr = 16 * SECTOR_SIZE + 156;
+        img[rr] = 34;
+        img[rr + 2..rr + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[rr + 10..rr + 14].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+        img[rr + 25] = 0x02;
+        img[rr + 32] = 1;
+        img[rr + 33] = 0;
+        // VDST at 17
+        img[17 * SECTOR_SIZE] = 255;
+        img[17 * SECTOR_SIZE + 1..17 * SECTOR_SIZE + 6].copy_from_slice(b"CD001");
+        img[17 * SECTOR_SIZE + 6] = 1;
+        // Root dir at 20
+        let d = 20 * SECTOR_SIZE;
+        img[d] = 34;
+        img[d + 2..d + 6].copy_from_slice(&20u32.to_le_bytes());
+        img[d + 10..d + 14].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+        img[d + 25] = 0x02;
+        img[d + 32] = 1;
+        img[d + 33] = 0;
+        img[d + 34] = 34;
+        img[d + 36..d + 40].copy_from_slice(&20u32.to_le_bytes());
+        img[d + 44..d + 48].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+        img[d + 59] = 0x02;
+        img[d + 66] = 1;
+        img[d + 67] = 1;
+        let f_off = d + 68;
+        let fname = b"README.TXT;1";
+        img[f_off] = (33 + fname.len() + 1) as u8;
+        img[f_off + 2..f_off + 6].copy_from_slice(&22u32.to_le_bytes());
+        img[f_off + 10..f_off + 14].copy_from_slice(&5u32.to_le_bytes());
+        img[f_off + 32] = fname.len() as u8;
+        img[f_off + 33..f_off + 33 + fname.len()].copy_from_slice(fname);
+        img[22 * SECTOR_SIZE..22 * SECTOR_SIZE + 5].copy_from_slice(b"hello");
+        fs::write(path, &img).unwrap();
+    }
+
+    #[test]
+    fn test_sha512_crypt_standard_drepper_vector() {
+        // Official Ulrich Drepper SHA-512 crypt reference test vector #1
+        let hash = sha512_crypt_with_salt("Hello world!", "saltstring").unwrap();
+        assert_eq!(
+            hash,
+            "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        );
+        let rnd1 = hash_password_sha512_crypt("P@ssw0rd!").unwrap();
+        let rnd2 = hash_password_sha512_crypt("P@ssw0rd!").unwrap();
+        assert!(rnd1.starts_with("$6$"));
+        assert_ne!(rnd1, rnd2, "random salt must yield distinct hashes");
+    }
+
+    #[test]
+    fn test_patch_live_iso_config_slot_inplace_double_magic_and_tamper() {
+        let tmp = std::env::temp_dir().join(format!("linit_slot_test_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let base_iso = tmp.join("base.iso");
+        let master_iso = tmp.join("master.iso");
+        let patched_iso = tmp.join("patched.iso");
+        create_minimal_base_iso(&base_iso);
+
+        let (_sz, _sha) = repack_minimal_live_iso_with_opts(
+            &base_iso,
+            &master_iso,
+            b"fake-ovl".to_vec(),
+            &[],
+            &[],
+            "LINUX_INIT_LIVE",
+            true,
+        )
+        .unwrap();
+
+        // 1. Master ISO must embed 2048B-aligned /linit-cfg.bin
+        let parsed_before = parse_iso_structure(&master_iso).unwrap();
+        let slot_entry = parsed_before
+            .entries
+            .iter()
+            .find(|e| e.path == "/linit-cfg.bin")
+            .expect("master ISO must contain /linit-cfg.bin");
+        assert_eq!(slot_entry.size, LINIT_CFG_SLOT_SIZE as u64);
+
+        // 2. Patch copy & verify slot offset, alignment, SHA-256, NO plaintext password, and untouched ISO metadata
+        let res = patch_live_iso_config_slot(&LiveIsoSlotPatchReq {
+            base_iso_path: master_iso.to_string_lossy().to_string(),
+            output_iso_path: patched_iso.to_string_lossy().to_string(),
+            config: LiveIsoSlotConfig {
+                root_password_sha512: None,
+                root_password_plain: Some("SuperSecretPlain123!".into()),
+                ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest op@host".into()],
+                passive_vlan_sniff: true,
+                vlan_allowlist: vec![100, 200],
+                console_hint: Some("10.0.0.5:18080".into()),
+            },
+        })
+        .unwrap();
+
+        assert_eq!(res.slot_offset % 2048, 0);
+        assert_eq!(res.slot_offset, slot_entry.lba as u64 * SECTOR_SIZE as u64);
+        assert_eq!(res.payload_sha256.len(), 64);
+
+        let patched_bytes = fs::read(&patched_iso).unwrap();
+        let master_bytes = fs::read(&master_iso).unwrap();
+        assert_eq!(patched_bytes.len(), master_bytes.len());
+        // Bytes outside the 64KB slot MUST be 100% identical (directory tables, El Torito, MBR/GPT untouched!)
+        let s_off = res.slot_offset as usize;
+        assert_eq!(&patched_bytes[..s_off], &master_bytes[..s_off]);
+        assert_eq!(
+            &patched_bytes[s_off + LINIT_CFG_SLOT_SIZE..],
+            &master_bytes[s_off + LINIT_CFG_SLOT_SIZE..]
+        );
+        // Plaintext password MUST NEVER appear anywhere in patched ISO!
+        assert!(
+            !patched_bytes
+                .windows(b"SuperSecretPlain123!".len())
+                .any(|w| w == b"SuperSecretPlain123!"),
+            "plaintext password must never be stored in /linit-cfg.bin"
+        );
+
+        // Decode & verify integrity
+        let slot_slice = &patched_bytes[s_off..s_off + LINIT_CFG_SLOT_SIZE];
+        let (decoded, sha_check) = decode_live_iso_config_slot(slot_slice).unwrap();
+        assert_eq!(sha_check, res.payload_sha256);
+        assert!(decoded
+            .root_password_sha512
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("$6$"));
+        assert_eq!(decoded.vlan_allowlist, vec![100, 200]);
+        assert_eq!(decoded.console_hint.as_deref(), Some("10.0.0.5:18080"));
+
+        // 3. Tamper detection: flipping 1 byte inside JSON payload MUST fail SHA-256 verification
+        let mut tampered_slot = slot_slice.to_vec();
+        tampered_slot[70] ^= 0x01;
+        assert!(decode_live_iso_config_slot(&tampered_slot).is_err());
+
+        // 4. Double-magic rejection: appending a second LINIT_CFG_SLOT_MAGIC to ISO MUST refuse patch
+        let double_iso = tmp.join("double_magic.iso");
+        let mut dup_bytes = master_bytes.clone();
+        dup_bytes.extend_from_slice(LINIT_CFG_SLOT_MAGIC);
+        dup_bytes.resize(dup_bytes.len() + SECTOR_SIZE, 0);
+        fs::write(&double_iso, &dup_bytes).unwrap();
+        let dup_err = patch_live_iso_config_slot(&LiveIsoSlotPatchReq {
+            base_iso_path: double_iso.to_string_lossy().to_string(),
+            output_iso_path: double_iso.to_string_lossy().to_string(),
+            config: LiveIsoSlotConfig::default(),
+        })
+        .unwrap_err();
+        assert!(dup_err.contains("2 处") || dup_err.contains("唯一"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_make_unique_iso_id_dedup_long_names() {
+        let mut used = HashSet::new();
+        let a = make_unique_iso_id("very_long_package_name_prefix_alpha_001.apk", false, &mut used);
+        let b = make_unique_iso_id("very_long_package_name_prefix_alpha_002.apk", false, &mut used);
+        let c = make_unique_iso_id("very_long_package_name_prefix_alpha_003.apk", false, &mut used);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        assert!(a.ends_with(b";1") && b.ends_with(b";1") && c.ends_with(b";1"));
+        assert!(b.len() <= 30 && c.len() <= 30);
+    }
+
+    #[test]
+    fn test_parse_udf_file_entry_multi_allocation_descriptors() {
+        let tmp = std::env::temp_dir().join(format!("linit_udf_multi_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let udf_path = tmp.join("udf_multi.bin");
+
+        // Build synthetic 10-sector file: sector 2 = FE (Tag 261) with 2 non-contiguous short_ad extents:
+        // Extent 1 at rel LBA 4 (len 2048), Extent 2 at rel LBA 7 (len 1024); part_start = 1
+        let mut img = vec![0u8; 10 * SECTOR_SIZE];
+        let fe_off = 2 * SECTOR_SIZE;
+        img[fe_off..fe_off + 2].copy_from_slice(&261u16.to_le_bytes()); // Tag 261 (FE)
+        img[fe_off + 27] = 5; // Regular file
+        img[fe_off + 34..fe_off + 36].copy_from_slice(&0u16.to_le_bytes()); // flags alloc_type = 0 (short_ad)
+        img[fe_off + 56..fe_off + 64].copy_from_slice(&3072u64.to_le_bytes()); // info_len = 3072
+        img[fe_off + 168..fe_off + 172].copy_from_slice(&0u32.to_le_bytes()); // l_ea = 0
+        img[fe_off + 172..fe_off + 176].copy_from_slice(&16u32.to_le_bytes()); // l_ad = 16 (2 short_ads)
+        // AD 1: len=2048, rel_lba=4 -> abs_lba=5
+        img[fe_off + 176..fe_off + 180].copy_from_slice(&2048u32.to_le_bytes());
+        img[fe_off + 180..fe_off + 184].copy_from_slice(&4u32.to_le_bytes());
+        // AD 2: len=1024, rel_lba=7 -> abs_lba=8
+        img[fe_off + 184..fe_off + 188].copy_from_slice(&1024u32.to_le_bytes());
+        img[fe_off + 188..fe_off + 192].copy_from_slice(&7u32.to_le_bytes());
+
+        // Write distinct data into abs_lba=5 and abs_lba=8
+        img[5 * SECTOR_SIZE..6 * SECTOR_SIZE].fill(0xAA);
+        img[8 * SECTOR_SIZE..8 * SECTOR_SIZE + 1024].fill(0xBB);
+        fs::write(&udf_path, &img).unwrap();
+
+        let mut f = File::open(&udf_path).unwrap();
+        let fe = parse_udf_file_entry(&mut f, img.len() as u64, 2, 1).unwrap();
+        assert!(!fe.is_dir);
+        assert_eq!(fe.info_len, 3072);
+        assert_eq!(fe.extents, vec![(Some(5), 2048), (Some(8), 1024)]);
+
+        // Cross-extent read spanning boundary [2040..2056] must return 8x 0xAA + 8x 0xBB!
+        let cross = read_udf_extents_slice(&mut f, img.len() as u64, &fe.extents, 2040, 16).unwrap();
+        assert_eq!(&cross[..8], &[0xAA; 8]);
+        assert_eq!(&cross[8..], &[0xBB; 8]);
+
+        // Also test read_iso_file_bytes with multi-extent + sparse (ext_type == 1 & 2) zero-fill extents!
+        let sparse_path = tmp.join("udf_sparse.bin");
+        let mut simg = vec![0u8; 10 * SECTOR_SIZE];
+        let sfe_off = 2 * SECTOR_SIZE;
+        simg[sfe_off..sfe_off + 2].copy_from_slice(&261u16.to_le_bytes());
+        simg[sfe_off + 27] = 5;
+        simg[sfe_off + 34..sfe_off + 36].copy_from_slice(&0u16.to_le_bytes()); // short_ad
+        simg[sfe_off + 56..sfe_off + 64].copy_from_slice(&5120u64.to_le_bytes());
+        simg[sfe_off + 168..sfe_off + 172].copy_from_slice(&0u32.to_le_bytes());
+        simg[sfe_off + 172..sfe_off + 176].copy_from_slice(&24u32.to_le_bytes()); // 3 short_ads
+        // AD 1: recorded (ext_type=0), len=2048, rel_lba=4 -> abs_lba=5
+        simg[sfe_off + 176..sfe_off + 180].copy_from_slice(&2048u32.to_le_bytes());
+        simg[sfe_off + 180..sfe_off + 184].copy_from_slice(&4u32.to_le_bytes());
+        // AD 2: allocated-not-recorded zero-fill (ext_type=1 => bit 30 set), len=2048
+        simg[sfe_off + 184..sfe_off + 188].copy_from_slice(&((1u32 << 30) | 2048u32).to_le_bytes());
+        simg[sfe_off + 188..sfe_off + 192].copy_from_slice(&0u32.to_le_bytes());
+        // AD 3: recorded (ext_type=0), len=1024, rel_lba=7 -> abs_lba=8
+        simg[sfe_off + 192..sfe_off + 196].copy_from_slice(&1024u32.to_le_bytes());
+        simg[sfe_off + 196..sfe_off + 200].copy_from_slice(&7u32.to_le_bytes());
+        simg[5 * SECTOR_SIZE..6 * SECTOR_SIZE].fill(0xCC);
+        simg[8 * SECTOR_SIZE..8 * SECTOR_SIZE + 1024].fill(0xDD);
+        fs::write(&sparse_path, &simg).unwrap();
+
+        let mut sf = File::open(&sparse_path).unwrap();
+        let sfe = parse_udf_file_entry(&mut sf, simg.len() as u64, 2, 1).unwrap();
+        assert_eq!(sfe.extents, vec![(Some(5), 2048), (None, 2048), (Some(8), 1024)]);
+
+        // Reading across physical -> sparse zero -> physical MUST preserve exact logical offsets!
+        let span = read_udf_extents_slice(&mut sf, simg.len() as u64, &sfe.extents, 2044, 2056).unwrap();
+        assert_eq!(&span[0..4], &[0xCC; 4]);
+        assert_eq!(&span[4..2052], &[0x00; 2048]);
+        assert_eq!(&span[2052..2056], &[0xDD; 4]);
+
+        // read_iso_file_bytes MUST read multi-extent + sparse UDF entries seamlessly
+        let entry = IsoEntry {
+            path: "/sources/install.wim".into(),
+            is_dir: false,
+            lba: 5,
+            size: 5120,
+            raw_id: b"install.wim".to_vec(),
+            byte_offset_in_sector: 0,
+            udf_extents: sfe.extents,
+        };
+        let full = read_iso_file_bytes(&mut sf, &entry, 5120).unwrap();
+        assert_eq!(full.len(), 5120);
+        assert_eq!(&full[0..2048], &[0xCC; 2048]);
+        assert_eq!(&full[2048..4096], &[0x00; 2048]);
+        assert_eq!(&full[4096..5120], &[0xDD; 1024]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_ipxe_http_boot_iso_valid_iso9660_and_eltorito() {
+        let tmp = std::env::temp_dir().join(format!("linit_ipxe_iso_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let out_iso = tmp.join("ipxe-http.iso");
+
+        let res = build_ipxe_http_boot_iso(&IpxeHttpIsoBuildReq {
+            output_iso_path: out_iso.to_string_lossy().to_string(),
+            console_http_url: "http://10.10.20.5:18080/boot/dynamic.ipxe".into(),
+            fallback_ipxe_script: None,
+        })
+        .unwrap();
+
+        assert!(res.size_bytes >= 1_400_000 && res.size_bytes <= 4_500_000);
+        assert!(
+            res.message.contains("chain http://10.10.20.5:18080/boot/dynamic.ipxe"),
+            "must honestly disclose manual iPXE> chain command when generic ipxe.efi is used"
+        );
+        let parsed = parse_iso_structure(&out_iso).unwrap();
+        assert_eq!(parsed.volume_id, "LINIT_IPXE_HTTP");
+        assert!(parsed.boot_catalog_lba.is_some());
+        assert!(parsed.efi_boot_lba.is_some());
+
+        let mut f = File::open(&out_iso).unwrap();
+        // When pure-UEFI (no 1.44MB ipxe.dsk cached), Validation Entry MUST have Platform ID = 0xEF and valid checksum!
+        if parsed.bios_boot_lba.is_none() {
+            let mut cat = [0u8; SECTOR_SIZE];
+            read_sector(&mut f, parsed.boot_catalog_lba.unwrap(), &mut cat).unwrap();
+            assert_eq!(cat[0], 0x01);
+            assert_eq!(cat[1], 0xEF, "single-EFI El Torito Validation Entry must use Platform ID 0xEF");
+            let sum: u16 = (0..32)
+                .step_by(2)
+                .fold(0u16, |acc, i| acc.wrapping_add(u16::from_le_bytes([cat[i], cat[i + 1]])));
+            assert_eq!(sum, 0, "El Torito Validation Entry 16-bit checksum must sum to 0");
+        }
+
+        let ipxe_ent = parsed
+            .entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case("/boot.ipxe"))
+            .expect("missing /boot.ipxe");
+        let ipxe_bytes = read_iso_file_bytes(&mut f, ipxe_ent, 8192).unwrap();
+        let ipxe_txt = String::from_utf8_lossy(&ipxe_bytes);
+        assert!(ipxe_txt.starts_with("#!ipxe"));
+        assert!(ipxe_txt.contains("http://10.10.20.5:18080/boot/dynamic.ipxe"));
+
+        let grub_ent = parsed
+            .entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case("/boot/grub/grub.cfg"))
+            .expect("missing /boot/grub/grub.cfg");
+        let grub_bytes = read_iso_file_bytes(&mut f, grub_ent, 8192).unwrap();
+        assert!(String::from_utf8_lossy(&grub_bytes).contains("http://10.10.20.5:18080/boot/dynamic.ipxe"));
+
+        let esp_ent = parsed
+            .entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case("/efi/efiboot.img"))
+            .expect("missing /efi/efiboot.img");
+        let esp_hdr = read_iso_file_bytes(&mut f, esp_ent, 512).unwrap();
+        assert_eq!(&esp_hdr[54..62], b"FAT12   ");
+        assert_eq!(&esp_hdr[510..512], &[0x55, 0xAA]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_el_torito_single_efi_0xef_floppy_0x02_and_fat12_288mb_spt() {
+        // 1. Single-EFI El Torito catalog MUST set Platform ID = 0xEF and valid checksum
+        let cat_efi = build_el_torito_catalog(None, 0, 0x00, Some(123), 2880);
+        assert_eq!(cat_efi[0], 0x01);
+        assert_eq!(cat_efi[1], 0xEF);
+        let sum_efi: u16 = (0..32)
+            .step_by(2)
+            .fold(0u16, |acc, i| acc.wrapping_add(u16::from_le_bytes([cat_efi[i], cat_efi[i + 1]])));
+        assert_eq!(sum_efi, 0);
+        assert_eq!(cat_efi[32], 0x88);
+        assert_eq!(cat_efi[33], 0x00);
+        assert_eq!(u32::from_le_bytes([cat_efi[40], cat_efi[41], cat_efi[42], cat_efi[43]]), 123);
+
+        // 2. Dual BIOS 1.44MB floppy emulation (media_type=0x02) + UEFI
+        let cat_dual = build_el_torito_catalog(Some(50), 1, 0x02, Some(200), 2880);
+        assert_eq!(cat_dual[1], 0x00);
+        assert_eq!(cat_dual[32], 0x88);
+        assert_eq!(cat_dual[33], 0x02, "1.44MB floppy emulation media type must be 0x02");
+        assert_eq!(u16::from_le_bytes([cat_dual[38], cat_dual[39]]), 1);
+        assert_eq!(cat_dual[64], 0x91);
+        assert_eq!(cat_dual[65], 0xEF);
+
+        // 3. FAT12 2.88MB ESP image MUST set BPB sectors_per_track = 36 (not 18!)
+        let big_efi = vec![0x90u8; 1_500_000];
+        let esp_288 = build_fat12_esp_image(&big_efi, b"#!ipxe\n", b"boot\r\n").unwrap();
+        assert_eq!(esp_288.len(), 5760 * 512);
+        assert_eq!(u16::from_le_bytes([esp_288[24], esp_288[25]]), 36);
+        assert_eq!(esp_288[13], 2);
+    }
+
+    #[test]
+    fn test_build_dir_record_with_su_200b_long_name_no_u8_overflow() {
+        let long_name = "a".repeat(200);
+        let id = make_iso_id(&long_name, false);
+        let rec = build_dir_record(42, 1024, 0x00, &id, Some(&long_name));
+        assert!(rec.len() <= 254, "directory record len {} must never exceed 254", rec.len());
+        assert_eq!(rec[0] as usize, rec.len(), "rec[0] must match exact rec.len() with zero u8 overflow");
+        let pad_after_id = if id.len() % 2 == 0 { 1 } else { 0 };
+        let su_off = 33 + id.len() + pad_after_id;
+        let decoded_nm = extract_rock_ridge_nm(&rec[su_off..]).expect("truncated NM must remain valid SUSP");
+        assert!(!decoded_nm.is_empty() && decoded_nm.len() <= 200);
+
+        // Direct call to build_dir_record_with_su with oversized raw NM entry must also clamp cleanly <= 254B
+        let mut oversized_su = build_rr_px_field(false);
+        oversized_su.push(b'N');
+        oversized_su.push(b'M');
+        oversized_su.push(205u8);
+        oversized_su.push(1);
+        oversized_su.push(0);
+        oversized_su.extend_from_slice(long_name.as_bytes());
+        let rec2 = build_dir_record_with_su(42, 1024, 0x00, &id, &oversized_su);
+        assert!(rec2.len() <= 254);
+        assert_eq!(rec2[0] as usize, rec2.len());
+        assert!(extract_rock_ridge_nm(&rec2[su_off..]).is_some());
+    }
+
+    #[test]
+    fn test_apkovl_zero_python3_mode_0700_and_no_plaintext_password() {
+        let req = LiveIsoBuildReq {
+            base_source: "local_file".into(),
+            mirror_id: "tuna".into(),
+            local_base_iso_path: None,
+            output_iso_path: "unused.iso".into(),
+            root_password: "MyUltraSecretRootPwd99!".into(),
+            inject_ssh_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest op@host".into()),
+            private_key_path_for_pub: None,
+            passphrase: None,
+            hostname_prefix: "linux-init-live".into(),
+            enable_vlan_scan: true,
+            vlan_scan_max: 256,
+            enable_mdns: true,
+            bundle_offline_apks: true,
+            embedded_payload_isos: vec![],
+            slim_image: true,
+            include_fallback_grub: false,
+        };
+        let gz_bytes = build_apkovl_tar_gz(&req, req.inject_ssh_public_key.as_deref()).unwrap();
+        let mut dec = GzDecoder::new(&gz_bytes[..]);
+        let mut tar_bytes = Vec::new();
+        dec.read_to_end(&mut tar_bytes).unwrap();
+        let tar_txt = String::from_utf8_lossy(&tar_bytes);
+
+        // 1. ZERO python3 anywhere inside apkovl scripts!
+        assert!(!tar_txt.contains("python3"), "apkovl scripts must not depend on python3");
+        // 2. ZERO plaintext password anywhere inside apkovl!
+        assert!(
+            !tar_txt.contains("MyUltraSecretRootPwd99!"),
+            "plaintext password must never appear in bootstrap script"
+        );
+        // 3. No PK_TOKEN symmetric public key anti-pattern!
+        assert!(!tar_txt.contains("PK_TOKEN="));
+        // 4. Priority config loading & chpasswd -e present
+        assert!(tar_txt.contains("linit-config.json"));
+        assert!(tar_txt.contains("linit-cfg.bin"));
+        assert!(tar_txt.contains("chpasswd -e"));
+        // 5. Bootstrap script header mode MUST be 0000700 (not 0000755)!
+        let mut found_bootstrap_mode = None;
+        let mut pos = 0usize;
+        while pos + 512 <= tar_bytes.len() {
+            let hdr = &tar_bytes[pos..pos + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name = String::from_utf8_lossy(&hdr[..100])
+                .trim_end_matches('\0')
+                .to_string();
+            let mode_s = String::from_utf8_lossy(&hdr[100..108])
+                .trim_matches(|c: char| c == '\0' || c == ' ')
+                .to_string();
+            let size_s = String::from_utf8_lossy(&hdr[124..136])
+                .trim_matches(|c: char| c == '\0' || c == ' ')
+                .to_string();
+            let size = usize::from_str_radix(&size_s, 8).unwrap_or(0);
+            if name == "etc/local.d/10-linux-init-bootstrap.start" {
+                found_bootstrap_mode = Some(u32::from_str_radix(&mode_s, 8).unwrap_or(0));
+            }
+            pos += 512 + ((size + 511) & !511);
+        }
+        assert_eq!(found_bootstrap_mode, Some(0o700));
+
+        // 6. Verify Round 2 Boot-P0-1, Boot-P0-7, Boot-P1-7 fixes inside generated apkovl scripts!
+        // umask 077 MUST be isolated in subshell (never bare line in main shell that breaks avahi-daemon)
+        assert!(tar_txt.contains("(umask 077; dd if=\"$SLOT_FILE\""));
+        assert!(!tar_txt.contains("\n        umask 077\n"));
+        assert!(tar_txt.contains("chmod 755 /var/run/avahi-daemon"));
+        // POSIX awk char-by-char JSON parser (no fragile sed regexes or awk -F'"')
+        assert!(tar_txt.contains("function parse_str("));
+        assert!(tar_txt.contains("function skip_val("));
+        assert!(!tar_txt.contains("awk -F'\"'"));
+        // Overwrite (not append!) /root/.ssh/authorized_keys + sync/clean /etc/linux-init-l2.token
+        assert!(tar_txt.contains("> /root/.ssh/authorized_keys)"));
+        assert!(!tar_txt.contains(">> /root/.ssh/authorized_keys"));
+        assert!(tar_txt.contains("rm -f /etc/linux-init-l2.token"));
+        // od -v prevents '*' repeat-line collapsing
+        assert!(tar_txt.contains("od -v -An -tx1"));
+        assert!(!tar_txt.contains("od -An -tx1"));
+        // USB linit-config.json restricted to /sys/block/*/removable == 1 or designated label
+        assert!(tar_txt.contains("$_blk/removable"));
+        // UDP reply preserves %iface scope in SOCAT_PEERADDR
+        assert!(tar_txt.contains("_scope=\"${_peer#*%}\""));
+        // Passive L2 sniff tightens tcpdump filter and isolates per-NIC l2_vlans_${NIC}.txt
+        assert!(tar_txt.contains("'(vlan or ether proto 0x88cc)'"));
+        assert!(!tar_txt.contains("'(vlan or ether proto 0x88cc or arp or icmp6)'"));
+        assert!(tar_txt.contains("l2_vlans_${NIC}.txt"));
+
+        // 7. Slot JSON encoding/decoding with OpenSSH pubkey containing quotes, backslashes, and [fe80::1] brackets
+        let tricky_key = "from=\"[fe80::1]/64\",command=\"/bin/echo \\\"hi [fe80::1]\\\"\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest op@host";
+        let (slot_bytes, _sha) = encode_live_iso_config_slot(&LiveIsoSlotConfig {
+            root_password_sha512: None,
+            root_password_plain: Some("SlotPwd#2026".into()),
+            ssh_authorized_keys: vec![tricky_key.to_string()],
+            passive_vlan_sniff: false,
+            vlan_allowlist: vec![10, 4094],
+            console_hint: Some("http://[fe80::1]:18080 \"main\"".into()),
+        })
+        .unwrap();
+        let payload_len = read_u32_le(&slot_bytes, 32) as usize;
+        let json_str = std::str::from_utf8(&slot_bytes[68..68 + payload_len]).unwrap();
+        assert!(json_str.contains("\\\""));
+        assert!(json_str.contains("[fe80::1]"));
+        assert!(json_str.contains("\"l2_auth_token\""));
+        assert!(!json_str.contains("SlotPwd#2026"));
+        let (decoded, _) = decode_live_iso_config_slot(&slot_bytes).unwrap();
+        assert_eq!(decoded.ssh_authorized_keys, vec![tricky_key.to_string()]);
+        assert_eq!(decoded.console_hint.as_deref(), Some("http://[fe80::1]:18080 \"main\""));
+        assert!(!decoded.passive_vlan_sniff);
+        assert_eq!(decoded.vlan_allowlist, vec![10, 4094]);
+    }
 }

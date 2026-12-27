@@ -268,14 +268,37 @@ body,
 }
 
 .console-header {
-  height: 34px;
-  padding: 0 14px;
+  height: 36px;
+  padding: 0 12px;
   background: #1e293b;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   user-select: none;
   cursor: pointer;
+}
+
+.console-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.console-latest-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  background: rgba(15, 23, 42, 0.55);
+  border-radius: 4px;
+  border: 1px solid rgba(51, 65, 85, 0.7);
 }
 
 .console-body {
@@ -346,4 +369,124 @@ body,
   white-space: pre-wrap;
   word-break: break-all;
   margin: 0;
+}
+
+/* ===== v0.5.0: Vault Capsule, Quick Tab Search, Day-2 Collapsible & Preflight ===== */
+.vault-capsule {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  transition: all 0.15s ease;
+}
+
+.vault-capsule:hover {
+  filter: brightness(0.97);
+}
+
+.vault-capsule-unlocked {
+  background: #f6ffed;
+  border-color: #b7eb8f;
+  color: #237804;
+}
+
+.vault-capsule-locked {
+  background: #fffbe6;
+  border-color: #ffe58f;
+  color: #ad6800;
+}
+
+.vault-capsule-uninit {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+
+.tab-quick-list {
+  max-height: 330px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.tab-quick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #f1f5f9;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tab-quick-item:last-child {
+  border-bottom: none;
+}
+
+.tab-quick-item:hover {
+  background: #f8fafc;
+}
+
+.tab-quick-item-active {
+  background: #eff6ff !important;
+}
+
+.day2-summary-card .ant-card-head {
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.day2-summary-card .ant-card-head:hover {
+  background: #f8fafc;
+}
+
+.day2-summary-card .ant-card-head-title {
+  padding: 0;
+  overflow: visible;
+}
+
+.day2-card-title-trigger {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.day2-card-active {
+  border-left: 3px solid #1677ff;
+}
+
+.day2-card-danger {
+  border-left: 3px solid #ef4444;
+}
+
+.day2-collapsed-body .ant-card-body {
+  display: none;
+}
+
+.tofu-fp-box {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  word-break: break-all;
+}
+
+.preflight-doctor-card {
+  border-radius: 8px;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
 }

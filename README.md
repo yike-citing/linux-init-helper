@@ -1,12 +1,14 @@
 # linux初始化助手 (linux-init-helper)
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-1677ff.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64%20单文件%20~7MB-0078d4.svg)](https://github.com/yike-citing/linux-init-helper/releases/latest)
 [![Multi-OS](https://img.shields.io/badge/装机%20%26%20初始化-Linux%20%2F%20Windows%20%2F%20ESXi-ff6b00.svg)](#功能清单速查)
 [![Footprint](https://img.shields.io/badge/目标机-零Agent驻留%20%2F%20零Python依赖-2da44e.svg)](#相比现有开源工程优势在哪)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
 **一个运行在 Windows 上的、零门槛且目标机零驻留的跨生态裸机装机（Linux / Windows / ESXi）与批量初始化桌面工具。**
+
+> **v0.5.0 核心升级**：全三生态 **60 秒死人开关改 IP/防火墙自动回滚** · **三态 TOFU 防 MITM 指纹守卫** · **U 盘宿主零残留 (`WEBVIEW2_USER_DATA_FOLDER` + `vault.enc` AES-256-GCM 加密保险箱)** · **Windows 零空洞装机 + Linux Cloud Image 直刷 + 双模 Token HTTP/SSH Range** · **64KB 槽位 `<50ms` 补丁 & `~1.5MB ipxe-http.iso` 穿透企业 DHCP Snooping** · **ESXi SOAP / Windows WinRM 零 SSH 远程引导与宿主机环境预检**。
 
 无论你手头是**刚开通的云服务器、几十台克隆出来的虚拟机、刚烧完固件的 ARM 开发板，还是无 DHCP 直连网线、陌生网段盲盒、隔离 Trunk VLAN 中的空盘裸机**，双击单个 `.exe` 即可一站式完成：
 
@@ -33,10 +35,10 @@
 
 ### 3. 装 Linux、Windows、ESXi 要准备一堆大 U 盘，传大 ISO 又慢又容易踩坑
 - **现实困扰**：装 Windows 10/11 要折腾 >4GB `install.wim` 拆分和 PE 驱动；装精简版 Win10 常常缺 Hyper-V/VirtIO 驱动卡死重启；装 Linux 和 ESXi 又得各自烧盘、装完还得手动开 SSH/RDP/改 IP。
-- **本工具解法**：**一套 ~62 MB 无损瘦身引导盘 + SSH 加密反向隧道（~110 MB/s）通装三大系统生态**：
-  - **Linux**：SquashFS + 内核 OverlayFS 多层合并 + `chroot` 全量初始化（含 802.1Q VLAN 持久化），或 Kickstart/Preseed + `kexec` 热引导无人值守安装。
-  - **Windows 10 / 11 & Server**：单盘尾部 `WIN_STAGE` 暂存、**`>3.8 GB install.wim` 自动切分 `.swm`**、WinPE 原生 `DISM + BCDBOOT` 释放、`VirtIO/RAID` 驱动递归注入 `boot.wim` 与离线系统、**精简版 PE 缺驱动无损预检防变砖**、自动开启 RDP 与异步部署 OpenSSH Server + 公钥、进系统后**自动删除暂存分区并将 C 盘在线扩满 100%**。
-  - **VMware ESXi 7 / 8**：单盘内存预载全部引导模块、自动规范化 `BOOT.CFG` 并注入 `KS.CFG`（`%pre` 自清暂存 + `%firstboot` SSH/公钥/管理 VLAN）。
+- **本工具解法**：**一套 ~62 MB 无损瘦身引导盘（内嵌 64KB `/linit-cfg.bin` `<50ms` 秒级补丁槽位）+ 局域网 256-bit Token 直连 HTTP / SSH 反向 HTTP Range 双模通道通装三大系统生态**：
+  - **Linux**：支持 **Cloud Image (`.qcow2`/`.raw.xz`/`.raw.gz`/`.raw`) 流式直刷 + `CIDATA` NoCloud 种子**（完整保留官方 Secure Boot/SELinux）、SquashFS + OverlayFS + `chroot` 全量初始化，或 Kickstart/Preseed + `kexec` 热引导无人值守安装。
+  - **Windows 10 / 11 & Server**：**零空洞部署引擎**直接在 Live 阶段将 `install.wim`/`install.esd` 展开至最终 `C:`（无 10GB 暂存空洞与 `Resize-Partition` 风险），纯 Rust 修补 BCD Hive、1GB ESP + Legacy BIOS `ms-sys`、全量 `VirtIO/RAID` 驱动注入、自动开启 RDP 与 OpenSSH + 公钥、`SetupComplete.cmd` 单入口交付。
+  - **VMware ESXi 7 / 8**：单盘内存预载全部引导模块、自动规范化 `BOOT.CFG`（支持 `allowLegacyCPU=true`）并注入硬件指纹定位 `KS.CFG`（`--disk=` 精准覆盖、`%firstboot` SSH/公钥/管理 VLAN + `auto-backup.sh` 持久化）；未开 SSH 的新装 ESXi/Windows 还可通过 **ESXi `:443` SOAP / Windows WinRM 零 SSH 远程引导** 一键拉起 SSH。
 
 ### 4. 同样是改静态 IP、换源、开防火墙，换个系统或跨个版本命令全变了
 - **现实困扰**：Ubuntu 18.04 Netplan 写 `gateway4`，22.04 改 `routes`，24.04 软件源变成 DEB822 `.sources`；CentOS 7 改 `ifcfg`，Rocky 9 强制 `nmcli`；openSUSE 用 `wicked`；Alpine BusyBox 不认 `interfaces.d`；OpenWrt 靠 `uci`……每次接手不同环境都要重新查语法。
@@ -44,7 +46,7 @@
 
 ### 5. 远程改 IP、关密码登录、开防火墙、写 `/etc/fstab`，敲错一步直接失联变砖
 - **现实困扰**：`authorized_keys` 权限不对就关了密码登录；开了 `ufw`/`firewalld` 忘了放行非标 SSH 端口；写错 `/etc/fstab` 没加 `nofail` 导致重启卡死在救援模式——设备不在身边时只能找人接显示器救火。
-- **本工具解法**：**全链路防呆与防锁死保护**——关闭 SSH 密码登录前**强制发起一条全新的独立私钥连接自检通过**才允许生效；防火墙硬锁定保护当前 SSH 端口禁删禁封；磁盘工具内置 **5 层系统盘溯源硬锁**，写入 `fstab` 自动使用 `UUID + nofail` 并执行 `mount -a` 预检，异常自动回滚；所有变更执行前均支持 **Dry-Run 命令预览**，关键配置自动留存备份支持一键还原。
+- **本工具解法**：**全链路防呆、三态 TOFU 防 MITM 与 60 秒死人开关自动回滚**——跨 Linux / Windows / ESXi 改静态 IP 或高危防火墙变更均内置 **60 秒超时未确认自动回滚看门狗**；关闭 SSH 密码登录前**强制发起独立私钥新连接自检通过**才生效；防火墙硬锁保护当前 SSH/RDP 端口；磁盘工具内置 **5 层（含 LUKS/LVM/mdadm 递归溯源）系统盘硬锁**与 `UUID + nofail + mount -a` 自动回滚；所有变更支持 Dry-Run 预览与模板脱敏报告。
 
 ### 6. 克隆机 IP 互顶、路由器不刷新主机名 & ARM 开发板烧录后调优繁琐
 - **现实困扰**：模板克隆 VM 因 `/etc/machine-id` 相同反复抢同一个 IP，改了主机名路由器 DHCP 列表却不更新；几十台物理机/盒子难以按 SN/MAC 对应规划 IP；ARM 板卡烧录后根分区没扩满、串口被 `ModemManager` 抢占、日志写穿 TF 卡。
@@ -97,7 +99,7 @@
 ![多台异构主机多线程并发执行](./docs/images/05-multi-host-batch.png)
 
 ### 5. 空盘裸机 / 跨 VLAN / 无 DHCP 环境从 0 到 1 跨系统装机（三步闭环）
-1. **引导目标机（预置 ISO 开箱即用，或一键网启）**：**`release/` 与 GitHub Releases 已直接提供预打包好的两款引导镜像**（`linux-init-live-x86_64-virt.iso` 虚拟机极速版 ~62 MB、`linux-init-live-x86_64-standard.iso` 物理机全驱版 ~371 MB，默认账号 **`root`** / 密码 **`linuxinit`**），支持虚拟机光驱、Rufus（普通 FAT32 与 DD 模式）、UltraISO、Ventoy 直接启动，无需现场联网下载；如需预置个人 SSH 私钥或修改密码，打开「制作装机引导 ISO」会自动复用本地预置镜像，约 **1 秒离线完成定制**。也可直接点击「网络引导 PXE/HTTP」开启内置 **ProxyDHCP + Mini-TFTP + HTTP Range** 零侵入网启。
+1. **引导目标机（预置 ISO 开箱即用，或一键网启）**：**`release/` 与 GitHub Releases 已直接提供预打包好的两款引导镜像**（`linux-init-live-x86_64-virt.iso` 虚拟机极速版 ~62 MB、`linux-init-live-x86_64-standard.iso` 物理机全驱版 ~371 MB，内置默认凭据 **`root`** / **`linuxinit`**），支持虚拟机光驱、Rufus（普通 FAT32 与 DD 模式）、UltraISO、Ventoy 直接启动，无需现场联网下载；**对于未额外改密的初始化镜像，控制台已内置默认登录信息，点击二层/局域网发现卡片或连接页快捷按钮即可自动填充凭据并一键直连**；如需预置个人 SSH 私钥或修改密码，打开「制作装机引导 ISO」支持 64KB `/linit-cfg.bin` 槽位 `<50ms` 秒级离线补丁。也可直接点击「网络引导 PXE/HTTP」开启内置 **ProxyDHCP + Mini-TFTP + HTTP Range** 零侵入网启（企业交换机禁用 ProxyDHCP 时可一键生成 `~1.5MB ipxe-http.iso`）。
 2. **二层 L2 / mDNS 自动发现与资产绑定**：引导系统自动扫描 `Untagged` 与 `VLAN 1~4094`，无 DHCP 时自动回退 `IPv6 Link-Local` / `169.254.x.x` 并响应 `0x88B5` 二层探测；在控制台一键扫描即可批量发现并直连（支持 `fe80::%if_index` 免配网直连与 `SN/MAC` CSV 自动匹配目标 IP/主机名）。
 3. **SSH 加密隧道直挂装机（~110 MB/s）**：选中 Windows 本机上的 **Linux（Ubuntu/Debian/Rocky/openEuler/Arch/Alpine）**、**Windows 10/11/Server** 或 **VMware ESXi 7/8** 的 `.iso`，通过 SSH 反向隧道直挂远端 `/dev/nbd0`（零多 GB 内存上传、零额外入站防火墙），一键完成驱动注入、分区、系统写入与初始化，重启即交付成品系统。
 
@@ -117,7 +119,7 @@ flowchart TB
         A4["连接与绑定：fe80::%if_index 免 DHCP 直连 / 签名二层配 IP / SN-MAC CSV 资产匹配"]
         A5["SSH 反向隧道 (~110MB/s NBD + HTTP Range) 直挂本机 ISO 与纯 Rust 镜像解析"]
         A6["Linux: SquashFS+OverlayFS+chroot 或 Kickstart/kexec"]
-        A7["Windows: 自动 .swm 切分 + WinPE DISM/BCDBOOT + 驱动注入 + 预检 + RDP/SSH + C 盘扩满"]
+        A7["Windows: wimlib-imagex 零空洞直展 C: + 纯 Rust BCD Hive 修补 + 驱动注入 + SetupComplete"]
         A8["ESXi 7/8: 单盘 RAM 预载 + BOOT.CFG 规范化 + KS.CFG (%pre/%firstboot)"]
         A9["防循环重装放行 (SMBIOS UUID/MAC) 并重启交付成品系统"]
         A1 --> A2 --> A3 --> A4 --> A5
@@ -218,10 +220,10 @@ linux-init-helper/
 ### 方式一：直接下载单文件绿色版（推荐）
 
 - Windows 10 / 11 (x64) 用户直接前往 [GitHub Releases](https://github.com/yike-citing/linux-init-helper/releases/latest) 下载：
-  - `linux-init-helper-v0.4.0-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
-  - `linux-init-helper-v0.4.0-windows-x64-udisk-portable.zip`：**U 盘便携版**（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`；解压至 U 盘即随盘携带，在他人电脑 C 盘和系统凭据管理器零残留）
-  - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，默认 **`root` / `linuxinit`**，支持 Joliet + `initramfs` 兜底种子）
-  - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，含完整物理网卡/NVMe/RAID 驱动，默认 **`root` / `linuxinit`**）
+  - `linux-init-helper-v0.5.0-windows-x64-portable.exe`：单文件绿色版（双击即用，配置保存在 `%APPDATA%\LinuxInitTool\`）
+  - `linux-init-helper-v0.5.0-windows-x64-udisk-portable.zip`：**U 盘零残留便携版**（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`；自动将 `WEBVIEW2_USER_DATA_FOLDER` 重定向至 `data/webview2_cache`，凭据与便携私钥加密托管于 `data/vault.enc`，在借用宿主机 C 盘、凭据管理器与 `~/.ssh/` 零残留，并支持同级 `webview2/` 离线运行库）
+  - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，内嵌 64KB `/linit-cfg.bin` 秒级补丁槽位，默认 **`root` / `linuxinit`**）
+  - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，含完整物理网卡/NVMe/RAID 驱动与 64KB 槽位，默认 **`root` / `linuxinit`**）
   - `SHA256SUMS.txt`：全部产物校验和
 
 > **关于可选依赖 `Npcap`**：第一层二层发现（`IPv6 Link-Local` 多播、`ND/ARP` 邻居表探测、`MAC OUI` 识别以及 `fe80::xxxx%if_index` 免 DHCP 直接 SSH 连接）**无需任何驱动，开箱即用**。仅当你需要在纯陌生网段被动嗅探盲盒设备（`ARP / 802.1Q / LLDP`）或使用自定义 `EtherType 0x88B5` 原始以太网帧二层配 IP 时，才需在 Windows 本机按需安装 `Npcap`。

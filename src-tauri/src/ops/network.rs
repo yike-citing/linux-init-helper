@@ -1,10 +1,316 @@
 use crate::models::{
     DistroFamily, HostProbeInfo, HostnameConfigReq, IpConfigReq, MdnsConfigReq, NetworkManagerKind,
+    NetworkRollbackConfirmRes,
 };
 use crate::ops::shell_util::{sh_quote, validate_hostname, validate_ipv4_cidr_and_gw};
-use crate::ssh::{emit_log, ActiveSshSession};
+use crate::ssh::{
+    emit_log, ActiveSshSession, CancelHandle, RemoteOsFlavor, DEFAULT_EXEC_TIMEOUT_SECS,
+};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+/// 校验 IPv4/CIDR 及可选网关合法性，在标准 `/1../30` 基础上额外支持 RFC 3021 `/31` 点对点链路
+pub fn validate_ipv4_cidr_and_gw_allow_p2p(
+    cidr: &str,
+    gateway: Option<&str>,
+) -> Result<(std::net::Ipv4Addr, u8), String> {
+    let parts: Vec<&str> = cidr.trim().split('/').collect();
+    if parts.len() != 2 {
+        return Err("静态 IP 必须包含掩码前缀长度，例如 192.168.1.88/24".to_string());
+    }
+    let ip: std::net::Ipv4Addr = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的 IPv4 地址: {}", parts[0]))?;
+    let prefix: u8 = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的子网前缀长度: {}", parts[1]))?;
+    if prefix == 31 {
+        if let Some(gw_str) = gateway {
+            let gw_trim = gw_str.trim();
+            if !gw_trim.is_empty() {
+                let gw: std::net::Ipv4Addr = gw_trim
+                    .parse()
+                    .map_err(|_| format!("无效的网关 IPv4 地址: {}", gw_trim))?;
+                let mask: u32 = 0xFFFF_FFFE;
+                if (u32::from(ip) & mask) != (u32::from(gw) & mask) {
+                    return Err(format!(
+                        "网关 {} 与新 IP {} 不在同一 /31 点对点链路内，强行应用会导致断网！请核对网关或掩码。",
+                        gw, ip
+                    ));
+                }
+                if ip == gw {
+                    return Err("主机新 IP 不能与网关地址相同！".to_string());
+                }
+            }
+        }
+        return Ok((ip, prefix));
+    }
+    if !(1..=30).contains(&prefix) {
+        return Err("子网前缀长度需在 1~31 之间（常见局域网为 24，点对点链路支持 /31）".to_string());
+    }
+    validate_ipv4_cidr_and_gw(cidr, gateway)
+}
+
+/// 生成多网卡 Netplan 下从既有 `/etc/netplan/*.yaml` 精确剔除目标网卡（及 VLAN 父接口）配置段的脚本
+/// 彻底防止与新生成的 `/etc/netplan/99-linux-init-{nic}.yaml` 叠写产生双 IP 或默认网关冲突，同时保留其他网卡配置
+fn build_netplan_strip_nic_snippet(nic: &str, parent_nic: Option<&str>) -> String {
+    let mut targets = vec![nic.to_string()];
+    if let Some(p) = parent_nic {
+        if p != nic {
+            targets.push(p.to_string());
+        }
+    }
+    let target_csv = targets.join(",");
+    let own_file = format!("99-linux-init-{}.yaml", nic);
+    format!(
+        r##"rm -f /etc/netplan/{own_file}
+if ls /etc/netplan/*.yaml >/dev/null 2>&1; then
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - {targets_q} {own_q} << 'LINIT_NP_STRIP_PY' || true
+import glob, os, re, sys
+
+targets = set(t.strip() for t in sys.argv[1].split(",") if t.strip())
+own_base = sys.argv[2]
+section_keys = ("ethernets", "vlans", "bonds", "bridges", "wifis", "tunnels")
+
+for path in sorted(glob.glob("/etc/netplan/*.yaml")):
+    if os.path.basename(path) == own_base:
+        continue
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except Exception:
+        continue
+    out = []
+    skip_indent = None
+    for line in lines:
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if skip_indent is not None:
+            if stripped == "" or stripped.startswith("#") or indent > skip_indent:
+                continue
+            skip_indent = None
+        m = re.match(r'^([A-Za-z0-9_.-]+)\s*:(?:\s*(?:#.*)?)$', stripped.rstrip("\r\n"))
+        if m and m.group(1) in targets and indent >= 2:
+            skip_indent = indent
+            continue
+        out.append(line)
+    # 清理移除后变成空块的 section（如 ethernets: 下已无任何接口）
+    cleaned = []
+    i = 0
+    while i < len(out):
+        s = out[i].lstrip(" ")
+        ind = len(out[i]) - len(s)
+        m = re.match(r'^([A-Za-z0-9_.-]+)\s*:(?:\s*(?:#.*)?)$', s.rstrip("\r\n"))
+        if m and m.group(1) in section_keys:
+            j = i + 1
+            has_child = False
+            while j < len(out):
+                sj = out[j].lstrip(" ")
+                indj = len(out[j]) - len(sj)
+                if sj == "" or sj.startswith("#"):
+                    j += 1
+                    continue
+                if indj > ind:
+                    has_child = True
+                break
+            if not has_child:
+                i += 1
+                continue
+        cleaned.append(out[i])
+        i += 1
+    # 若仅剩 network:/version:/renderer: 而无任何有效 section，则删除该空 YAML
+    has_any_section = any(
+        re.match(r'^\s*(ethernets|vlans|bonds|bridges|wifis|tunnels)\s*:', ln)
+        for ln in cleaned
+    )
+    if not has_any_section:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    elif cleaned != lines:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(cleaned)
+LINIT_NP_STRIP_PY
+  else
+    for NPF in /etc/netplan/*.yaml; do
+      [ -f "$NPF" ] || continue
+      [ "$(basename "$NPF")" = {own_q} ] && continue
+      awk -v tlist={targets_q} '
+        BEGIN {{ n = split(tlist, arr, ","); for (i=1; i<=n; i++) tgt[arr[i]] = 1; skipping = 0; skip_ind = 0 }}
+        {{
+          match($0, /^[ ]*/); ind = RLENGTH; s = substr($0, ind + 1)
+          if (skipping) {{
+            if (s == "" || substr(s, 1, 1) == "#" || ind > skip_ind) next
+            skipping = 0
+          }}
+          key = s; sub(/:.*/, "", key); gsub(/[ \t]+$/, "", key)
+          if (ind >= 2 && (s ~ /^[A-Za-z0-9_.-]+[ ]*:[ ]*(#.*)?$/) && (key in tgt)) {{
+            skipping = 1; skip_ind = ind; next
+          }}
+          print
+        }}
+      ' "$NPF" > "${{NPF}}.strip.tmp" && mv -f "${{NPF}}.strip.tmp" "$NPF" || rm -f "${{NPF}}.strip.tmp"
+    done
+  fi
+fi"##,
+        own_file = own_file,
+        targets_q = sh_quote(&target_csv),
+        own_q = sh_quote(&own_file)
+    )
+}
+
+/// 校验 NetworkManager 连接名合法性（[Run-P0-6]）：拒绝前导 `-`、控制字符与 Shell 元字符，放行空格/连字符/点/下划线等常见连接名
+pub fn validate_connection_name(raw: &str) -> Result<String, String> {
+    if raw.contains(['\n', '\r', '\0']) {
+        return Err(format!(
+            "安全拦截：NetworkManager 连接名称禁止包含换行或空字节: '{}'",
+            raw
+        ));
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if s.len() > 128 {
+        return Err("NetworkManager 连接名称长度不能超过 128 个字符".to_string());
+    }
+    if s.starts_with('-') {
+        return Err(format!(
+            "安全拦截：NetworkManager 连接名称禁止以 '-' 开头（防参数选项注入）: '{}'",
+            raw
+        ));
+    }
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\n'
+                    | '\r'
+                    | '\0'
+            )
+    }) {
+        return Err(format!(
+            "安全拦截：NetworkManager 连接名称包含非法控制字符或 Shell 元字符: '{}'",
+            raw
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// 生成跨发行版（含 `sudo Defaults use_pty` 与无 `nohup` 的 BusyBox/OpenWrt）脱离控制终端的后台启动片段：
+/// 优先 `setsid` → 回退 `nohup` → 回退 `(trap '' HUP; ...)`，并强制重定向 `</dev/null >/dev/null 2>&1 &`
+fn emit_detached_bg_cmd(cmd_expr: &str, pid_file: Option<&str>) -> String {
+    let mut out = format!(
+        "if command -v setsid >/dev/null 2>&1; then\n  setsid {cmd} </dev/null >/dev/null 2>&1 &\nelif command -v nohup >/dev/null 2>&1; then\n  nohup {cmd} </dev/null >/dev/null 2>&1 &\nelse\n  (trap '' HUP; {cmd}) </dev/null >/dev/null 2>&1 &\nfi",
+        cmd = cmd_expr
+    );
+    if let Some(pf) = pid_file {
+        out.push_str(&format!("\necho $! > {}", pf));
+    }
+    out
+}
+
+/// POSIX 单引号安全写入 runtime.env 辅助函数片段，杜绝 `. runtime.env` 时的变量/命令注入
+const POSIX_ENV_KV_HELPER: &str = "_linit_env_kv() {\n  _v=$(printf '%s' \"$2\" | sed \"s/'/'\\\\\\\\''/g\")\n  printf \"%s='%s'\\n\" \"$1\" \"$_v\"\n}";
+
+/// 生成 60s 死人开关（Two-Phase Commit）前置环境清理与目录初始化片段
+fn emit_net_rollback_pre_init(lines: &mut Vec<String>, snapshot_cmds: &str) {
+    lines.push(format!(
+        r#"if [ -f /run/linux-init-net-watchdog.pid ]; then
+  OLD_WD=$(cat /run/linux-init-net-watchdog.pid 2>/dev/null || true)
+  [ -n "$OLD_WD" ] && kill "$OLD_WD" 2>/dev/null || true
+  rm -f /run/linux-init-net-watchdog.pid
+fi
+rm -f /run/linux-init-confirm.ok
+rm -rf /run/linux-init-net-bak
+mkdir -p /run/linux-init-net-bak
+{snapshot_cmds}"#,
+        snapshot_cmds = snapshot_cmds
+    ));
+}
+
+/// 生成应用新网络配置并可选挂载 60s 死人开关回滚看门狗的尾部片段（使用 heredoc 避免干扰既有 base64 断言）
+fn emit_net_apply_or_watchdog(
+    lines: &mut Vec<String>,
+    rollback_timeout_secs: u32,
+    apply_cmd: &str,
+    restore_cmd: &str,
+    runtime_env_write: Option<&str>,
+    banner_msg: &str,
+) {
+    if rollback_timeout_secs > 0 {
+        if let Some(env_cmd) = runtime_env_write {
+            lines.push(POSIX_ENV_KV_HELPER.to_string());
+            lines.push(env_cmd.to_string());
+        }
+        let bg_launch = emit_detached_bg_cmd(
+            "sh /tmp/linux-init-net-watchdog.sh",
+            Some("/run/linux-init-net-watchdog.pid"),
+        );
+        lines.push(format!(
+            r#"cat << 'LINIT_NET_WD_EOF' > /tmp/linux-init-net-watchdog.sh
+#!/bin/sh
+echo $$ > /run/linux-init-net-watchdog.pid
+[ -f /run/linux-init-net-bak/runtime.env ] && . /run/linux-init-net-bak/runtime.env
+sleep 1
+{apply_cmd}
+CONFIRMED=0
+ELAPSED=0
+while [ "$ELAPSED" -lt {secs} ]; do
+  if [ -f /run/linux-init-confirm.ok ]; then
+    CONFIRMED=1
+    break
+  fi
+  sleep 1
+  ELAPSED=$((ELAPSED + 1))
+done
+if [ "$CONFIRMED" = "1" ]; then
+  rm -rf /run/linux-init-net-bak /run/linux-init-net-watchdog.pid /tmp/linux-init-net-watchdog.sh
+else
+  {restore_cmd}
+  logger -t linux-init-net-watchdog "Unconfirmed after {secs}s, rolled back network config" 2>/dev/null || true
+  rm -rf /run/linux-init-net-bak /run/linux-init-net-watchdog.pid /tmp/linux-init-net-watchdog.sh
+fi
+LINIT_NET_WD_EOF
+chmod 700 /tmp/linux-init-net-watchdog.sh
+{bg_launch}
+echo {msg_q}"#,
+            apply_cmd = apply_cmd,
+            secs = rollback_timeout_secs,
+            restore_cmd = restore_cmd,
+            bg_launch = bg_launch,
+            msg_q = sh_quote(&format!(
+                "{}（已启动 {}s 死人开关回滚看门狗：等待 /run/linux-init-confirm.ok，超时未确认将自动回滚原网络配置）",
+                banner_msg, rollback_timeout_secs
+            ))
+        ));
+    } else {
+        let apply_cmd_q = sh_quote(&format!("sleep 1 && ({})", apply_cmd));
+        let bg_launch = emit_detached_bg_cmd(&format!("sh -c {}", apply_cmd_q), None);
+        lines.push(format!(
+            "echo {msg_q}\n{bg_launch}",
+            msg_q = sh_quote(banner_msg),
+            bg_launch = bg_launch
+        ));
+    }
+}
 
 /// 生成修改网卡静态 IP / DHCP 的脚本（含前置语法校验与后台平滑延迟应用，确保当前 SSH 请求先正常返回回执）
 pub fn build_ip_config_script(
@@ -36,6 +342,11 @@ pub fn build_ip_config_script_full(
             return Err(format!("802.1Q VLAN ID 必须在 1 ~ 4094 之间（当前值: {}）", vid));
         }
     }
+
+    let validated_conn_name = match req.connection_name.as_deref() {
+        Some(cn) => validate_connection_name(cn)?,
+        None => String::new(),
+    };
 
     let raw_nic = req.nic_name.trim();
     let base_nic_raw = if raw_nic.is_empty() || raw_nic == "auto" {
@@ -88,10 +399,16 @@ pub fn build_ip_config_script_full(
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
-        let (ip, prefix) = validate_ipv4_cidr_and_gw(cidr, gw_clean)?;
+        let (ip, prefix) = validate_ipv4_cidr_and_gw_allow_p2p(cidr, gw_clean)?;
         (ip.to_string(), prefix, format!("{}/{}", ip, prefix), gw_clean.map(|s| s.to_string()))
     } else {
         (String::new(), 24, String::new(), None)
+    };
+
+    let rb_secs = if chroot_offline {
+        0
+    } else {
+        req.rollback_timeout_secs
     };
 
     let dns_clean: Vec<String> = req
@@ -184,9 +501,14 @@ chmod 600 /etc/NetworkManager/system-connections/{cn}.nmconnection",
                         cn = conn_name
                     ));
                 } else {
+                    if rb_secs > 0 {
+                        emit_net_rollback_pre_init(&mut lines, "true");
+                    }
                     lines.push(format!(
                         "CONN_NAME={cn_q}\n\
-if ! nmcli connection show \"$CONN_NAME\" >/dev/null 2>&1; then\n\
+NM_PREEXIST=1\n\
+if ! nmcli connection show id \"$CONN_NAME\" >/dev/null 2>&1; then\n\
+  NM_PREEXIST=0\n\
   nmcli connection add type vlan con-name \"$CONN_NAME\" ifname {ifn_q} dev {parent_q} id {vid}\n\
 fi",
                         cn_q = sh_quote(&conn_name),
@@ -194,39 +516,66 @@ fi",
                         parent_q = sh_quote(parent_nic),
                         vid = vid
                     ));
+                    if rb_secs > 0 {
+                        lines.push(
+                            "NM_OLD_METHOD=$(nmcli -g ipv4.method connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || echo auto)\n\
+NM_OLD_ADDRS=$(nmcli -g ipv4.addresses connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || true)\n\
+NM_OLD_GW=$(nmcli -g ipv4.gateway connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || true)\n\
+NM_OLD_DNS=$(nmcli -g ipv4.dns connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 | tr ',' ' ' || true)\n\
+NM_OLD_IGN_DNS=$(nmcli -g ipv4.ignore-auto-dns connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || echo no)"
+                                .to_string(),
+                        );
+                    }
                     if is_static {
                         let gw_arg = gw_opt.as_deref().unwrap_or("");
                         let dns_joined = dns_clean.join(" ");
                         lines.push(format!(
-                            "nmcli connection modify \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
+                            "nmcli connection modify id \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
                             cidr = sh_quote(&cidr_str)
                         ));
                         if !gw_arg.is_empty() {
                             lines.push(format!(
-                                "nmcli connection modify \"$CONN_NAME\" ipv4.gateway {gw}",
+                                "nmcli connection modify id \"$CONN_NAME\" ipv4.gateway {gw}",
                                 gw = sh_quote(gw_arg)
                             ));
                         } else {
-                            lines.push("nmcli connection modify \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
+                            lines.push("nmcli connection modify id \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
                         }
                         if !dns_joined.is_empty() {
                             lines.push(format!(
-                                "nmcli connection modify \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
+                                "nmcli connection modify id \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
                                 dns = sh_quote(&dns_joined)
                             ));
                         }
                     } else {
-                        let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
+                        let mut nm_cmd = "nmcli connection modify id \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
                         if let Some(eh) = eff_dhcp_host {
                             nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
                         }
                         lines.push(nm_cmd);
                     }
-                    lines.push(
-                        "echo \"NetworkManager VLAN 连接 [$CONN_NAME] 已配置，将在 1 秒后异步启用...\"\n\
-nohup sh -c \"sleep 1 && nmcli connection up \\\"$CONN_NAME\\\"\" >/dev/null 2>&1 &"
-                            .to_string(),
-                    );
+                    if rb_secs > 0 {
+                        let env_write = "{\n  _linit_env_kv CONN_NAME \"$CONN_NAME\"\n  _linit_env_kv NM_PREEXIST \"$NM_PREEXIST\"\n  _linit_env_kv NM_OLD_METHOD \"$NM_OLD_METHOD\"\n  _linit_env_kv NM_OLD_ADDRS \"$NM_OLD_ADDRS\"\n  _linit_env_kv NM_OLD_GW \"$NM_OLD_GW\"\n  _linit_env_kv NM_OLD_DNS \"$NM_OLD_DNS\"\n  _linit_env_kv NM_OLD_IGN_DNS \"$NM_OLD_IGN_DNS\"\n} > /run/linux-init-net-bak/runtime.env";
+                        // [Run-P1-4] 仅删除新建的 VLAN 连接或还原当前连接属性，绝不清空 /etc/NetworkManager/system-connections/*！
+                        let restore_nm_vlan = "if [ \"$NM_PREEXIST\" = \"0\" ]; then\n  nmcli connection delete id \"$CONN_NAME\" >/dev/null 2>&1 || true\nelse\n  if [ \"$NM_OLD_METHOD\" = \"manual\" ] && [ -n \"$NM_OLD_ADDRS\" ]; then\n    nmcli connection modify id \"$CONN_NAME\" ipv4.method manual ipv4.addresses \"$NM_OLD_ADDRS\" ipv4.gateway \"$NM_OLD_GW\" ipv4.dns \"$NM_OLD_DNS\" ipv4.ignore-auto-dns \"${NM_OLD_IGN_DNS:-no}\" >/dev/null 2>&1 || true\n  else\n    nmcli connection modify id \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no >/dev/null 2>&1 || true\n  fi\n  nmcli connection up id \"$CONN_NAME\" >/dev/null 2>&1 || true\nfi";
+                        emit_net_apply_or_watchdog(
+                            &mut lines,
+                            rb_secs,
+                            "nmcli connection up id \"$CONN_NAME\" >/dev/null 2>&1 || true",
+                            restore_nm_vlan,
+                            Some(env_write),
+                            &format!("NetworkManager VLAN 连接 [{}] 已配置，将在 1 秒后异步启用...", conn_name),
+                        );
+                    } else {
+                        let bg_nm = emit_detached_bg_cmd(
+                            "sh -c 'sleep 1 && nmcli connection up id \"$1\"' _ \"$CONN_NAME\"",
+                            None,
+                        );
+                        lines.push(format!(
+                            "echo \"NetworkManager VLAN 连接 [$CONN_NAME] 已配置，将在 1 秒后异步启用...\"\n{}",
+                            bg_nm
+                        ));
+                    }
                 }
             } else if chroot_offline {
                 let conn_name = format!("ethernet-{}", nic);
@@ -262,14 +611,13 @@ chmod 600 /etc/NetworkManager/system-connections/{cn}.nmconnection",
                 ));
             } else {
                 let nic_q = sh_quote(nic);
-                let hint_conn = req
-                    .connection_name
-                    .as_deref()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("");
+                let hint_conn = validated_conn_name.as_str();
+                if rb_secs > 0 {
+                    emit_net_rollback_pre_init(&mut lines, "true");
+                }
                 lines.push(format!(
                     "CONN_NAME={hc}\n\
+NM_PREEXIST=1\n\
 if [ -z \"$CONN_NAME\" ]; then\n\
   CONN_NAME=$(nmcli -g GENERAL.CONNECTION device show {nic} 2>/dev/null | head -n1)\n\
 fi\n\
@@ -277,6 +625,7 @@ if [ -z \"$CONN_NAME\" ]; then\n\
   CONN_NAME=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null | awk -F: -v d={nic} '$2==d {{print $1; exit}}')\n\
 fi\n\
 if [ -z \"$CONN_NAME\" ]; then\n\
+  NM_PREEXIST=0\n\
   CONN_NAME=\"ethernet-{nic_raw}\"\n\
   nmcli connection add type ethernet ifname {nic} con-name \"$CONN_NAME\"\n\
 fi",
@@ -285,40 +634,67 @@ fi",
                     nic_raw = nic
                 ));
 
+                if rb_secs > 0 {
+                    lines.push(
+                        "NM_OLD_METHOD=$(nmcli -g ipv4.method connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || echo auto)\n\
+NM_OLD_ADDRS=$(nmcli -g ipv4.addresses connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || true)\n\
+NM_OLD_GW=$(nmcli -g ipv4.gateway connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || true)\n\
+NM_OLD_DNS=$(nmcli -g ipv4.dns connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 | tr ',' ' ' || true)\n\
+NM_OLD_IGN_DNS=$(nmcli -g ipv4.ignore-auto-dns connection show id \"$CONN_NAME\" 2>/dev/null | head -n1 || echo no)"
+                            .to_string(),
+                    );
+                }
+
                 if is_static {
                     let gw_arg = gw_opt.as_deref().unwrap_or("");
                     let dns_joined = dns_clean.join(" ");
                     lines.push(format!(
-                        "nmcli connection modify \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
+                        "nmcli connection modify id \"$CONN_NAME\" ipv4.addresses {cidr} ipv4.method manual connection.autoconnect yes",
                         cidr = sh_quote(&cidr_str)
                     ));
                     if !gw_arg.is_empty() {
                         lines.push(format!(
-                            "nmcli connection modify \"$CONN_NAME\" ipv4.gateway {gw}",
+                            "nmcli connection modify id \"$CONN_NAME\" ipv4.gateway {gw}",
                             gw = sh_quote(gw_arg)
                         ));
                     } else {
-                        lines.push("nmcli connection modify \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
+                        lines.push("nmcli connection modify id \"$CONN_NAME\" ipv4.gateway \"\"".to_string());
                     }
                     if !dns_joined.is_empty() {
                         lines.push(format!(
-                            "nmcli connection modify \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
+                            "nmcli connection modify id \"$CONN_NAME\" ipv4.dns {dns} ipv4.ignore-auto-dns yes",
                             dns = sh_quote(&dns_joined)
                         ));
                     }
                 } else {
-                    let mut nm_cmd = "nmcli connection modify \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
+                    let mut nm_cmd = "nmcli connection modify id \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no ipv4.dhcp-send-hostname yes connection.autoconnect yes".to_string();
                     if let Some(eh) = eff_dhcp_host {
                         nm_cmd.push_str(&format!(" ipv4.dhcp-hostname {}", sh_quote(eh)));
                     }
                     lines.push(nm_cmd);
                 }
 
-                lines.push(
-                    "echo \"NetworkManager 配置已写入连接 [$CONN_NAME]，将在 1 秒后异步切换网络...\"\n\
-nohup sh -c \"sleep 1 && nmcli connection up \\\"$CONN_NAME\\\"\" >/dev/null 2>&1 &"
-                        .to_string(),
-                );
+                if rb_secs > 0 {
+                    let env_write = "{\n  _linit_env_kv CONN_NAME \"$CONN_NAME\"\n  _linit_env_kv NM_PREEXIST \"$NM_PREEXIST\"\n  _linit_env_kv NM_OLD_METHOD \"$NM_OLD_METHOD\"\n  _linit_env_kv NM_OLD_ADDRS \"$NM_OLD_ADDRS\"\n  _linit_env_kv NM_OLD_GW \"$NM_OLD_GW\"\n  _linit_env_kv NM_OLD_DNS \"$NM_OLD_DNS\"\n  _linit_env_kv NM_OLD_IGN_DNS \"$NM_OLD_IGN_DNS\"\n} > /run/linux-init-net-bak/runtime.env";
+                    let restore_nm = "if [ \"$NM_PREEXIST\" = \"0\" ]; then\n  nmcli connection delete id \"$CONN_NAME\" >/dev/null 2>&1 || true\nelse\n  if [ \"$NM_OLD_METHOD\" = \"manual\" ] && [ -n \"$NM_OLD_ADDRS\" ]; then\n    nmcli connection modify id \"$CONN_NAME\" ipv4.method manual ipv4.addresses \"$NM_OLD_ADDRS\" ipv4.gateway \"$NM_OLD_GW\" ipv4.dns \"$NM_OLD_DNS\" ipv4.ignore-auto-dns \"${NM_OLD_IGN_DNS:-no}\" >/dev/null 2>&1 || true\n  else\n    nmcli connection modify id \"$CONN_NAME\" ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.ignore-auto-dns no >/dev/null 2>&1 || true\n  fi\n  nmcli connection up id \"$CONN_NAME\" >/dev/null 2>&1 || true\nfi";
+                    emit_net_apply_or_watchdog(
+                        &mut lines,
+                        rb_secs,
+                        "nmcli connection up id \"$CONN_NAME\" >/dev/null 2>&1 || true",
+                        restore_nm,
+                        Some(env_write),
+                        "NetworkManager 配置已写入，将在 1 秒后异步切换网络...",
+                    );
+                } else {
+                    let bg_nm = emit_detached_bg_cmd(
+                        "sh -c 'sleep 1 && nmcli connection up id \"$1\"' _ \"$CONN_NAME\"",
+                        None,
+                    );
+                    lines.push(format!(
+                        "echo \"NetworkManager 配置已写入连接 [$CONN_NAME]，将在 1 秒后异步切换网络...\"\n{}",
+                        bg_nm
+                    ));
+                }
             }
         }
 
@@ -417,13 +793,28 @@ cp -a /etc/netplan/*.yaml /etc/netplan/initbackup_last/ 2>/dev/null || true"
             };
 
             let b64 = B64.encode(yaml.as_bytes());
-            // 注意：Netplan 会合并 /etc/netplan/*.yaml！若单网卡机器直接替换原 yaml（已备份至 initbackup_orig），可彻底杜绝旧静态 IP 与新 IP 叠加变成双 IP！
+            // 注意：Netplan 会合并 /etc/netplan/*.yaml！
+            // - 单网卡机器直接替换原 yaml（已备份至 initbackup_orig）；
+            // - 多网卡机器精确从既有 *.yaml 剔除目标网卡（及 VLAN 父接口）配置段，彻底杜绝叠写双 IP 与路由冲突！
             let single_nic = probe.nics.len() <= 1 || chroot_offline;
             let clean_old = if single_nic {
-                "rm -f /etc/netplan/*.yaml\n"
+                "rm -f /etc/netplan/*.yaml\n".to_string()
             } else {
-                "rm -f /etc/netplan/99-linux-init-*.yaml\n"
+                format!(
+                    "{}\n",
+                    build_netplan_strip_nic_snippet(
+                        nic,
+                        if vlan_id.is_some() { Some(parent_nic) } else { None }
+                    )
+                )
             };
+
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "mkdir -p /run/linux-init-net-bak/netplan\ncp -a /etc/netplan/*.yaml /run/linux-init-net-bak/netplan/ 2>/dev/null || true",
+                );
+            }
 
             if chroot_offline {
                 lines.push(format!(
@@ -443,17 +834,29 @@ if ! netplan generate; then\n\
   rm -f /etc/netplan/*.yaml\n\
   cp -a /etc/netplan/initbackup_last/*.yaml /etc/netplan/\n\
   exit 1\n\
-fi\n\
-echo 'Netplan 配置语法预检通过，将在 1 秒后异步应用新网络配置...'\n\
-nohup sh -c 'sleep 1 && netplan apply' >/dev/null 2>&1 &",
+fi",
                     clean = clean_old,
                     b64 = b64,
                     nic = nic
                 ));
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    "netplan apply",
+                    "rm -f /etc/netplan/*.yaml && cp -a /run/linux-init-net-bak/netplan/*.yaml /etc/netplan/ 2>/dev/null && chmod 600 /etc/netplan/*.yaml 2>/dev/null; netplan apply >/dev/null 2>&1 || true",
+                    None,
+                    "Netplan 配置语法预检通过，将在 1 秒后异步应用新网络配置...",
+                );
             }
         }
 
         NetworkManagerKind::Dhcpcd => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "[ -f /etc/dhcpcd.conf ] && cp -a /etc/dhcpcd.conf /run/linux-init-net-bak/dhcpcd.conf || true",
+                );
+            }
             lines.push(
                 "[ ! -f /etc/dhcpcd.conf.initbackup.orig ] && cp -a /etc/dhcpcd.conf /etc/dhcpcd.conf.initbackup.orig || true\n\
 sed -i '/# >>> LinuxInitTool >>>/,/# <<< LinuxInitTool <<</d' /etc/dhcpcd.conf"
@@ -488,13 +891,29 @@ fi"
                         .to_string(),
                 );
             }
-            lines.push(
-                "echo 'dhcpcd 配置已更新，1 秒后异步重启网络服务...'\nnohup sh -c 'sleep 1 && (systemctl restart dhcpcd || rc-service dhcpcd restart || service dhcpcd restart || /etc/init.d/dhcpcd restart)' >/dev/null 2>&1 &"
-                    .to_string(),
-            );
+            if !chroot_offline {
+                let reload = "systemctl restart dhcpcd || rc-service dhcpcd restart || service dhcpcd restart || /etc/init.d/dhcpcd restart";
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    reload,
+                    &format!(
+                        "[ -f /run/linux-init-net-bak/dhcpcd.conf ] && cp -a /run/linux-init-net-bak/dhcpcd.conf /etc/dhcpcd.conf; ({}) >/dev/null 2>&1 || true",
+                        reload
+                    ),
+                    None,
+                    "dhcpcd 配置已更新，1 秒后异步重启网络服务...",
+                );
+            }
         }
 
         NetworkManagerKind::Ifcfg => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "mkdir -p /run/linux-init-net-bak/ifcfg\ncp -a /etc/sysconfig/network-scripts/ifcfg-* /run/linux-init-net-bak/ifcfg/ 2>/dev/null || true",
+                );
+            }
             if let Some(vid) = vlan_id {
                 let parent_cfg = format!("/etc/sysconfig/network-scripts/ifcfg-{}", parent_nic);
                 let p_body = format!(
@@ -573,15 +992,28 @@ printf '%s' '{b64}' | base64 -d > {f}",
                 ));
             }
             if !chroot_offline {
-                lines.push(
-                    "echo 'ifcfg 网络脚本已写入，1 秒后异步重启 network 服务...'\n\
-nohup sh -c 'sleep 1 && (systemctl restart network || service network restart || /etc/init.d/network restart || nmcli connection reload)' >/dev/null 2>&1 &"
-                        .to_string(),
+                let reload = "systemctl restart network || service network restart || /etc/init.d/network restart || nmcli connection reload";
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    reload,
+                    &format!(
+                        "rm -f /etc/sysconfig/network-scripts/ifcfg-* && cp -a /run/linux-init-net-bak/ifcfg/ifcfg-* /etc/sysconfig/network-scripts/ 2>/dev/null || true; ({}) >/dev/null 2>&1 || true",
+                        reload
+                    ),
+                    None,
+                    "ifcfg 网络脚本已写入，1 秒后异步重启 network 服务...",
                 );
             }
         }
 
         NetworkManagerKind::SystemdNetworkd => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "mkdir -p /run/linux-init-net-bak/networkd\ncp -a /etc/systemd/network/* /run/linux-init-net-bak/networkd/ 2>/dev/null || true\n[ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ] && cp -a /etc/resolv.conf /run/linux-init-net-bak/resolv.conf || true",
+                );
+            }
             lines.push(
                 "mkdir -p /etc/systemd/network\n\
 if [ ! -d /etc/systemd/network/initbackup_orig ] && ls /etc/systemd/network/*.network >/dev/null 2>&1; then\n\
@@ -648,15 +1080,24 @@ fi",
                 ));
             }
             if !chroot_offline {
-                lines.push(
-                    "echo 'systemd-networkd 配置已写入，1 秒后异步重启网络服务...'\n\
-nohup sh -c 'sleep 1 && systemctl restart systemd-networkd' >/dev/null 2>&1 &"
-                        .to_string(),
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    "systemctl restart systemd-networkd",
+                    "rm -f /etc/systemd/network/10-linux-init-*.network /etc/systemd/network/10-linux-init-*.netdev && cp -a /run/linux-init-net-bak/networkd/* /etc/systemd/network/ 2>/dev/null || true; [ -f /run/linux-init-net-bak/resolv.conf ] && cp -a /run/linux-init-net-bak/resolv.conf /etc/resolv.conf || true; systemctl restart systemd-networkd >/dev/null 2>&1 || true",
+                    None,
+                    "systemd-networkd 配置已写入，1 秒后异步重启网络服务...",
                 );
             }
         }
 
         NetworkManagerKind::Uci => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "[ -f /etc/config/network ] && cp -a /etc/config/network /run/linux-init-net-bak/uci_network || true",
+                );
+            }
             lines.push(
                 "[ -f /etc/config/network ] && [ ! -f /etc/config/network.initbackup.orig ] && cp -a /etc/config/network /etc/config/network.initbackup.orig || true"
                     .to_string(),
@@ -700,19 +1141,26 @@ uci delete network.lan.gateway 2>/dev/null || true"
                     sh_quote(&format!("{}.{}", parent_nic, vid))
                 ));
             }
+            lines.push("uci commit network".to_string());
             if !chroot_offline {
-                lines.push(
-                    "uci commit network\n\
-echo 'OpenWrt UCI 网络配置已提交，1 秒后异步重载网络...'\n\
-nohup sh -c 'sleep 1 && /etc/init.d/network reload' >/dev/null 2>&1 &"
-                        .to_string(),
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    "/etc/init.d/network reload",
+                    "[ -f /run/linux-init-net-bak/uci_network ] && cp -a /run/linux-init-net-bak/uci_network /etc/config/network && /etc/init.d/network reload >/dev/null 2>&1 || true",
+                    None,
+                    "OpenWrt UCI 网络配置已提交，1 秒后异步重载网络...",
                 );
-            } else {
-                lines.push("uci commit network".to_string());
             }
         }
 
         NetworkManagerKind::Wicked => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "mkdir -p /run/linux-init-net-bak/wicked\ncp -a /etc/sysconfig/network/ifcfg-* /etc/sysconfig/network/ifroute-* /etc/sysconfig/network/config /run/linux-init-net-bak/wicked/ 2>/dev/null || true",
+                );
+            }
             let mut ifcfg = if let Some(vid) = vlan_id {
                 format!(
                     "# Generated by LinuxInitTool\nSTARTMODE='auto'\nNAME='{nic}'\nETHERDEVICE='{parent}'\nVLAN_ID='{vid}'\n",
@@ -764,17 +1212,31 @@ fi",
                 "[ -f {f} ] && [ ! -f {f}.initbackup.orig ] && cp -a {f} {f}.initbackup.orig || true\n\
 printf '%s' '{b64}' | base64 -d > {f}\n\
 {rcmd}\n\
-{dcmd}\n\
-echo 'SUSE wicked 网络配置已写入，1 秒后异步执行 wicked ifreload...'\n\
-nohup sh -c 'sleep 1 && wicked ifreload all' >/dev/null 2>&1 &",
+{dcmd}",
                 f = sh_quote(&ifcfg_path),
                 b64 = ifcfg_b64,
                 rcmd = route_cmd,
                 dcmd = dns_cmd
             ));
+            if !chroot_offline {
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    "wicked ifreload all",
+                    "cp -a /run/linux-init-net-bak/wicked/* /etc/sysconfig/network/ 2>/dev/null || true; netconfig update -f >/dev/null 2>&1 || true; wicked ifreload all >/dev/null 2>&1 || true",
+                    None,
+                    "SUSE wicked 网络配置已写入，1 秒后异步执行 wicked ifreload...",
+                );
+            }
         }
 
         NetworkManagerKind::Netifrc => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "[ -f /etc/conf.d/net ] && cp -a /etc/conf.d/net /run/linux-init-net-bak/netifrc_net || true",
+                );
+            }
             let mut body = format!("# Managed by LinuxInitTool ({nic})\n", nic = nic);
             if is_static {
                 body.push_str(&format!("config_{nic}=\"{cidr}\"\n", nic = nic, cidr = cidr_str));
@@ -800,17 +1262,42 @@ nohup sh -c 'sleep 1 && wicked ifreload all' >/dev/null 2>&1 &",
 sed -i -E '/^(config|routes|dns_servers|dhcpcd|udhcpc_opts)_{nic}=/d' /etc/conf.d/net 2>/dev/null || true\n\
 printf '\\n%s\\n' \"$(printf '%s' '{b64}' | base64 -d)\" >> /etc/conf.d/net\n\
 ln -sf /etc/init.d/net.lo /etc/init.d/net.{nic} 2>/dev/null || true\n\
-rc-update add net.{nic} default >/dev/null 2>&1 || true\n\
-echo 'Gentoo netifrc 配置已更新，1 秒后异步重启网卡服务...'\n\
-nohup sh -c 'sleep 1 && rc-service net.{nic} restart' >/dev/null 2>&1 &",
+rc-update add net.{nic} default >/dev/null 2>&1 || true",
                 nic = nic,
                 b64 = b64
             ));
+            if !chroot_offline {
+                let apply = format!("rc-service net.{} restart", nic);
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    &apply,
+                    &format!(
+                        "[ -f /run/linux-init-net-bak/netifrc_net ] && cp -a /run/linux-init-net-bak/netifrc_net /etc/conf.d/net; {} >/dev/null 2>&1 || true",
+                        apply
+                    ),
+                    None,
+                    "Gentoo netifrc 配置已更新，1 秒后异步重启网卡服务...",
+                );
+            }
         }
 
         NetworkManagerKind::Netctl => {
             let prof_name = format!("linux-init-{}", nic);
             let prof_path = format!("/etc/netctl/{}", prof_name);
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    &format!(
+                        "mkdir -p /run/linux-init-net-bak/netctl\n\
+cp -a /etc/netctl/* /run/linux-init-net-bak/netctl/ 2>/dev/null || true\n\
+NETCTL_PREEXIST=0\n\
+[ -f {pp} ] && NETCTL_PREEXIST=1 || true\n\
+NETCTL_OLD_PROFILES=$(netctl list 2>/dev/null | sed -n 's/^\\* //p' | tr '\\n' ' ' || true)",
+                        pp = sh_quote(&prof_path)
+                    ),
+                );
+            }
             let mut body = format!(
                 "Description='Generated by LinuxInitTool'\nInterface={nic}\nConnection=ethernet\n",
                 nic = nic
@@ -831,16 +1318,50 @@ nohup sh -c 'sleep 1 && rc-service net.{nic} restart' >/dev/null 2>&1 &",
             lines.push(format!(
                 "printf '%s' '{b64}' | base64 -d > {pp}\n\
 chmod 600 {pp}\n\
-netctl enable {pn} >/dev/null 2>&1 || netctl reenable {pn} >/dev/null 2>&1 || true\n\
-echo 'Arch netctl 配置已更新，1 秒后异步重启...'\n\
-nohup sh -c 'sleep 1 && netctl restart {pn}' >/dev/null 2>&1 &",
+netctl enable {pn} >/dev/null 2>&1 || netctl reenable {pn} >/dev/null 2>&1 || true",
                 b64 = b64,
                 pp = sh_quote(&prof_path),
                 pn = sh_quote(&prof_name)
             ));
+            if !chroot_offline {
+                let apply = format!("netctl restart {}", sh_quote(&prof_name));
+                let env_write = "{\n  _linit_env_kv NETCTL_PREEXIST \"$NETCTL_PREEXIST\"\n  _linit_env_kv NETCTL_OLD_PROFILES \"$NETCTL_OLD_PROFILES\"\n} > /run/linux-init-net-bak/runtime.env";
+                // [Run-P1-4] 回滚时删除新创建的故障 profile 并恢复启动原有旧 profile
+                let restore_netctl = format!(
+                    "netctl stop {pn} >/dev/null 2>&1 || true\n\
+if [ \"$NETCTL_PREEXIST\" = \"0\" ]; then\n\
+  netctl disable {pn} >/dev/null 2>&1 || true\n\
+  rm -f {pp}\n\
+fi\n\
+cp -a /run/linux-init-net-bak/netctl/* /etc/netctl/ 2>/dev/null || true\n\
+if [ -n \"$NETCTL_OLD_PROFILES\" ]; then\n\
+  for _op in $NETCTL_OLD_PROFILES; do\n\
+    netctl start \"$_op\" >/dev/null 2>&1 || netctl restart \"$_op\" >/dev/null 2>&1 || true\n\
+  done\n\
+elif [ \"$NETCTL_PREEXIST\" = \"1\" ]; then\n\
+  netctl restart {pn} >/dev/null 2>&1 || true\n\
+fi",
+                    pn = sh_quote(&prof_name),
+                    pp = sh_quote(&prof_path)
+                );
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    &apply,
+                    &restore_netctl,
+                    Some(env_write),
+                    "Arch netctl 配置已更新，1 秒后异步重启...",
+                );
+            }
         }
 
         NetworkManagerKind::RcInet1 => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "[ -f /etc/rc.d/rc.inet1.conf ] && cp -a /etc/rc.d/rc.inet1.conf /run/linux-init-net-bak/rc.inet1.conf || true",
+                );
+            }
             let prefix_to_netmask = |p: u8| -> String {
                 let m: u32 = if p == 0 { 0 } else { !0u32 << (32 - p) };
                 std::net::Ipv4Addr::from(m).to_string()
@@ -867,16 +1388,33 @@ nohup sh -c 'sleep 1 && netctl restart {pn}' >/dev/null 2>&1 &",
             lines.push(format!(
                 "[ -f /etc/rc.d/rc.inet1.conf ] && [ ! -f /etc/rc.d/rc.inet1.conf.initbackup.orig ] && cp -a /etc/rc.d/rc.inet1.conf /etc/rc.d/rc.inet1.conf.initbackup.orig || true\n\
 sed -i '/# >>> LinuxInitTool >>>/,/# <<< LinuxInitTool <<</d' /etc/rc.d/rc.inet1.conf\n\
-printf '\\n%s\\n' \"$(printf '%s' '{b64}' | base64 -d)\" >> /etc/rc.d/rc.inet1.conf\n\
-echo 'Slackware rc.inet1.conf 已更新，1 秒后异步重启网络...'\n\
-nohup sh -c 'sleep 1 && /etc/rc.d/rc.inet1 restart' >/dev/null 2>&1 &",
+printf '\\n%s\\n' \"$(printf '%s' '{b64}' | base64 -d)\" >> /etc/rc.d/rc.inet1.conf",
                 b64 = b64
             ));
+            if !chroot_offline {
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    "/etc/rc.d/rc.inet1 restart",
+                    "[ -f /run/linux-init-net-bak/rc.inet1.conf ] && cp -a /run/linux-init-net-bak/rc.inet1.conf /etc/rc.d/rc.inet1.conf && /etc/rc.d/rc.inet1 restart >/dev/null 2>&1 || true",
+                    None,
+                    "Slackware rc.inet1.conf 已更新，1 秒后异步重启网络...",
+                );
+            }
         }
 
         NetworkManagerKind::Connman => {
             let nic_q = sh_quote(nic);
-            if is_static {
+            let _ = nic_q;
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(&mut lines, "true");
+            }
+            lines.push(
+                "SVC_ID=$(connmanctl services | awk '/ethernet_/ {print $NF; exit}')\n\
+[ -n \"$SVC_ID\" ] || (echo 'ERROR: 未找到 ConnMan 以太网服务' >&2 && exit 1)"
+                    .to_string(),
+            );
+            let apply_cm = if is_static {
                 let prefix_to_netmask = |p: u8| -> String {
                     let m: u32 = if p == 0 { 0 } else { !0u32 << (32 - p) };
                     std::net::Ipv4Addr::from(m).to_string()
@@ -884,10 +1422,8 @@ nohup sh -c 'sleep 1 && /etc/rc.d/rc.inet1 restart' >/dev/null 2>&1 &",
                 let nm = prefix_to_netmask(prefix_len);
                 let gw = gw_opt.as_deref().unwrap_or("");
                 let dns_args = dns_clean.join(" ");
-                lines.push(format!(
-                    "SVC_ID=$(connmanctl services | awk '/ethernet_/ {{print $NF; exit}}')\n\
-[ -n \"$SVC_ID\" ] || (echo 'ERROR: 未找到 ConnMan 以太网服务' >&2 && exit 1)\n\
-nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 manual {ip} {nm} {gw} {dns_cmd}\" >/dev/null 2>&1 &",
+                format!(
+                    "connmanctl config \"$SVC_ID\" --ipv4 manual {ip} {nm} {gw} {dns_cmd}",
                     ip = ip_addr_str,
                     nm = nm,
                     gw = gw,
@@ -896,18 +1432,49 @@ nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 manual {ip} {nm} {gw} 
                     } else {
                         format!("--nameservers {}", dns_args)
                     }
-                ));
-                let _ = nic_q;
+                )
             } else {
-                lines.push(
-                    "SVC_ID=$(connmanctl services | awk '/ethernet_/ {print $NF; exit}')\n\
-[ -n \"$SVC_ID\" ] && nohup sh -c \"sleep 1 && connmanctl config $SVC_ID --ipv4 dhcp\" >/dev/null 2>&1 &"
-                        .to_string(),
+                "connmanctl config \"$SVC_ID\" --ipv4 dhcp".to_string()
+            };
+            if rb_secs > 0 {
+                let env_write = "CM_OLD_INFO=$(connmanctl services \"$SVC_ID\" 2>/dev/null | grep -E 'IPv4\\.Configuration' | head -n1 || true)\n\
+CM_OLD_METHOD=$(printf '%s' \"$CM_OLD_INFO\" | sed -n 's/.*Method=\\([^,}]*\\).*/\\1/p')\n\
+CM_OLD_ADDR=$(printf '%s' \"$CM_OLD_INFO\" | sed -n 's/.*Address=\\([^,}]*\\).*/\\1/p')\n\
+CM_OLD_MASK=$(printf '%s' \"$CM_OLD_INFO\" | sed -n 's/.*Netmask=\\([^,}]*\\).*/\\1/p')\n\
+CM_OLD_GW=$(printf '%s' \"$CM_OLD_INFO\" | sed -n 's/.*Gateway=\\([^,}]*\\).*/\\1/p')\n\
+{\n\
+  _linit_env_kv SVC_ID \"$SVC_ID\"\n\
+  _linit_env_kv CM_OLD_METHOD \"${CM_OLD_METHOD:-dhcp}\"\n\
+  _linit_env_kv CM_OLD_ADDR \"$CM_OLD_ADDR\"\n\
+  _linit_env_kv CM_OLD_MASK \"$CM_OLD_MASK\"\n\
+  _linit_env_kv CM_OLD_GW \"$CM_OLD_GW\"\n\
+} > /run/linux-init-net-bak/runtime.env";
+                let restore_cm = "if [ \"$CM_OLD_METHOD\" = \"manual\" ] && [ -n \"$CM_OLD_ADDR\" ] && [ -n \"$CM_OLD_MASK\" ]; then connmanctl config \"$SVC_ID\" --ipv4 manual \"$CM_OLD_ADDR\" \"$CM_OLD_MASK\" \"$CM_OLD_GW\" >/dev/null 2>&1 || true; else connmanctl config \"$SVC_ID\" --ipv4 dhcp >/dev/null 2>&1 || true; fi";
+                emit_net_apply_or_watchdog(
+                    &mut lines,
+                    rb_secs,
+                    &apply_cm,
+                    restore_cm,
+                    Some(env_write),
+                    "ConnMan 网络配置准备完成，1 秒后异步切换...",
                 );
+            } else {
+                let cm_pos_cmd = apply_cm.replace("\"$SVC_ID\"", "\"$1\"");
+                let bg_cm = emit_detached_bg_cmd(
+                    &format!("sh -c {} _ \"$SVC_ID\"", sh_quote(&format!("sleep 1 && {}", cm_pos_cmd))),
+                    None,
+                );
+                lines.push(bg_cm);
             }
         }
 
         NetworkManagerKind::Interfaces | NetworkManagerKind::Unknown => {
+            if rb_secs > 0 {
+                emit_net_rollback_pre_init(
+                    &mut lines,
+                    "mkdir -p /run/linux-init-net-bak/interfaces.d\n[ -f /etc/network/interfaces ] && cp -a /etc/network/interfaces /run/linux-init-net-bak/interfaces || true\ncp -a /etc/network/interfaces.d/* /run/linux-init-net-bak/interfaces.d/ 2>/dev/null || true",
+                );
+            }
             let prefix_to_netmask = |p: u8| -> String {
                 let m: u32 = if p == 0 { 0 } else { !0u32 << (32 - p) };
                 std::net::Ipv4Addr::from(m).to_string()
@@ -968,11 +1535,21 @@ printf '\\n%s\\n' \"$(printf '%s' '{b64m}' | base64 -d)\" >> /etc/network/interf
                     b64m = b64_marked
                 ));
                 if !chroot_offline {
-                    lines.push(format!(
-                        "echo 'Alpine/BusyBox interfaces 配置已直接写入 /etc/network/interfaces，1 秒后异步重启 networking...'\n\
-nohup sh -c 'sleep 1 && (rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+                    let apply = format!(
+                        "rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic})",
                         nic = nic
-                    ));
+                    );
+                    emit_net_apply_or_watchdog(
+                        &mut lines,
+                        rb_secs,
+                        &apply,
+                        &format!(
+                            "[ -f /run/linux-init-net-bak/interfaces ] && cp -a /run/linux-init-net-bak/interfaces /etc/network/interfaces; ({}) >/dev/null 2>&1 || true",
+                            apply
+                        ),
+                        None,
+                        "Alpine/BusyBox interfaces 配置已直接写入 /etc/network/interfaces，1 秒后异步重启 networking...",
+                    );
                 }
             } else {
                 lines.push(format!(
@@ -987,11 +1564,21 @@ printf '%s' '{b64}' | base64 -d > /etc/network/interfaces.d/99-init-{nic}",
                     b64 = b64
                 ));
                 if !chroot_offline {
-                    lines.push(format!(
-                        "echo 'interfaces 网络配置已更新，1 秒后异步重启 networking...'\n\
-nohup sh -c 'sleep 1 && (systemctl restart networking || rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic}))' >/dev/null 2>&1 &",
+                    let apply = format!(
+                        "systemctl restart networking || rc-service networking restart || /etc/init.d/networking restart || (ifdown {nic} && ifup {nic})",
                         nic = nic
-                    ));
+                    );
+                    emit_net_apply_or_watchdog(
+                        &mut lines,
+                        rb_secs,
+                        &apply,
+                        &format!(
+                            "[ -f /run/linux-init-net-bak/interfaces ] && cp -a /run/linux-init-net-bak/interfaces /etc/network/interfaces; rm -rf /etc/network/interfaces.d/* && cp -a /run/linux-init-net-bak/interfaces.d/* /etc/network/interfaces.d/ 2>/dev/null || true; ({}) >/dev/null 2>&1 || true",
+                            apply
+                        ),
+                        None,
+                        "interfaces 网络配置已更新，1 秒后异步重启 networking...",
+                    );
                 }
             }
         }
@@ -1143,9 +1730,9 @@ fi\n\
 NM_DHCP_CONN=\"\"\n\
 if [ -n \"$PRIM_NIC\" ] && command -v nmcli >/dev/null 2>&1 && ( (command -v systemctl >/dev/null 2>&1 && systemctl is-active NetworkManager >/dev/null 2>&1) || pgrep -x NetworkManager >/dev/null 2>&1 ); then\n\
   NM_CAND=$(nmcli -g GENERAL.CONNECTION device show \"$PRIM_NIC\" 2>/dev/null | head -n1 || true)\n\
-  if [ -n \"$NM_CAND\" ] && [ \"$(nmcli -g ipv4.method connection show \"$NM_CAND\" 2>/dev/null | head -n1 || true)\" = \"auto\" ]; then\n\
+  if [ -n \"$NM_CAND\" ] && [ \"$(nmcli -g ipv4.method connection show id \"$NM_CAND\" 2>/dev/null | head -n1 || true)\" = \"auto\" ]; then\n\
     NM_DHCP_CONN=\"$NM_CAND\"\n\
-    nmcli connection modify \"$NM_DHCP_CONN\" ipv4.dhcp-send-hostname yes ipv4.dhcp-hostname {nh} >/dev/null 2>&1 || true\n\
+    nmcli connection modify id \"$NM_DHCP_CONN\" ipv4.dhcp-send-hostname yes ipv4.dhcp-hostname {nh} >/dev/null 2>&1 || true\n\
   fi\n\
 fi",
             hint = sh_quote(hint_nic),
@@ -1446,10 +2033,27 @@ pub async fn exec_ip_config(
     target_hostname: Option<&str>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<Option<String>> {
+    exec_ip_config_with_cancel(session, probe, req, target_hostname, app, None).await
+}
+
+pub async fn exec_ip_config_with_cancel(
+    session: &ActiveSshSession,
+    probe: &HostProbeInfo,
+    req: &IpConfigReq,
+    target_hostname: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    cancel: Option<&CancelHandle>,
+) -> Result<Option<String>> {
     let script = build_ip_config_script_with_hostname(probe, req, target_hostname)
         .map_err(anyhow::Error::msg)?;
     let out = session
-        .exec_privileged(&script, app, "修改IP网络配置")
+        .exec_privileged_with_cancel_timeout(
+            &script,
+            app,
+            "修改IP网络配置",
+            cancel,
+            DEFAULT_EXEC_TIMEOUT_SECS,
+        )
         .await?;
     if out.exit_code != 0 {
         anyhow::bail!("修改网络配置失败: {}", out.combined_error());
@@ -1470,12 +2074,88 @@ pub async fn exec_ip_config(
             "warn",
             "修改IP网络配置",
             format!(
-                "已下发网络切换指令，远端 IP 正在切换至 {}（旧连接将断开，可使用新 IP 自动重连）",
+                "已下发网络切换指令，远端 IP 正在切换至 {}（旧连接将断开，可使用新 IP 自动重连；若启用了 60s 死人开关请在重连后点击确认）",
                 ip
             ),
         );
     }
     Ok(new_ip)
+}
+
+/// 生成跨三生态（Linux / Windows / ESXi）解除 60s 死人开关回滚守卫并清理看门狗的确认脚本
+pub fn build_confirm_rollback_script(flavor: RemoteOsFlavor) -> String {
+    match flavor {
+        RemoteOsFlavor::Linux => r#"set -e
+mkdir -p /run
+date +%s > /run/linux-init-confirm.ok
+for PF in /run/linux-init-net-watchdog.pid /run/linux-init-fw-watchdog.pid; do
+  if [ -f "$PF" ]; then
+    WPID=$(cat "$PF" 2>/dev/null || true)
+    [ -n "$WPID" ] && kill "$WPID" 2>/dev/null || true
+    rm -f "$PF"
+  fi
+done
+rm -rf /run/linux-init-net-bak /run/linux-init-fw-bak /tmp/linux-init-net-watchdog.sh /tmp/linux-init-fw-watchdog.sh
+echo "LINIT_ROLLBACK_CONFIRMED""#
+            .to_string(),
+        RemoteOsFlavor::Windows => r#"$ErrorActionPreference = 'Continue'
+$confirmFile = 'C:\ProgramData\linux-init-confirm.ok'
+[IO.File]::WriteAllText($confirmFile, (Get-Date -Format 'o'), (New-Object Text.UTF8Encoding($false)))
+Unregister-ScheduledTask -TaskPath '\LinuxInit\' -TaskName 'NetRollbackGuard' -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskPath '\LinuxInit\' -TaskName 'FwRollbackGuard' -Confirm:$false -ErrorAction SilentlyContinue
+Remove-Item -Path 'C:\ProgramData\LinuxInit\net-rollback-state.json', 'C:\ProgramData\LinuxInit\net-rollback.ps1', 'C:\ProgramData\LinuxInit\fw-rollback.ps1', 'C:\ProgramData\LinuxInit\fw-rollback.wfw' -Force -ErrorAction SilentlyContinue
+Write-Output 'LINIT_ROLLBACK_CONFIRMED'"#
+            .to_string(),
+        RemoteOsFlavor::Esxi => r#"set -e
+date +%s > /tmp/linux-init-confirm.ok
+for PF in /tmp/linux-init-esxi-watchdog.pid /tmp/linux-init-esxi-fw-watchdog.pid; do
+  if [ -f "$PF" ]; then
+    WPID=$(cat "$PF" 2>/dev/null || true)
+    [ -n "$WPID" ] && kill "$WPID" 2>/dev/null || true
+    rm -f "$PF"
+  fi
+done
+rm -f /tmp/linux-init-esxi-net-bak.json /tmp/linux-init-esxi-fw-bak.json /tmp/linux-init-esxi-net-watchdog.sh /tmp/linux-init-esxi-fw-watchdog.sh
+/sbin/auto-backup.sh >/dev/null 2>&1 || true
+echo "LINIT_ROLLBACK_CONFIRMED""#
+            .to_string(),
+    }
+}
+
+/// 二阶段提交（2PC）确认接口：按远端 OS 自动写入确认标记、终止回滚看门狗并持久化配置
+/// - Linux: `/run/linux-init-confirm.ok`
+/// - Windows: `C:\ProgramData\linux-init-confirm.ok` + 注销 `\LinuxInit\NetRollbackGuard` / `FwRollbackGuard`
+/// - ESXi: `/tmp/linux-init-confirm.ok` + 执行 `/sbin/auto-backup.sh`
+pub async fn confirm_network_rollback_guard(
+    session: &ActiveSshSession,
+) -> Result<NetworkRollbackConfirmRes, String> {
+    let script = build_confirm_rollback_script(session.remote_flavor);
+    let out = session
+        .exec_privileged_with_cancel_timeout(
+            &script,
+            None,
+            "确认网络/防火墙变更(解除60s回滚守卫)",
+            None,
+            30,
+        )
+        .await
+        .map_err(|e| format!("向远端写入回滚确认标记失败: {:#}", e))?;
+    if out.exit_code != 0 && !out.stdout.contains("LINIT_ROLLBACK_CONFIRMED") {
+        return Err(format!(
+            "确认网络变更失败 (exit {}): {}",
+            out.exit_code,
+            out.combined_error()
+        ));
+    }
+    let flavor_name = match session.remote_flavor {
+        RemoteOsFlavor::Linux => "Linux (/run/linux-init-confirm.ok)",
+        RemoteOsFlavor::Windows => "Windows (C:\\ProgramData\\linux-init-confirm.ok)",
+        RemoteOsFlavor::Esxi => "ESXi (/tmp/linux-init-confirm.ok + auto-backup.sh)",
+    };
+    Ok(NetworkRollbackConfirmRes {
+        confirmed: true,
+        message: format!("已确认变更并解除 60s 自动回滚看门狗 [{}]", flavor_name),
+    })
 }
 
 pub async fn exec_hostname_config(
@@ -1485,9 +2165,26 @@ pub async fn exec_hostname_config(
     upcoming_ip_mode: Option<&str>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String> {
+    exec_hostname_config_with_cancel(session, probe, req, upcoming_ip_mode, app, None).await
+}
+
+pub async fn exec_hostname_config_with_cancel(
+    session: &ActiveSshSession,
+    probe: &HostProbeInfo,
+    req: &HostnameConfigReq,
+    upcoming_ip_mode: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    cancel: Option<&CancelHandle>,
+) -> Result<String> {
     let script = build_hostname_script(probe, req, upcoming_ip_mode).map_err(anyhow::Error::msg)?;
     let out = session
-        .exec_privileged(&script, app, "配置主机名")
+        .exec_privileged_with_cancel_timeout(
+            &script,
+            app,
+            "配置主机名",
+            cancel,
+            DEFAULT_EXEC_TIMEOUT_SECS,
+        )
         .await?;
     if out.exit_code != 0 {
         anyhow::bail!("配置主机名失败: {}", out.combined_error());
@@ -1501,8 +2198,26 @@ pub async fn exec_mdns_config(
     req: &MdnsConfigReq,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String> {
+    exec_mdns_config_with_cancel(session, probe, req, app, None).await
+}
+
+pub async fn exec_mdns_config_with_cancel(
+    session: &ActiveSshSession,
+    probe: &HostProbeInfo,
+    req: &MdnsConfigReq,
+    app: Option<&tauri::AppHandle>,
+    cancel: Option<&CancelHandle>,
+) -> Result<String> {
     let script = build_mdns_script(probe, req).map_err(anyhow::Error::msg)?;
-    let out = session.exec_privileged(&script, app, "配置mDNS").await?;
+    let out = session
+        .exec_privileged_with_cancel_timeout(
+            &script,
+            app,
+            "配置mDNS",
+            cancel,
+            DEFAULT_EXEC_TIMEOUT_SECS,
+        )
+        .await?;
     if out.exit_code != 0 {
         anyhow::bail!("配置 mDNS 失败: {}", out.combined_error());
     }
@@ -1529,4 +2244,170 @@ pub async fn test_local_mdns_resolution(hostname: &str, port: u16) -> Result<Vec
         anyhow::bail!("解析 {}.local 未返回任何地址", clean);
     }
     Ok(ips)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{NicInfo, OsFamily};
+
+    fn make_netplan_probe(nic_count: usize) -> HostProbeInfo {
+        let mut nics = Vec::new();
+        for i in 0..nic_count {
+            nics.push(NicInfo {
+                name: format!("eth{}", i),
+                mac: format!("00:11:22:33:44:0{}", i),
+                state: "UP".into(),
+                ipv4_cidr: format!("192.168.1.{}/24", 10 + i),
+                gateway: "192.168.1.1".into(),
+                dns: vec!["223.5.5.5".into()],
+                connection_name: String::new(),
+                is_primary: i == 0,
+                is_dhcp: false,
+            });
+        }
+        let mut p = crate::ops::probe::parse_probe_output(
+            "",
+            "192.168.1.10",
+            22,
+            "root",
+            true,
+            true,
+        )
+        .unwrap();
+        p.os_family = OsFamily::Linux;
+        p.distro_family = DistroFamily::Debian;
+        p.os_id = "ubuntu".into();
+        p.version_id = "24.04".into();
+        p.init_system = "systemd".into();
+        p.network_manager = NetworkManagerKind::Netplan;
+        p.netplan_renderer = "networkd".into();
+        p.nics = nics;
+        p
+    }
+
+    #[test]
+    fn test_p2p_slash31_cidr_validation() {
+        let (ip, pfx) = validate_ipv4_cidr_and_gw_allow_p2p("10.255.0.0/31", Some("10.255.0.1")).unwrap();
+        assert_eq!(ip.to_string(), "10.255.0.0");
+        assert_eq!(pfx, 31);
+        assert!(validate_ipv4_cidr_and_gw_allow_p2p("10.255.0.0/31", Some("10.255.0.2")).is_err());
+        assert!(validate_ipv4_cidr_and_gw_allow_p2p("10.255.0.0/31", Some("10.255.0.0")).is_err());
+        assert!(validate_ipv4_cidr_and_gw_allow_p2p("10.255.0.1/32", None).is_err());
+    }
+
+    #[test]
+    fn test_netplan_multi_nic_strip_and_60s_deadman_switch() {
+        let probe = make_netplan_probe(2);
+        let req = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: None,
+            mode: "static".into(),
+            ipv4_cidr: Some("10.0.0.2/31".into()),
+            gateway: Some("10.0.0.3".into()),
+            dns_servers: vec!["223.5.5.5".into()],
+            vlan_id: None,
+            rollback_timeout_secs: 60,
+        };
+        let script = build_ip_config_script_full(&probe, &req, None, false).unwrap();
+        assert!(script.contains("LINIT_NP_STRIP_PY"));
+        assert!(!script.contains("rm -f /etc/netplan/*.yaml\nprintf"));
+        assert!(script.contains("/run/linux-init-confirm.ok"));
+        assert!(script.contains("/run/linux-init-net-watchdog.pid"));
+        assert!(script.contains("-lt 60"));
+        // Verify base64 YAML extraction compatibility with lib.rs tests
+        let b64 = script.split("printf '%s' '").nth(1).unwrap().split('\'').next().unwrap();
+        let yaml = String::from_utf8(B64.decode(b64).unwrap()).unwrap();
+        assert!(yaml.contains("10.0.0.2/31"));
+        assert!(yaml.contains("via: 10.0.0.3"));
+    }
+
+    #[test]
+    fn test_confirm_rollback_scripts_across_three_ecosystems() {
+        let lin = build_confirm_rollback_script(RemoteOsFlavor::Linux);
+        assert!(lin.contains("/run/linux-init-confirm.ok"));
+        assert!(lin.contains("/run/linux-init-net-watchdog.pid"));
+        assert!(lin.contains("/run/linux-init-fw-watchdog.pid"));
+
+        let win = build_confirm_rollback_script(RemoteOsFlavor::Windows);
+        assert!(win.contains("C:\\ProgramData\\linux-init-confirm.ok"));
+        assert!(win.contains("NetRollbackGuard"));
+        assert!(win.contains("FwRollbackGuard"));
+        assert!(win.contains("fw-rollback.wfw"));
+        assert!(!win.contains("fw-backup.wfw"));
+
+        let esxi = build_confirm_rollback_script(RemoteOsFlavor::Esxi);
+        assert!(esxi.contains("/tmp/linux-init-confirm.ok"));
+        assert!(esxi.contains("/sbin/auto-backup.sh"));
+    }
+
+    #[test]
+    fn test_network_connection_name_injection_setsid_stdin_and_nmcli_netctl_rollback_safety() {
+        let mut nm_probe = make_netplan_probe(1);
+        nm_probe.network_manager = NetworkManagerKind::Nmcli;
+
+        // 1. [Run-P0-6] connection_name 拒绝控制字符/元字符
+        let bad_cn = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: Some("Wired$(id)".into()),
+            mode: "dhcp".into(),
+            rollback_timeout_secs: 60,
+            ..Default::default()
+        };
+        assert!(build_ip_config_script(&nm_probe, &bad_cn).is_err());
+
+        let bad_cn2 = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: Some("Wired\nrm -rf /".into()),
+            mode: "dhcp".into(),
+            rollback_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert!(build_ip_config_script(&nm_probe, &bad_cn2).is_err());
+
+        // 2. [Run-P0-2] & [Run-P0-6] 非回滚后台使用 setsid 优先 + 位置参数 $1 + </dev/null
+        let ok_no_rb = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: Some("Wired connection 1".into()),
+            mode: "dhcp".into(),
+            rollback_timeout_secs: 0,
+            ..Default::default()
+        };
+        let sh_no_rb = build_ip_config_script(&nm_probe, &ok_no_rb).unwrap();
+        assert!(sh_no_rb.contains("setsid sh -c 'sleep 1 && nmcli connection up id \"$1\"' _ \"$CONN_NAME\" </dev/null >/dev/null 2>&1 &"));
+        assert!(sh_no_rb.contains("(trap '' HUP;"));
+
+        // 3. [Run-P1-4] Nmcli VLAN 回滚绝不清空 /etc/NetworkManager/system-connections/* 且使用 _linit_env_kv
+        let ok_vlan_rb = IpConfigReq {
+            nic_name: "eth0".into(),
+            connection_name: None,
+            mode: "static".into(),
+            ipv4_cidr: Some("10.0.10.20/24".into()),
+            gateway: Some("10.0.10.1".into()),
+            vlan_id: Some(100),
+            rollback_timeout_secs: 60,
+            ..Default::default()
+        };
+        let sh_vlan = build_ip_config_script(&nm_probe, &ok_vlan_rb).unwrap();
+        assert!(!sh_vlan.contains("rm -rf /etc/NetworkManager/system-connections/*"));
+        assert!(sh_vlan.contains("_linit_env_kv CONN_NAME"));
+        assert!(sh_vlan.contains("setsid sh /tmp/linux-init-net-watchdog.sh </dev/null >/dev/null 2>&1 &"));
+
+        // 4. [Run-P1-4] Netctl 回滚删除新建 profile 并恢复原活跃 profile
+        let mut netctl_probe = make_netplan_probe(1);
+        netctl_probe.network_manager = NetworkManagerKind::Netctl;
+        let ok_netctl = IpConfigReq {
+            nic_name: "eth0".into(),
+            mode: "static".into(),
+            ipv4_cidr: Some("10.0.20.10/24".into()),
+            gateway: Some("10.0.20.1".into()),
+            rollback_timeout_secs: 60,
+            ..Default::default()
+        };
+        let sh_nc = build_ip_config_script(&netctl_probe, &ok_netctl).unwrap();
+        assert!(sh_nc.contains("NETCTL_PREEXIST"));
+        assert!(sh_nc.contains("NETCTL_OLD_PROFILES"));
+        assert!(sh_nc.contains("rm -f '/etc/netctl/linux-init-eth0'"));
+        assert!(sh_nc.contains("netctl start \"$_op\""));
+    }
 }

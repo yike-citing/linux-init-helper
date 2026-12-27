@@ -72,9 +72,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stageDir/iso" | Out-Null
           Copy-Item "src-tauri/target/release/linux-init-tool.exe" "$stageDir/linux初始化助手.exe" -Force
           Copy-Item "release/linux-init-live-x86_64-virt.iso" "$stageDir/iso/linux-init-live-x86_64-virt.iso" -Force
-          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value "保留此 data 目录即启用 U 盘便携模式，保存的主机列表与自定义模板将存储于此目录，不会写入宿主电脑 C 盘或系统凭据管理器。iso/ 目录已随盘预置 linux-init-live-x86_64-virt.iso（默认 root / linuxinit）。"
+          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value @"
+linux初始化助手 v0.5.0 — U 盘离线便携零残留模式说明
+====================================================================
+1. 保留此 data\ 目录即自动启用 U 盘便携零残留模式：
+   - 启动前自动设置 WEBVIEW2_USER_DATA_FOLDER=data\webview2_cache，绝不向借用宿主机 C 盘 %LOCALAPPDATA% 写入缓存；
+   - 主机密码与便携 Ed25519 私钥通过 AES-256-GCM + PBKDF2-HMAC-SHA256 加密存储于 data\vault.enc，绝不触碰宿主机 Windows 凭据管理器与 ~/.ssh/；
+   - 保存的主机清单、模板与 known_hosts.json 全部保存在此 data\ 目录内。
+2. 纯离线环境支持：
+   - 若目标跳板机未安装 Edge WebView2 Runtime，将官方 Fixed Version (x64) 解压至同级 webview2\ 目录（内含 msedgewebview2.exe）即可免安装运行。
+3. 预置裸机装机引导盘与秒级定制：
+   - iso\ 目录已预置 linux-init-live-x86_64-virt.iso（默认 root / linuxinit，内嵌 64KB 扇区对齐槽位 /linit-cfg.bin，支持 <50ms 秒级离线补丁自定义密码/公钥/VLAN）；
+   - 企业交换机禁用 ProxyDHCP 时，可在界面一键生成 ~1.5MB ipxe-http.iso 穿透 DHCP Snooping 直连本机 HTTP 网启。
+"@
 
           $zipPath = "release_dist/linux-init-helper-$tag-windows-x64-udisk-portable.zip"
+          $ProgressPreference = 'SilentlyContinue'
           Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
           Remove-Item $stageDir -Recurse -Force
 
@@ -88,20 +101,23 @@ jobs:
         with:
           name: "linux初始化助手 ${{ github.ref_name }}"
           body: |
-            ### 更新亮点 (v0.4.0)
-            - **新增 Linux / Windows / VMware ESXi 三态自适应初始化工作台（装机首启 + 运行态 SSH 直连同构联动）**：
-              - **SSH 会话层升级**：连接后自动识别 `Linux` / `VMkernel (ESXi)` / `Windows`（Windows 使用无引号 UTF-16LE Base64 PowerShell Bootstrap 通道，兼容 `cmd.exe` / `powershell.exe` / `pwsh.exe` 默认 Shell，无 32KB 参数限制）。
-              - **Live 引导挂载前门控 + 独立基础硬件磁盘工具**：未挂载业务 ISO 前不启动任何系统专属工作台（防止误改内存临时系统），同时独立保留物理磁盘 GPT/MBR 分区、签名擦除（`wipefs -a` + 清零首尾 2MiB）与通用格式化（支持 `NTFS / FAT32 / exFAT / ext4 / xfs`）；挂载 ISO 后自动检测系统类型并点亮对应专属工作台，支持「预览装机与初始化脚本」。
-              - **Windows 8 大专属初始化容器**：本地用户/安全组/内置 `Administrator` (`SID *-500`)/UAC、OpenSSH 管理员 `*S-1-5-32-544` ACL 自动分流与独立私钥回连自检、默认 PowerShell/RDP/WinRM、计算机名/工作组/异步切 IP、时区/NTP/高性能电源禁休眠/Update 防重启、可选功能与 Winget、Defender 三大 Profile 与端口规则（硬锁 SSH/RDP）、装机期 `C:/D:` 容量拆分与副盘盘符 `NTFS/ReFS` + Pagefile、开机计划任务 `.ps1/.bat`；**移除 `Autounattend.xml` 硬编码 `opsadmin`**。
-              - **VMware ESXi 6 大专属初始化容器**：`esxcli + vim-cmd` 主机账号与 RBAC 角色授权（`Admin` / `ReadOnly` / `NoAccess`）与 PAM/锁定策略、`/etc/ssh/keys-<user>` 持久化与黄条告警抑制、自定义管理 `vmnic` 与 `vSwitch` 业务 VLAN 端口组、FQDN/NTP/`vmk0`、`datastore1` 重命名与副盘 `VMFS-6` 数据存储、Firewall `Rulesets` 白名单（保护 `sshServer`）、VIB 驱动管理与 `/etc/rc.local.d/local.sh`（严格插在 `exit 0` 之前并 `auto-backup.sh` 持久化）。
-              - **预设模板按生态隔离 & 多标签混合并发**：模板按 `os_family` 自动过滤与凭据脱敏；多线程并发同步模式防止跨系统误刷，独立模式支持 Linux / Windows / ESXi 混合并发执行。
-            - **继续随 Release 预打包开箱即用双引导镜像（零现场下载）**：直接附带 `linux-init-live-x86_64-virt.iso`（~62 MB）与 `linux-init-live-x86_64-standard.iso`（~371 MB），默认账号 `root` / 密码 `linuxinit`。
+            ### 更新亮点 (v0.5.0)
+            - **端到端安全架构与防失联治理升级**：
+              - **60 秒死人开关（Two-Phase Commit 自动回滚）**：Linux（全 13 种网络栈 + UFW/firewalld/nftables/iptables）、Windows（临时计划任务 `NetRollbackGuard`/`FwRollbackGuard`）与 ESXi（`vmk0` + 防火墙看门狗）改 IP/防火墙均支持超时未确认自动回滚；新 IP 连通后一键调用确认解除看门狗并持久化。
+              - **三态 TOFU 主机指纹校验**：`known_hosts.json` 自动记录首次指纹、匹配放行、自动感知克隆去重/裸机重装/临时 Live 的预期指纹轮换，遇到异常突变立即阻断并弹出红框指纹比对确认。
+              - **U 盘便携宿主零残留 + 加密保险箱 (`vault.enc`)**：存在 `data/` 时启动前强制重定向 `WEBVIEW2_USER_DATA_FOLDER` 至 `data/webview2_cache`，凭据与便携私钥通过 AES-256-GCM + PBKDF2-HMAC-SHA256 加密托管（15 分钟无操作自动锁箱并清零内存），绝不污染借用跳板机 C 盘、Windows 凭据管理器与 `~/.ssh/`；支持离线 `webview2/` Fixed Version 运行库探测与弹窗指引。
+              - **透明脱敏模板保存 & 并发毫秒级真取消**：保存模板自动剥离三生态明文密码、URL Basic Auth 与误留静态 IP 并返回脱敏审计报告；新增协作 `CancelHandle` 毫秒级中断远端 SSH 执行，应用退出同步释放 Netboot、所有 ISO 隧道句柄及 SSH 会话防诈尸重连。
+            - **裸机装机三大革命性重构 & 未改密引导盘一键自动填充登录**：
+              - **开箱免输默认凭据自动直连**：未额外改密的默认初始化镜像（`root` / `linuxinit`）通过 mDNS/UDP/L2 通告 `auth=default` 状态，控制台已内置默认登录信息，点击二层/局域网发现卡片或连接页快捷按钮即可自动填充凭据并一键直连（批量发现拉起多机及二层临时设 IP 同样自动免输）；已自定义改密的镜像自动识别为 `auth=custom`，绝不覆盖用户凭据。
+              - **Windows 零空洞部署引擎**：Alpine Live 下直接通过 `wimlib-imagex apply` 展开 `install.wim`/`install.esd` 至最终 `C:`（无 10GB `WIN_STAGE` 空洞与脆弱 `Resize-Partition`），纯 Rust 修补 BCD Registry Hive、1GB ESP + Legacy BIOS `grub-bios`/`bootsect`、全量驱动注入 + `SetupComplete.cmd` 单入口防双跑。
+              - **Linux Cloud Image 极速直刷 + 双模 HTTP Range**：支持 `.qcow2` / `.raw.xz` / `.raw.gz` / `.raw` 流式直刷 + 自动生成 `CIDATA` NoCloud 种子，保留发行版官方 Secure Boot/SELinux；局域网 256-bit Token 直连 HTTP 满速传输，防火墙阻断自动回退 SSH 反向 HTTP Range，彻底告别 `/dev/nbd0` 内核挂死。
+              - **64KB 槽位 `<50ms` 秒级补丁 & `~1.5MB ipxe-http.iso`**：预置 Live ISO 内嵌 2048B 扇区对齐 `/linit-cfg.bin`（SHA-256 校验 + `$6$` 哈希无明文密码），秒级原地定制不破坏签名链；新增 `~1.5MB ipxe-http.iso` 穿透企业交换机 DHCP Snooping，以及 ESXi `:443` SOAP 与 Windows WinRM 零 SSH 远程引导、宿主机环境预检体检。
 
             ### 产物说明
             - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）
-            - `*-windows-x64-udisk-portable.zip`：U 盘便携完整包（内置 `linux初始化助手.exe`、`data/` 与 `iso/linux-init-live-x86_64-virt.iso`）
-            - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，默认 `root` / `linuxinit`）
-            - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，默认 `root` / `linuxinit`）
+            - `*-windows-x64-udisk-portable.zip`：U 盘便携零残留完整包（内置 `linux初始化助手.exe`、`data/`、`WEBVIEW2_USER_DATA_FOLDER` 隔离说明与 `iso/linux-init-live-x86_64-virt.iso`）
+            - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，内嵌 64KB `/linit-cfg.bin` 槽位，默认 `root` / `linuxinit`）
+            - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，内嵌 64KB `/linit-cfg.bin` 槽位，默认 `root` / `linuxinit`）
             - `SHA256SUMS.txt`：全部产物 SHA-256 校验和
           files: |
             release_dist/linux-init-helper-*-windows-x64-portable.exe

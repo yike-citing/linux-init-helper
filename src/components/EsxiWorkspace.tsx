@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -8,6 +8,7 @@ import {
   Divider,
   Input,
   InputNumber,
+  Modal,
   Row,
   Select,
   Space,
@@ -18,12 +19,16 @@ import {
 import {
   AppstoreOutlined,
   CloudServerOutlined,
+  DownOutlined,
+  ExclamationCircleFilled,
   FolderOpenOutlined,
   GlobalOutlined,
   HddOutlined,
   KeyOutlined,
+  LockOutlined,
   PlayCircleOutlined,
   PlusOutlined,
+  RightOutlined,
   SafetyCertificateOutlined,
   UserOutlined,
 } from "@ant-design/icons";
@@ -43,8 +48,27 @@ interface Props {
   plan: EsxiInitPlan;
   localKeys: LocalKeyFileCandidate[];
   localSshDir: string;
+  templateAppliedSeq?: number;
   onChange: (next: EsxiInitPlan) => void;
   onProbeUpdated: (p: HostProbeInfo) => void;
+  onStartRollbackGuard?: (secs: number) => void;
+}
+
+function randomEsxiStrongPassword(): string {
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnopqrstuvwxyz";
+  const digits = "23456789";
+  const syms = "!@#$%^&*";
+  const all = upper + lower + digits + syms;
+  let out =
+    upper[Math.floor(Math.random() * upper.length)] +
+    lower[Math.floor(Math.random() * lower.length)] +
+    digits[Math.floor(Math.random() * digits.length)] +
+    syms[Math.floor(Math.random() * syms.length)];
+  for (let i = 4; i < 14; i++) {
+    out += all[Math.floor(Math.random() * all.length)];
+  }
+  return out;
 }
 
 function fmtBytes(b: number): string {
@@ -66,11 +90,31 @@ export const EsxiWorkspace: React.FC<Props> = ({
   plan,
   localKeys,
   localSshDir,
+  templateAppliedSeq = 0,
   onChange,
   onProbeUpdated,
+  onStartRollbackGuard,
 }) => {
   const ei = probe.esxi_info;
   const patch = (p: Partial<EsxiInitPlan>) => onChange({ ...plan, ...p });
+
+  // Day-2 重型容器默认折叠为单行摘要条，按需展开懒加载
+  const [openStorage, setOpenStorage] = useState(false);
+  const [openFirewall, setOpenFirewall] = useState(false);
+  const [openVibLocal, setOpenVibLocal] = useState(false);
+
+  useEffect(() => {
+    if (templateAppliedSeq <= 0) return;
+    if (plan.enable_storage_mgmt && plan.datastore_tasks.length > 0) {
+      setOpenStorage(true);
+    }
+    if (plan.enable_firewall_mgmt && plan.firewall_rulesets.length > 0) {
+      setOpenFirewall(true);
+    }
+    if (plan.enable_acceptance_level || plan.enable_vib_ops || plan.enable_local_sh) {
+      setOpenVibLocal(true);
+    }
+  }, [templateAppliedSeq]);
 
   const [pgName, setPgName] = useState("");
   const [pgVswitch, setPgVswitch] = useState("vSwitch0");
@@ -82,6 +126,8 @@ export const EsxiWorkspace: React.FC<Props> = ({
   const [dsDevId, setDsDevId] = useState("");
   const [dsMarkSsd, setDsMarkSsd] = useState(false);
   const [stBusy, setStBusy] = useState(false);
+  const [vmfsConfirmOpen, setVmfsConfirmOpen] = useState(false);
+  const [vmfsConfirmInput, setVmfsConfirmInput] = useState("");
 
   const [fwBusy, setFwBusy] = useState(false);
   const [rmVib, setRmVib] = useState("");
@@ -92,15 +138,28 @@ export const EsxiWorkspace: React.FC<Props> = ({
     ipv4_cidr: "",
     gateway: "",
     dns_servers: ["223.5.5.5"],
+    rollback_timeout_secs: 60,
   };
 
-  const handleApplyDsNow = async () => {
+  const destructiveVmfsTasks = useMemo(
+    () => plan.datastore_tasks.filter((t) => t.op_type === "create_vmfs6"),
+    [plan.datastore_tasks]
+  );
+
+  const requiredEsxiConfirmTarget = useMemo(() => {
+    if (destructiveVmfsTasks.length === 0) return "";
+    return destructiveVmfsTasks[0].device_id || destructiveVmfsTasks[0].new_name;
+  }, [destructiveVmfsTasks]);
+
+  const executeDsNow = async () => {
     if (plan.datastore_tasks.length === 0) return;
     setStBusy(true);
     try {
       const updated = await api.applyTabEsxiStorageNow(tabId, plan.datastore_tasks);
       onProbeUpdated(updated);
       patch({ datastore_tasks: [], enable_storage_mgmt: false });
+      setVmfsConfirmOpen(false);
+      setVmfsConfirmInput("");
       message.success("ESXi VMFS-6 数据存储任务已执行");
     } catch (e) {
       message.error(String(e));
@@ -109,13 +168,31 @@ export const EsxiWorkspace: React.FC<Props> = ({
     }
   };
 
+  const handleApplyDsClick = () => {
+    if (plan.datastore_tasks.length === 0) return;
+    if (destructiveVmfsTasks.length > 0) {
+      setVmfsConfirmInput("");
+      setVmfsConfirmOpen(true);
+    } else {
+      executeDsNow();
+    }
+  };
+
   const handleApplyFwNow = async () => {
     if (plan.firewall_rulesets.length === 0) return;
+    const timeoutSecs = plan.rollback_timeout_secs ?? 60;
     setFwBusy(true);
     try {
-      const updated = await api.applyTabEsxiFirewallNow(tabId, plan.firewall_rulesets);
+      const updated = await api.applyTabEsxiFirewallNow(
+        tabId,
+        plan.firewall_rulesets,
+        timeoutSecs
+      );
       onProbeUpdated(updated);
       patch({ firewall_rulesets: [], enable_firewall_mgmt: false });
+      if (timeoutSecs > 0 && onStartRollbackGuard) {
+        onStartRollbackGuard(timeoutSecs);
+      }
       message.success("ESXi 防火墙 Rulesets 已更新");
     } catch (e) {
       message.error(String(e));
@@ -167,6 +244,102 @@ export const EsxiWorkspace: React.FC<Props> = ({
             </Space>
           )}
           <Space direction="vertical" size={8} style={{ width: "100%" }}>
+            {/* 修改账户 / 设置 ESXi 初始 root 密码（裸机装机必填） */}
+            <div
+              style={
+                isLiveInstallMode
+                  ? {
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background:
+                        plan.enable_change_pwd && plan.change_pwd?.new_password.trim()
+                          ? "#f6ffed"
+                          : "#fff2f0",
+                      border: `1px solid ${
+                        plan.enable_change_pwd && plan.change_pwd?.new_password.trim()
+                          ? "#b7eb8f"
+                          : "#ffa39e"
+                      }`,
+                    }
+                  : undefined
+              }
+            >
+              <Checkbox
+                checked={plan.enable_change_pwd}
+                onChange={(e) =>
+                  patch({
+                    enable_change_pwd: e.target.checked,
+                    change_pwd: {
+                      username: plan.change_pwd?.username || "root",
+                      new_password: plan.change_pwd?.new_password || "",
+                    },
+                  })
+                }
+              >
+                <Typography.Text strong style={{ color: isLiveInstallMode ? "#cf1322" : undefined }}>
+                  {isLiveInstallMode
+                    ? "设置 ESXi 初始 root 密码（裸机装机必填，KS.CFG rootpw）"
+                    : "修改 ESXi 主机账户密码 (默认 root)"}
+                </Typography.Text>
+              </Checkbox>
+              <Row gutter={6} style={{ marginTop: 4 }}>
+                <Col span={7}>
+                  <Input
+                    size="small"
+                    placeholder="root"
+                    disabled={isLiveInstallMode}
+                    value={plan.change_pwd?.username ?? "root"}
+                    onChange={(e) =>
+                      patch({
+                        enable_change_pwd: true,
+                        change_pwd: {
+                          username: e.target.value,
+                          new_password: plan.change_pwd?.new_password || "",
+                        },
+                      })
+                    }
+                  />
+                </Col>
+                <Col span={17}>
+                  <Space.Compact size="small" style={{ width: "100%" }}>
+                    <Input.Password
+                      placeholder={
+                        isLiveInstallMode
+                          ? "输入 ESXi 初始 root 密码（需满足大小写+数字+符号 >= 7 位）"
+                          : "输入新密码"
+                      }
+                      value={plan.change_pwd?.new_password || ""}
+                      onChange={(e) =>
+                        patch({
+                          enable_change_pwd: Boolean(e.target.value.trim()),
+                          change_pwd: {
+                            username: plan.change_pwd?.username || "root",
+                            new_password: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                    <Button
+                      onClick={() => {
+                        const p = randomEsxiStrongPassword();
+                        patch({
+                          enable_change_pwd: true,
+                          change_pwd: {
+                            username: plan.change_pwd?.username || "root",
+                            new_password: p,
+                          },
+                        });
+                        navigator.clipboard?.writeText(p);
+                        message.success("已生成符合 ESXi 复杂度的强密码并复制");
+                      }}
+                    >
+                      随机
+                    </Button>
+                  </Space.Compact>
+                </Col>
+              </Row>
+            </div>
+
             <Checkbox
               checked={plan.enable_create_account}
               onChange={(e) => patch({ enable_create_account: e.target.checked })}
@@ -578,6 +751,28 @@ export const EsxiWorkspace: React.FC<Props> = ({
                       </Col>
                     </>
                   )}
+                  {!isLiveInstallMode && (
+                    <Col span={24}>
+                      <Space size={6}>
+                        <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                          60s 死人开关自动回滚倒计时 (0=关闭):
+                        </Typography.Text>
+                        <InputNumber
+                          size="small"
+                          min={0}
+                          max={600}
+                          addonAfter="s"
+                          style={{ width: 90 }}
+                          value={ipCfg.rollback_timeout_secs ?? 60}
+                          onChange={(v) =>
+                            patch({
+                              ip_config: { ...ipCfg, rollback_timeout_secs: Number(v ?? 60) },
+                            })
+                          }
+                        />
+                      </Space>
+                    </Col>
+                  )}
                 </Row>
               </Space>
             </Col>
@@ -654,31 +849,60 @@ export const EsxiWorkspace: React.FC<Props> = ({
         </Card>
       </Col>
 
-      {/* 容器 4：VMFS-6 数据存储 */}
-      <Col xs={24} xl={12}>
+      {/* 容器 4：VMFS-6 数据存储（Day-2 默认折叠懒加载 + 强防呆） */}
+      <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openStorage ? "day2-collapsed-body" : ""} ${
+            destructiveVmfsTasks.length > 0
+              ? "day2-card-danger"
+              : plan.enable_storage_mgmt && plan.datastore_tasks.length > 0
+                ? "day2-card-active"
+                : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenStorage((v) => !v)}>
+              {openStorage ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <HddOutlined style={{ color: "#1677ff" }} />
               <span>4. VMFS-6 数据存储 (Datastore) 管理</span>
-            </Space>
+              <Tag
+                color={plan.enable_storage_mgmt && plan.datastore_tasks.length > 0 ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_storage_mgmt && plan.datastore_tasks.length > 0 ? "已纳入执行" : "未启用"}
+              </Tag>
+              {ei && <Tag style={{ margin: 0, fontSize: 11 }}>数据存储: {ei.datastores.length} · 磁盘: {ei.disks.length}</Tag>}
+              {plan.datastore_tasks.length > 0 && (
+                <Tag color="warning" style={{ margin: 0, fontSize: 11 }}>待执行: {plan.datastore_tasks.length}</Tag>
+              )}
+              {destructiveVmfsTasks.length > 0 && (
+                <Tag color="error" style={{ margin: 0, fontSize: 11, fontWeight: 600 }}>
+                  含高危抹盘任务
+                </Tag>
+              )}
+            </div>
           }
           extra={
-            !isLiveInstallMode && (
-              <Button
-                size="small"
-                type="primary"
-                loading={stBusy}
-                disabled={plan.datastore_tasks.length === 0}
-                onClick={handleApplyDsNow}
-              >
-                立即执行 ({plan.datastore_tasks.length})
+            <Space size={6}>
+              {!isLiveInstallMode && openStorage && (
+                <Button
+                  size="small"
+                  type="primary"
+                  danger={destructiveVmfsTasks.length > 0}
+                  loading={stBusy}
+                  disabled={plan.datastore_tasks.length === 0}
+                  onClick={handleApplyDsClick}
+                >
+                  立即执行 ({plan.datastore_tasks.length})
+                </Button>
+              )}
+              <Button size="small" type="link" onClick={() => setOpenStorage((v) => !v)}>
+                {openStorage ? "折叠" : "展开配置"}
               </Button>
-            )
+            </Space>
           }
         >
+          {openStorage && (
           <Space direction="vertical" size={8} style={{ width: "100%" }}>
             {ei && ei.datastores.length > 0 && (
               <Space wrap size={4}>
@@ -711,12 +935,28 @@ export const EsxiWorkspace: React.FC<Props> = ({
                   <Select
                     size="small"
                     style={{ width: "100%" }}
-                    placeholder="选择空闲磁盘"
+                    placeholder="选择空闲数据盘（已禁用系统盘与已有VMFS盘）"
                     value={dsDevId || undefined}
                     onChange={setDsDevId}
-                    options={(ei?.disks || []).filter((d) => !d.is_system_disk).map((d) => ({
+                    options={(ei?.disks || []).map((d) => ({
                       value: d.device_id,
-                      label: `${d.device_id} (${fmtBytes(d.size_bytes)})`,
+                      disabled: d.is_system_disk || d.has_vmfs,
+                      label: (
+                        <Space size={4}>
+                          {(d.is_system_disk || d.has_vmfs) && (
+                            <LockOutlined style={{ color: d.is_system_disk ? "#cf1322" : "#d46b08" }} />
+                          )}
+                          <span>{d.device_id} ({fmtBytes(d.size_bytes)})</span>
+                          {d.is_system_disk && (
+                            <Tag color="red" style={{ margin: 0, fontSize: 10 }}>系统盘禁用</Tag>
+                          )}
+                          {!d.is_system_disk && d.has_vmfs && (
+                            <Tag color="orange" style={{ margin: 0, fontSize: 10 }}>
+                              已有VMFS{d.datastore_name ? ` (${d.datastore_name})` : ""} 禁用
+                            </Tag>
+                          )}
+                        </Space>
+                      ),
                     }))}
                   />
                 </Col>
@@ -738,6 +978,25 @@ export const EsxiWorkspace: React.FC<Props> = ({
                 icon={<PlusOutlined />}
                 onClick={() => {
                   if (!dsNewName.trim()) return;
+                  if (dsOp === "create_vmfs6") {
+                    if (!dsDevId.trim()) {
+                      message.warning("请先选择要创建 VMFS-6 的目标数据磁盘");
+                      return;
+                    }
+                    const targetDisk = ei?.disks.find((d) => d.device_id === dsDevId.trim());
+                    if (targetDisk?.is_system_disk) {
+                      message.error(`系统盘硬锁：禁止对 ${targetDisk.device_id} 创建 VMFS-6！`);
+                      return;
+                    }
+                    if (targetDisk?.has_vmfs) {
+                      message.error(
+                        `生产数据存储硬锁：磁盘 ${targetDisk.device_id} 已有 VMFS 分区${
+                          targetDisk.datastore_name ? ` (${targetDisk.datastore_name})` : ""
+                        }，禁止直接覆盖格式化！`
+                      );
+                      return;
+                    }
+                  }
                   const task: EsxiDatastoreTaskSpec = {
                     op_type: dsOp,
                     old_name: dsOldName.trim(),
@@ -772,35 +1031,71 @@ export const EsxiWorkspace: React.FC<Props> = ({
               </Space>
             )}
           </Space>
+          )}
         </Card>
       </Col>
 
-      {/* 容器 5：ESXi 防火墙 Ruleset 与白名单 */}
-      <Col xs={24} xl={12}>
+      {/* 容器 5：ESXi 防火墙 Ruleset 与白名单（Day-2 默认折叠懒加载 + 60s 回滚） */}
+      <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openFirewall ? "day2-collapsed-body" : ""} ${
+            plan.enable_firewall_mgmt && plan.firewall_rulesets.length > 0 ? "day2-card-active" : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenFirewall((v) => !v)}>
+              {openFirewall ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <SafetyCertificateOutlined style={{ color: "#1677ff" }} />
               <span>5. ESXi 防火墙服务规则集 (Rulesets) 与白名单</span>
-            </Space>
+              <Tag
+                color={plan.enable_firewall_mgmt && plan.firewall_rulesets.length > 0 ? "success" : "default"}
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_firewall_mgmt && plan.firewall_rulesets.length > 0 ? "已纳入执行" : "未启用"}
+              </Tag>
+              {ei && <Tag style={{ margin: 0, fontSize: 11 }}>规则集: {ei.rulesets.length}</Tag>}
+              {plan.firewall_rulesets.length > 0 && (
+                <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>待更新: {plan.firewall_rulesets.length}</Tag>
+              )}
+            </div>
           }
           extra={
-            !isLiveInstallMode && (
-              <Button
-                size="small"
-                type="primary"
-                loading={fwBusy}
-                disabled={plan.firewall_rulesets.length === 0}
-                onClick={handleApplyFwNow}
-              >
-                立即应用 ({plan.firewall_rulesets.length})
+            <Space size={6}>
+              {!isLiveInstallMode && openFirewall && (
+                <>
+                  <Space size={4}>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      死人开关:
+                    </Typography.Text>
+                    <InputNumber
+                      size="small"
+                      min={0}
+                      max={600}
+                      addonAfter="s"
+                      style={{ width: 80 }}
+                      value={plan.rollback_timeout_secs ?? 60}
+                      onChange={(v) => patch({ rollback_timeout_secs: Number(v ?? 60) })}
+                    />
+                  </Space>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={fwBusy}
+                    disabled={plan.firewall_rulesets.length === 0}
+                    onClick={handleApplyFwNow}
+                  >
+                    立即应用 ({plan.firewall_rulesets.length})
+                  </Button>
+                </>
+              )}
+              <Button size="small" type="link" onClick={() => setOpenFirewall((v) => !v)}>
+                {openFirewall ? "折叠" : "展开配置"}
               </Button>
-            )
+            </Space>
           }
         >
-          <div style={{ maxHeight: 165, overflowY: "auto" }}>
+          {openFirewall && (
+          <div style={{ maxHeight: 195, overflowY: "auto" }}>
             {(ei?.rulesets?.length
               ? ei.rulesets
               : [
@@ -861,22 +1156,46 @@ export const EsxiWorkspace: React.FC<Props> = ({
               );
             })}
           </div>
+          )}
         </Card>
       </Col>
 
-      {/* 容器 6：VIB 驱动与 /etc/rc.local.d/local.sh 持久化开机脚本 */}
+      {/* 容器 6：VIB 驱动与 /etc/rc.local.d/local.sh 持久化开机脚本（Day-2 默认折叠懒加载） */}
       <Col xs={24}>
         <Card
           size="small"
-          className="cluster-card"
+          className={`cluster-card day2-summary-card ${!openVibLocal ? "day2-collapsed-body" : ""} ${
+            plan.enable_acceptance_level || plan.enable_vib_ops || plan.enable_local_sh
+              ? "day2-card-active"
+              : ""
+          }`}
           title={
-            <Space>
+            <div className="day2-card-title-trigger" onClick={() => setOpenVibLocal((v) => !v)}>
+              {openVibLocal ? <DownOutlined style={{ fontSize: 11 }} /> : <RightOutlined style={{ fontSize: 11 }} />}
               <CloudServerOutlined style={{ color: "#1677ff" }} />
               <span>6. VIB 驱动/组件管理与 /etc/rc.local.d/local.sh 持久化自启脚本</span>
-            </Space>
+              <Tag
+                color={
+                  plan.enable_acceptance_level || plan.enable_vib_ops || plan.enable_local_sh
+                    ? "success"
+                    : "default"
+                }
+                style={{ margin: 0, fontSize: 11 }}
+              >
+                {plan.enable_acceptance_level || plan.enable_vib_ops || plan.enable_local_sh
+                  ? "已纳入执行"
+                  : "未启用"}
+              </Tag>
+              <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>验收级别: {ei?.acceptance_level || "未知"}</Tag>
+            </div>
           }
-          extra={<Tag color="cyan">当前验收级别: {ei?.acceptance_level || "未知"}</Tag>}
+          extra={
+            <Button size="small" type="link" onClick={() => setOpenVibLocal((v) => !v)}>
+              {openVibLocal ? "折叠" : "展开配置"}
+            </Button>
+          }
         >
+          {openVibLocal && (
           <Row gutter={14}>
             <Col xs={24} lg={11}>
               <Space direction="vertical" size={8} style={{ width: "100%" }}>
@@ -1017,8 +1336,69 @@ export const EsxiWorkspace: React.FC<Props> = ({
               />
             </Col>
           </Row>
+          )}
         </Card>
       </Col>
+
+      {/* 高危新建 VMFS-6 抹盘：输入目标设备名二次强防呆弹窗 */}
+      <Modal
+        open={vmfsConfirmOpen}
+        onCancel={() => !stBusy && setVmfsConfirmOpen(false)}
+        closable={!stBusy}
+        maskClosable={false}
+        title={
+          <Space>
+            <ExclamationCircleFilled style={{ color: "#ef4444" }} />
+            <span style={{ color: "#cf1322", fontWeight: 700 }}>
+              高危 VMFS-6 格式化抹盘二次确认（输入设备名解锁）
+            </span>
+          </Space>
+        }
+        footer={[
+          <Button key="cancel" disabled={stBusy} onClick={() => setVmfsConfirmOpen(false)}>
+            取消操作
+          </Button>,
+          <Button
+            key="confirm"
+            type="primary"
+            danger
+            loading={stBusy}
+            disabled={vmfsConfirmInput.trim() !== requiredEsxiConfirmTarget}
+            onClick={executeDsNow}
+          >
+            确认清空磁盘并创建 VMFS-6
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+          <Alert
+            type="error"
+            showIcon
+            message="新建 VMFS-6 数据存储将重写目标物理磁盘 GPT 分区表并格式化，原有数据将被永久销毁！"
+            description={
+              <div style={{ fontSize: 12 }}>
+                待格式化磁盘：
+                {destructiveVmfsTasks.map((t, i) => (
+                  <div key={i}>
+                    • <strong>{t.device_id}</strong> → 新建 VMFS-6 数据存储 <code>{t.new_name}</code>
+                  </div>
+                ))}
+              </div>
+            }
+          />
+          <div>
+            <Typography.Text strong style={{ fontSize: 12.5 }}>
+              请输入目标设备名 <Typography.Text code>{requiredEsxiConfirmTarget}</Typography.Text> 以确认继续：
+            </Typography.Text>
+            <Input
+              style={{ marginTop: 6 }}
+              placeholder={`请输入 ${requiredEsxiConfirmTarget}`}
+              value={vmfsConfirmInput}
+              onChange={(e) => setVmfsConfirmInput(e.target.value)}
+            />
+          </div>
+        </Space>
+      </Modal>
     </Row>
   );
 };

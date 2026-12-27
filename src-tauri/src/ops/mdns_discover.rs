@@ -233,6 +233,44 @@ pub fn parse_mdns_packet_any(buf: &[u8], sender_ip: IpAddr) -> Option<PartialMdn
     Some(out)
 }
 
+/// 规范化 IPv6 链路本地地址：严格要求 `fe80::/10` 地址带有非零 `%scope_id`；若 `scope_id == 0` 则返回 `None`，防止拼出不可连接的裸 `fe80::` 地址
+pub fn format_scoped_ipv6_link_local(raw: &str, scope_id: u32) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (addr_part, embedded_scope) = match trimmed.split_once('%') {
+        Some((a, s)) => (a.trim(), s.trim().parse::<u32>().ok().filter(|&v| v != 0)),
+        None => (trimmed, None),
+    };
+    let v6 = addr_part.parse::<Ipv6Addr>().ok()?;
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return None;
+    }
+    if l2_discover::is_ipv6_link_local(v6) {
+        // 优先使用本机入站网卡传入的非零 scope_id（远端通告的 %scope 可能是对端 Linux 的 ifindex）
+        let effective_scope = (scope_id != 0).then_some(scope_id).or(embedded_scope)?;
+        Some(format!("{}%{}", v6, effective_scope))
+    } else {
+        Some(v6.to_string())
+    }
+}
+
+/// 规范化 Live 镜像凭据通告标识（"default" | "custom" | ""）
+fn normalize_live_auth_mode(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("custom") {
+        "custom".to_string()
+    } else if trimmed.eq_ignore_ascii_case("default") {
+        "default".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// 解析 Minimal Live ISO UDP 53535 广播 / IPv6 链路本地多播响应（JSON 或 `LINUX_INIT_ALIVE|...` 文本）
 fn parse_udp_discover_reply_any(
     buf: &[u8],
@@ -244,13 +282,10 @@ fn parse_udp_discover_reply_any(
     let text = std::str::from_utf8(buf).ok()?.trim();
     let (ipv4_addr, ipv6_ll) = match sender_ip {
         IpAddr::V4(v4) => (v4.to_string(), String::new()),
-        IpAddr::V6(v6) => {
-            if l2_discover::is_ipv6_link_local(v6) && scope_id != 0 {
-                (String::new(), format!("{}%{}", v6, scope_id))
-            } else {
-                (String::new(), v6.to_string())
-            }
-        }
+        IpAddr::V6(v6) => (
+            String::new(),
+            format_scoped_ipv6_link_local(&v6.to_string(), scope_id).unwrap_or_default(),
+        ),
     };
     if let Some(rest) = text.strip_prefix("LINUX_INIT_ALIVE|") {
         let cols: Vec<&str> = rest.split('|').collect();
@@ -273,18 +308,20 @@ fn parse_udp_discover_reply_any(
         let hardware_model = cols.get(8).copied().unwrap_or("").trim().to_string();
         let switch_port_hint = cols.get(9).copied().unwrap_or("").trim().to_string();
         let advertised_fe80 = cols.get(10).copied().unwrap_or("").trim();
+        let live_auth_mode = normalize_live_auth_mode(cols.get(11).copied().unwrap_or(""));
         let final_fe80 = if !ipv6_ll.is_empty() {
             ipv6_ll
-        } else if !advertised_fe80.is_empty() && scope_id != 0 && !advertised_fe80.contains('%') {
-            format!("{}%{}", advertised_fe80, scope_id)
         } else {
-            advertised_fe80.to_string()
+            format_scoped_ipv6_link_local(advertised_fe80, scope_id).unwrap_or_default()
         };
         let ip_s = if !ipv4_addr.is_empty() {
             ipv4_addr.clone()
         } else {
             final_fe80.clone()
         };
+        if ip_s.is_empty() {
+            return None;
+        }
         return Some(DiscoveredMdnsHost {
             id: format!("{}:{}", if !mac.is_empty() { &mac } else { &ip_s }, ssh_port),
             instance_name: format!("{}._linux-init._tcp.local", hostname),
@@ -307,6 +344,7 @@ fn parse_udp_discover_reply_any(
             local_nic_name: nic_name.to_string(),
             switch_port_hint,
             l2_channels: vec![via.to_string()],
+            live_auth_mode,
             ..Default::default()
         });
     }
@@ -332,6 +370,9 @@ fn parse_udp_discover_reply_any(
             } else {
                 ipv6_ll.clone()
             };
+            if ip_s.is_empty() {
+                return None;
+            }
             return Some(DiscoveredMdnsHost {
                 id: format!("{}:{}", if !mac.is_empty() { &mac } else { &ip_s }, ssh_port),
                 instance_name: format!("{}._linux-init._tcp.local", hostname),
@@ -381,6 +422,11 @@ fn parse_udp_discover_reply_any(
                 scope_id,
                 local_nic_name: nic_name.to_string(),
                 l2_channels: vec![via.to_string()],
+                live_auth_mode: v
+                    .get("auth")
+                    .and_then(|x| x.as_str())
+                    .map(normalize_live_auth_mode)
+                    .unwrap_or_default(),
                 ..Default::default()
             });
         }
@@ -474,28 +520,46 @@ fn push_channel(host: &mut DiscoveredMdnsHost, ch: &str) {
 
 /// 按归一化 MAC（无 MAC 时按 IP）合并多通道发现结果，并智能优选直连地址（异网段/无 IPv4 时自动提升 `fe80::...%scope_id`）
 pub fn merge_discovered_hosts(
-    candidates: Vec<DiscoveredMdnsHost>,
+    mut candidates: Vec<DiscoveredMdnsHost>,
     nics: &[l2_discover::LocalL2Nic],
 ) -> Vec<DiscoveredMdnsHost> {
+    // 合并前先将带有效 MAC 的候选排序置前，确保无 MAC 的 mDNS 候选能命中 ip_to_key 并合并元数据，不被误删或重复
+    candidates.sort_by_key(|c| l2_discover::normalize_mac_key(&c.mac).len() != 12);
+
     let mut merged: HashMap<String, DiscoveredMdnsHost> = HashMap::new();
     let mut ip_to_key: HashMap<String, String> = HashMap::new();
 
     for mut c in candidates {
         let mac_key = l2_discover::normalize_mac_key(&c.mac);
         let key = if mac_key.len() == 12 {
+            let k = format!("mac:{}", mac_key);
             if !c.ipv4_addr.is_empty() {
-                ip_to_key.insert(c.ipv4_addr.clone(), format!("mac:{}", mac_key));
+                ip_to_key.insert(c.ipv4_addr.clone(), k.clone());
+            }
+            if !c.ipv6_link_local.is_empty() {
+                ip_to_key.insert(c.ipv6_link_local.clone(), k.clone());
             }
             if !c.ip.is_empty() {
-                ip_to_key.insert(c.ip.clone(), format!("mac:{}", mac_key));
+                ip_to_key.insert(c.ip.clone(), k.clone());
             }
-            format!("mac:{}", mac_key)
+            k
         } else if let Some(existing_k) = ip_to_key.get(&c.ip) {
             existing_k.clone()
         } else if let Some(existing_k) = ip_to_key.get(&c.ipv4_addr) {
             existing_k.clone()
+        } else if let Some(existing_k) = ip_to_key.get(&c.ipv6_link_local) {
+            existing_k.clone()
         } else {
-            format!("ip:{}", if !c.ip.is_empty() { &c.ip } else { &c.ipv4_addr })
+            format!(
+                "ip:{}",
+                if !c.ip.is_empty() {
+                    &c.ip
+                } else if !c.ipv4_addr.is_empty() {
+                    &c.ipv4_addr
+                } else {
+                    &c.ipv6_link_local
+                }
+            )
         };
 
         if c.mac_vendor.is_empty() && !c.mac.is_empty() {
@@ -575,6 +639,11 @@ pub fn merge_discovered_hosts(
             if ex.discovery_via == "arp_sniff" || ex.discovery_via == "lldp_sniff" {
                 ex.discovery_via = c.discovery_via;
             }
+            if c.live_auth_mode == "custom"
+                || (ex.live_auth_mode.is_empty() && !c.live_auth_mode.is_empty())
+            {
+                ex.live_auth_mode = c.live_auth_mode;
+            }
         } else {
             merged.insert(key, c);
         }
@@ -597,20 +666,59 @@ pub fn merge_discovered_hosts(
         true
     });
 
-    // Smart direct-connect address promotion
+    // Smart direct-connect address promotion (fixes scope_id == 0 unscoped fe80:: and multi-NIC nics.first() bug)
+    let has_any_local_v4_subnet = nics.iter().any(|n| !n.ipv4_subnets.is_empty());
     let mut list: Vec<DiscoveredMdnsHost> = merged
         .into_values()
-        .map(|mut h| {
-            let matching_nic = nics
-                .iter()
-                .find(|n| h.scope_id != 0 && n.if_index == h.scope_id)
-                .or_else(|| nics.first());
+        .filter_map(|mut h| {
+            // 1. Validate IPv4 locality without blindly falling back to nics.first()
             let v4_parsed = h.ipv4_addr.parse::<Ipv4Addr>().ok();
-            let v4_is_local = match (v4_parsed, matching_nic) {
-                (Some(v4), Some(nic)) => l2_discover::ipv4_matches_any_local(v4, &nic.ipv4_subnets),
-                (Some(_), None) => true,
-                _ => false,
+            let v4_is_local = match v4_parsed {
+                Some(v4) => {
+                    if h.scope_id != 0 {
+                        if let Some(nic) = nics.iter().find(|n| n.if_index == h.scope_id) {
+                            l2_discover::ipv4_matches_any_local(v4, &nic.ipv4_subnets)
+                        } else if has_any_local_v4_subnet {
+                            nics.iter()
+                                .any(|n| l2_discover::ipv4_matches_any_local(v4, &n.ipv4_subnets))
+                        } else {
+                            true
+                        }
+                    } else if let Some(matched_nic) = nics
+                        .iter()
+                        .find(|n| l2_discover::ipv4_matches_any_local(v4, &n.ipv4_subnets))
+                    {
+                        // Matched a real local NIC subnet -> backfill its exact scope_id and friendly name
+                        h.scope_id = matched_nic.if_index;
+                        if h.local_nic_name.is_empty() {
+                            h.local_nic_name = matched_nic.friendly_name.clone();
+                        }
+                        true
+                    } else {
+                        !has_any_local_v4_subnet
+                    }
+                }
+                None => false,
             };
+
+            // 2. Sanitize ipv6_link_local: NEVER leave an unscoped fe80:: address when scope_id == 0!
+            if !h.ipv6_link_local.is_empty() {
+                match format_scoped_ipv6_link_local(&h.ipv6_link_local, h.scope_id) {
+                    Some(valid_v6) => {
+                        if h.scope_id == 0 {
+                            if let Some((_, sc)) = valid_v6.split_once('%') {
+                                if let Ok(parsed_sc) = sc.parse::<u32>() {
+                                    h.scope_id = parsed_sc;
+                                }
+                            }
+                        }
+                        h.ipv6_link_local = valid_v6;
+                    }
+                    None => {
+                        h.ipv6_link_local.clear();
+                    }
+                }
+            }
 
             if let Some(v4) = v4_parsed {
                 if !v4_is_local {
@@ -630,6 +738,14 @@ pub fn merge_discovered_hosts(
             } else if !h.ipv6_link_local.is_empty() {
                 h.is_foreign_subnet = true;
                 h.ip = h.ipv6_link_local.clone();
+            } else {
+                // Drop invalid entries whose only address was an unscoped fe80:: (scope_id == 0)
+                if h.ip.to_ascii_lowercase().starts_with("fe80:") && !h.ip.contains('%') {
+                    return None;
+                }
+                if h.ip.is_empty() {
+                    return None;
+                }
             }
 
             if h.hostname.is_empty() {
@@ -651,7 +767,7 @@ pub fn merge_discovered_hosts(
                 },
                 h.ssh_port
             );
-            h
+            Some(h)
         })
         .collect();
 
@@ -671,7 +787,8 @@ pub async fn discover_lan_hosts(timeout_ms: u64) -> Result<Vec<DiscoveredMdnsHos
     Ok(report.hosts)
 }
 
-/// 全栈二层 + 局域网并发发现（零驱动 IPv6 链路域 `ff02::1`/`ff02::fb` + 受限广播 + mDNS + 可选 Npcap `0x88B5`/ARP/802.1Q/LLDP）
+/// 全栈零驱动双栈发现（IPv4/IPv6 mDNS `_linux-init._tcp`/`_ssh._tcp` + `fe80::%scope_id` 定向校验 + 可选显式 Npcap `0x88B5`/ARP/802.1Q/LLDP）
+/// 注意：严禁对操作系统 ND 邻居表中的所有无关主机盲扫 TCP :22，避免触发企业网 EDR 横向扫描告警！
 pub async fn discover_l2_and_lan_hosts(timeout_ms: u64) -> Result<L2DiscoveryReport, String> {
     let clamped_ms = timeout_ms.clamp(600, 8000);
     let nics = l2_discover::enumerate_local_l2_nics();
@@ -680,79 +797,33 @@ pub async fn discover_l2_and_lan_hosts(timeout_ms: u64) -> Result<L2DiscoveryRep
         .map(|n| format!("{} [if{}]", n.friendly_name, n.if_index))
         .collect();
     let npcap_info = l2_discover::probe_npcap_runtime();
+    let raw_enabled = npcap_info.available && l2_discover::is_raw_l2_npcap_explicitly_enabled();
 
     let mut active_engines = vec![
-        "IPv4 mDNS + 255.255.255.255 受限广播".to_string(),
-        "IPv6 链路二层域 (ff02::1 / ff02::fb + ND 邻居表)".to_string(),
+        "IPv4/IPv6 双栈 mDNS (_linux-init._tcp / _ssh._tcp) + 受限广播".to_string(),
+        "零驱动 IPv6 链路本地直连 (ff02::1 / ff02::fb + fe80::%scope_id 定向校验)".to_string(),
     ];
-    if npcap_info.available {
-        active_engines.push("Npcap 纯二层裸帧 (0x88B5 + ARP/802.1Q/LLDP)".to_string());
+    if raw_enabled {
+        active_engines.push("Npcap 显式二层 BPF 抓包 (0x88B5 + ARP/802.1Q/LLDP)".to_string());
     }
 
     let nics_udp = nics.clone();
     let nics_raw = nics.clone();
-    let nics_probe = nics.clone();
-    let raw_enabled = npcap_info.available;
 
-    let udp_task = tokio::task::spawn_blocking(move || discover_udp_and_v6_blocking(&nics_udp, clamped_ms));
+    let udp_task =
+        tokio::task::spawn_blocking(move || discover_udp_and_v6_blocking(&nics_udp, clamped_ms));
     let raw_task = tokio::task::spawn_blocking(move || {
-        if raw_enabled {
-            l2_discover::run_raw_l2_scan(&nics_raw, clamped_ms)
-        } else {
-            l2_discover::RawL2ScanResult::default()
-        }
+        l2_discover::run_raw_l2_scan_if_enabled(&nics_raw, clamped_ms, raw_enabled)
     });
 
-    // Wait 450ms for ff02::1 / mDNSv6 to populate the Windows ND neighbor cache, then probe :22 SSH banners
-    let nb_probe_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        let neighbors = l2_discover::read_os_l2_neighbors();
-        l2_discover::probe_ipv6_link_local_ssh_neighbors(&nics_probe, &neighbors).await
-    });
-
-    let (udp_res, raw_res, nb_res) = tokio::join!(udp_task, raw_task, nb_probe_task);
+    let (udp_res, raw_res) = tokio::join!(udp_task, raw_task);
 
     let mut candidates: Vec<DiscoveredMdnsHost> = Vec::new();
     if let Ok(Ok(mut list)) = udp_res {
         candidates.append(&mut list);
     }
 
-    // Add Layer-1 IPv6 Link-Local SSH neighbor hits
-    if let Ok(hits) = nb_res {
-        for hit in hits {
-            let is_live = hit.ssh_banner.to_lowercase().contains("dropbear")
-                || hit.ssh_banner.to_lowercase().contains("linuxinit");
-            candidates.push(DiscoveredMdnsHost {
-                id: format!("{}:22", l2_discover::normalize_mac_key(&hit.mac_str)),
-                hostname: if !hit.mac_vendor.is_empty() {
-                    format!("{} ({})", hit.mac_vendor, &hit.mac_str[hit.mac_str.len().saturating_sub(5)..])
-                } else {
-                    format!("host-{}", &hit.mac_str.replace(':', "")[6..])
-                },
-                ip: hit.scoped_addr.clone(),
-                ssh_port: 22,
-                mac: hit.mac_str,
-                is_live_installer: is_live,
-                os_hint: if is_live {
-                    "Dropbear/Live (IPv6二层)".into()
-                } else {
-                    "Linux SSH (IPv6二层)".into()
-                },
-                discovery_via: "ipv6_l2".to_string(),
-                ipv6_link_local: hit.scoped_addr,
-                scope_id: hit.if_index,
-                local_nic_name: hit.nic_name,
-                mac_vendor: hit.mac_vendor,
-                ssh_banner: hit.ssh_banner,
-                foreign_subnet_ipv4: hit.foreign_ipv4,
-                is_foreign_subnet: true,
-                l2_channels: vec!["ipv6_ll".to_string()],
-                ..Default::default()
-            });
-        }
-    }
-
-    // Add Layer-2 Npcap raw Ethernet observations (0x88B5 / ARP / LLDP)
+    // Add Layer-2 Npcap raw Ethernet observations (only when explicitly enabled)
     let raw_out = raw_res.unwrap_or_default();
     let nic_subnets: HashMap<u32, Vec<(Ipv4Addr, u8)>> = nics
         .iter()
@@ -774,22 +845,24 @@ pub async fn discover_l2_and_lan_hosts(timeout_ms: u64) -> Result<L2DiscoveryRep
                 switch_port_hint,
                 ipv4_addr,
                 ipv6_fe80,
+                live_auth_mode,
                 ..
             } => {
-                let scoped_fe80 = if !ipv6_fe80.is_empty() && !ipv6_fe80.contains('%') && if_index != 0 {
-                    format!("{}%{}", ipv6_fe80, if_index)
+                let scoped_fe80 =
+                    format_scoped_ipv6_link_local(&ipv6_fe80, if_index).unwrap_or_default();
+                let ip_s = if !ipv4_addr.is_empty() {
+                    ipv4_addr.clone()
                 } else {
-                    ipv6_fe80
+                    scoped_fe80.clone()
                 };
+                if ip_s.is_empty() {
+                    continue;
+                }
                 candidates.push(DiscoveredMdnsHost {
                     id: format!("{}:{}", l2_discover::normalize_mac_key(&mac), ssh_port),
                     instance_name: format!("{}._linux-init._tcp.local", hostname),
                     hostname,
-                    ip: if !ipv4_addr.is_empty() {
-                        ipv4_addr.clone()
-                    } else {
-                        scoped_fe80.clone()
-                    },
+                    ip: ip_s,
                     ssh_port,
                     mac_vendor: l2_discover::lookup_mac_vendor(&mac),
                     mac,
@@ -808,6 +881,7 @@ pub async fn discover_l2_and_lan_hosts(timeout_ms: u64) -> Result<L2DiscoveryRep
                     switch_port_hint,
                     vlan_tag_hint: vlan_id,
                     l2_channels: vec!["l2_raw_88b5".to_string()],
+                    live_auth_mode: normalize_live_auth_mode(&live_auth_mode),
                     ..Default::default()
                 });
             }
@@ -909,7 +983,105 @@ pub async fn discover_l2_and_lan_hosts(timeout_ms: u64) -> Result<L2DiscoveryRep
         }
     }
 
-    let hosts = merge_discovered_hosts(candidates, &nics);
+    // Passive read-only OS ND table enrichment ONLY for already-discovered target candidates (never add or scan unrelated hosts!)
+    // Strictly keyed by (scope_id, mac) / (scope_id, ipv4) to prevent cross-NIC scope contamination.
+    let neighbors = l2_discover::read_os_l2_neighbors();
+    let mut scoped_mac_to_v6: HashMap<(u32, String), Ipv6Addr> = HashMap::new();
+    let mut fallback_mac_to_v6: HashMap<String, (u32, Ipv6Addr)> = HashMap::new();
+    let mut scoped_v6_to_mac: HashMap<String, (u32, String)> = HashMap::new();
+    let mut scoped_v4_to_mac: HashMap<(u32, String), String> = HashMap::new();
+    let mut fallback_v4_to_mac: HashMap<String, (u32, String)> = HashMap::new();
+    for nb in &neighbors {
+        let mk = l2_discover::normalize_mac_key(&nb.mac_str);
+        match nb.ip {
+            IpAddr::V6(v6) if l2_discover::is_ipv6_link_local(v6) && nb.if_index != 0 => {
+                scoped_mac_to_v6.entry((nb.if_index, mk.clone())).or_insert(v6);
+                fallback_mac_to_v6.entry(mk).or_insert((nb.if_index, v6));
+                scoped_v6_to_mac
+                    .entry(format!("{}%{}", v6, nb.if_index))
+                    .or_insert((nb.if_index, nb.mac_str.clone()));
+            }
+            IpAddr::V4(v4) => {
+                let v4s = v4.to_string();
+                if nb.if_index != 0 {
+                    scoped_v4_to_mac
+                        .entry((nb.if_index, v4s.clone()))
+                        .or_insert_with(|| nb.mac_str.clone());
+                }
+                fallback_v4_to_mac
+                    .entry(v4s)
+                    .or_insert((nb.if_index, nb.mac_str.clone()));
+            }
+            _ => {}
+        }
+    }
+    for cand in &mut candidates {
+        if cand.mac.is_empty() {
+            if let Some((idx, m)) = scoped_v6_to_mac.get(&cand.ipv6_link_local) {
+                cand.mac = m.clone();
+                if cand.scope_id == 0 && *idx != 0 {
+                    cand.scope_id = *idx;
+                }
+            } else if !cand.ipv4_addr.is_empty() {
+                if cand.scope_id != 0 {
+                    if let Some(m) = scoped_v4_to_mac.get(&(cand.scope_id, cand.ipv4_addr.clone())) {
+                        cand.mac = m.clone();
+                    }
+                } else if let Some((idx, m)) = fallback_v4_to_mac.get(&cand.ipv4_addr) {
+                    cand.mac = m.clone();
+                    if *idx != 0 {
+                        cand.scope_id = *idx;
+                    }
+                }
+            }
+        }
+        if cand.ipv6_link_local.is_empty() && !cand.mac.is_empty() {
+            let mk = l2_discover::normalize_mac_key(&cand.mac);
+            if cand.scope_id != 0 {
+                if let Some(v6) = scoped_mac_to_v6.get(&(cand.scope_id, mk)) {
+                    cand.ipv6_link_local = format!("{}%{}", v6, cand.scope_id);
+                }
+            } else if let Some((idx, v6)) = fallback_mac_to_v6.get(&mk) {
+                cand.ipv6_link_local = format!("{}%{}", v6, idx);
+                cand.scope_id = *idx;
+            }
+        }
+    }
+
+    let mut hosts = merge_discovered_hosts(candidates, &nics);
+
+    // Targeted TCP :22 reachability & SSH banner verification ONLY for discovered _linux-init._tcp / target candidates
+    let probe_targets: Vec<(u32, String, Ipv6Addr, u16, String)> = hosts
+        .iter()
+        .filter_map(|h| {
+            let (addr_s, sc_s) = h.ipv6_link_local.split_once('%')?;
+            let sc = sc_s.parse::<u32>().ok().filter(|&v| v != 0)?;
+            let v6 = addr_s.parse::<Ipv6Addr>().ok()?;
+            Some((
+                sc,
+                h.mac.clone(),
+                v6,
+                if h.ssh_port == 0 { 22 } else { h.ssh_port },
+                h.foreign_subnet_ipv4.clone(),
+            ))
+        })
+        .collect();
+    if !probe_targets.is_empty() {
+        let hits = l2_discover::probe_candidate_ipv6_ssh_hosts(&nics, &probe_targets).await;
+        let hit_map: HashMap<String, String> = hits
+            .into_iter()
+            .map(|hit| (hit.scoped_addr, hit.ssh_banner))
+            .collect();
+        for h in &mut hosts {
+            if h.ssh_banner.is_empty() {
+                if let Some(banner) = hit_map.get(&h.ipv6_link_local) {
+                    h.ssh_banner = banner.clone();
+                    push_channel(h, "ipv6_ll");
+                }
+            }
+        }
+    }
+
     Ok(L2DiscoveryReport {
         hosts,
         npcap_available: npcap_info.available,
@@ -971,11 +1143,15 @@ fn discover_udp_and_v6_blocking(
         }
     }
 
+    // Per-NIC IPv6 multicast sockets bound explicitly via IPV6_MULTICAST_IF + joined to ff02::fb
     let mut v6_sockets: Vec<(u32, String, UdpSocket)> = Vec::new();
     for nic in nics {
         let Some(ll6) = nic.ipv6_link_local else {
             continue;
         };
+        if nic.if_index == 0 {
+            continue;
+        }
         let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
             continue;
         };
@@ -986,18 +1162,26 @@ fn discover_udp_and_v6_blocking(
             continue;
         }
         let _ = sock.set_multicast_if_v6(nic.if_index);
+        let _ = sock.join_multicast_v6(&MDNS_MULTICAST_V6, nic.if_index);
         let _ = sock.set_multicast_hops_v6(255);
         v6_sockets.push((nic.if_index, nic.friendly_name.clone(), sock.into()));
     }
 
+    // Direct [::]:5353 IPv6 multicast listener joined on every physical NIC (never bind unicast ll6:5353,
+    // which drops incoming ff02::fb multicast packets on Windows/Linux!).
     let mut rx_only_v6_5353: Option<UdpSocket> = None;
     if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_nonblocking(true);
         let _ = sock.set_only_v6(true);
-        if sock.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, MDNS_PORT, 0, 0).into()).is_ok() {
+        if sock
+            .bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, MDNS_PORT, 0, 0).into())
+            .is_ok()
+        {
             for nic in nics {
-                let _ = sock.join_multicast_v6(&MDNS_MULTICAST_V6, nic.if_index);
+                if nic.if_index != 0 {
+                    let _ = sock.join_multicast_v6(&MDNS_MULTICAST_V6, nic.if_index);
+                }
             }
             rx_only_v6_5353 = Some(sock.into());
         }
@@ -1092,7 +1276,7 @@ fn discover_udp_and_v6_blocking(
                                 host_to_ip.insert(host.to_lowercase(), ip);
                             }
                             for (host, ip6) in parsed.aaaa_records {
-                                if l2_discover::is_ipv6_link_local(ip6) {
+                                if l2_discover::is_ipv6_link_local(ip6) && *if_idx != 0 {
                                     host_to_ip6
                                         .insert(host.to_lowercase(), (ip6, *if_idx, nic_name.clone()));
                                 }
@@ -1143,7 +1327,7 @@ fn discover_udp_and_v6_blocking(
                                 host_to_ip.insert(host.to_lowercase(), ip);
                             }
                             for (host, ip6) in parsed.aaaa_records {
-                                if l2_discover::is_ipv6_link_local(ip6) {
+                                if l2_discover::is_ipv6_link_local(ip6) && *if_idx != 0 {
                                     host_to_ip6
                                         .insert(host.to_lowercase(), (ip6, *if_idx, nic_name.clone()));
                                 }
@@ -1189,7 +1373,7 @@ fn discover_udp_and_v6_blocking(
                                 host_to_ip.insert(host.to_lowercase(), ip);
                             }
                             for (host, ip6) in parsed.aaaa_records {
-                                if l2_discover::is_ipv6_link_local(ip6) {
+                                if l2_discover::is_ipv6_link_local(ip6) && if_idx != 0 {
                                     host_to_ip6
                                         .insert(host.to_lowercase(), (ip6, if_idx, nic_name.to_string()));
                                 }
@@ -1211,7 +1395,7 @@ fn discover_udp_and_v6_blocking(
                         let if_idx = v6.scope_id();
                         let nic_name = nics
                             .iter()
-                            .find(|nic| nic.if_index == if_idx)
+                            .find(|nic| if_idx != 0 && nic.if_index == if_idx)
                             .map(|nic| nic.friendly_name.as_str())
                             .unwrap_or("");
                         if let Some(parsed) = parse_mdns_packet_any(pkt, IpAddr::V6(*v6.ip())) {
@@ -1236,7 +1420,7 @@ fn discover_udp_and_v6_blocking(
                                 host_to_ip.insert(host.to_lowercase(), ip);
                             }
                             for (host, ip6) in parsed.aaaa_records {
-                                if l2_discover::is_ipv6_link_local(ip6) {
+                                if l2_discover::is_ipv6_link_local(ip6) && if_idx != 0 {
                                     host_to_ip6
                                         .insert(host.to_lowercase(), (ip6, if_idx, nic_name.to_string()));
                                 }
@@ -1292,11 +1476,7 @@ fn discover_udp_and_v6_blocking(
             .unwrap_or_default();
         let (ipv6_link_local, scope_id, local_nic_name) = match v6_opt {
             Some((v6, idx, name)) => (
-                if idx != 0 {
-                    format!("{}%{}", v6, idx)
-                } else {
-                    v6.to_string()
-                },
+                format_scoped_ipv6_link_local(&v6.to_string(), idx).unwrap_or_default(),
                 idx,
                 name,
             ),
@@ -1346,6 +1526,10 @@ fn discover_udp_and_v6_blocking(
         let system_uuid = txt.and_then(|m| m.get("uuid")).cloned().unwrap_or_default();
         let hardware_model = txt.and_then(|m| m.get("model")).cloned().unwrap_or_default();
         let switch_port_hint = txt.and_then(|m| m.get("sw")).cloned().unwrap_or_default();
+        let live_auth_mode = txt
+            .and_then(|m| m.get("auth"))
+            .map(|s| normalize_live_auth_mode(s))
+            .unwrap_or_default();
 
         let mut chs = vec!["mdns".to_string()];
         if !ipv6_link_local.is_empty() {
@@ -1374,9 +1558,177 @@ fn discover_udp_and_v6_blocking(
             local_nic_name,
             switch_port_hint,
             l2_channels: chs,
+            live_auth_mode,
             ..Default::default()
         });
     }
 
     Ok(direct_hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_scoped_ipv6_link_local_rejects_zero_scope() {
+        assert_eq!(format_scoped_ipv6_link_local("fe80::1", 0), None);
+        assert_eq!(format_scoped_ipv6_link_local("fe80::1%0", 0), None);
+        assert_eq!(
+            format_scoped_ipv6_link_local("fe80::1", 12),
+            Some("fe80::1%12".to_string())
+        );
+        assert_eq!(
+            format_scoped_ipv6_link_local("fe80::1%7", 0),
+            Some("fe80::1%7".to_string())
+        );
+        // Local non-zero scope_id MUST override remote embedded %scope (e.g. remote Linux ifindex %2)
+        assert_eq!(
+            format_scoped_ipv6_link_local("fe80::1%2", 12),
+            Some("fe80::1%12".to_string())
+        );
+    }
+
+    #[test]
+    fn test_merge_multi_nic_no_first_nic_misclassification_and_drops_unscoped_fe80() {
+        let nic1 = l2_discover::LocalL2Nic {
+            if_index: 5,
+            ipv4_if_index: 5,
+            guid_name: "{nic1}".into(),
+            npf_device: String::new(),
+            friendly_name: "Wi-Fi".into(),
+            mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            mac_str: "00:11:22:33:44:55".into(),
+            ipv4_subnets: vec![(Ipv4Addr::new(192, 168, 1, 10), 24)],
+            ipv6_link_local: Some("fe80::1".parse().unwrap()),
+        };
+        let nic2 = l2_discover::LocalL2Nic {
+            if_index: 9,
+            ipv4_if_index: 9,
+            guid_name: "{nic2}".into(),
+            npf_device: String::new(),
+            friendly_name: "Ethernet".into(),
+            mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x66],
+            mac_str: "00:11:22:33:44:66".into(),
+            ipv4_subnets: vec![(Ipv4Addr::new(10, 20, 30, 5), 24)],
+            ipv6_link_local: Some("fe80::2".parse().unwrap()),
+        };
+
+        // Host on nic2 subnet with scope_id == 0 MUST NOT be misclassified as foreign by falling back to nics.first() (nic1)
+        let host_nic2 = DiscoveredMdnsHost {
+            id: "h2".into(),
+            hostname: "node-eth".into(),
+            ip: "10.20.30.88".into(),
+            ipv4_addr: "10.20.30.88".into(),
+            ssh_port: 22,
+            mac: "aa:bb:cc:dd:ee:01".into(),
+            scope_id: 0,
+            discovery_via: "mdns".into(),
+            ..Default::default()
+        };
+        // Host with only an invalid unscoped fe80:: (scope_id == 0) MUST be dropped
+        let bad_fe80_only = DiscoveredMdnsHost {
+            id: "bad".into(),
+            hostname: "bad-node".into(),
+            ip: "fe80::dead:beef".into(),
+            ipv6_link_local: "fe80::dead:beef".into(),
+            ssh_port: 22,
+            mac: "aa:bb:cc:dd:ee:02".into(),
+            scope_id: 0,
+            discovery_via: "mdns".into(),
+            ..Default::default()
+        };
+
+        let merged = merge_discovered_hosts(vec![host_nic2, bad_fe80_only], &[nic1, nic2]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].hostname, "node-eth");
+        assert!(!merged[0].is_foreign_subnet);
+        assert_eq!(merged[0].scope_id, 9);
+        assert_eq!(merged[0].local_nic_name, "Ethernet");
+    }
+
+    #[test]
+    fn test_merge_discovered_hosts_mac_sorted_first_preserves_macless_mdns_metadata() {
+        let nic = l2_discover::LocalL2Nic {
+            if_index: 9,
+            ipv4_if_index: 9,
+            guid_name: "{nic}".into(),
+            npf_device: String::new(),
+            friendly_name: "Ethernet".into(),
+            mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x66],
+            mac_str: "00:11:22:33:44:66".into(),
+            ipv4_subnets: vec![(Ipv4Addr::new(10, 20, 30, 5), 24)],
+            ipv6_link_local: Some("fe80::2".parse().unwrap()),
+        };
+
+        // MAC-less mDNS candidate arrives BEFORE MAC-bearing ARP/UDP candidate for the same IP
+        let mdns_no_mac = DiscoveredMdnsHost {
+            id: "10.20.30.99:22".into(),
+            hostname: "prod-k8s-01".into(),
+            ip: "10.20.30.99".into(),
+            ipv4_addr: "10.20.30.99".into(),
+            ssh_port: 22,
+            mac: String::new(),
+            os_hint: "Linux (mDNS SSH)".into(),
+            discovery_via: "mdns".into(),
+            l2_channels: vec!["mdns".into()],
+            ..Default::default()
+        };
+        let arp_with_mac = DiscoveredMdnsHost {
+            id: "aabbccddee99:22".into(),
+            hostname: "10.20.30.99".into(),
+            ip: "10.20.30.99".into(),
+            ipv4_addr: "10.20.30.99".into(),
+            ssh_port: 22,
+            mac: "aa:bb:cc:dd:ee:99".into(),
+            scope_id: 9,
+            discovery_via: "arp_sniff".into(),
+            l2_channels: vec!["arp_sniff".into()],
+            ..Default::default()
+        };
+
+        let merged = merge_discovered_hosts(vec![mdns_no_mac, arp_with_mac], &[nic]);
+        assert_eq!(merged.len(), 1, "must deduplicate into a single MAC-keyed entry");
+        assert_eq!(merged[0].mac, "aa:bb:cc:dd:ee:99");
+        assert_eq!(merged[0].hostname, "prod-k8s-01", "must retain mDNS hostname");
+        assert!(merged[0].l2_channels.contains(&"mdns".to_string()));
+        assert!(merged[0].l2_channels.contains(&"arp_sniff".to_string()));
+    }
+
+    #[test]
+    fn test_parse_live_auth_mode_default_and_custom() {
+        let sender = IpAddr::V4(Ipv4Addr::new(10, 1, 20, 114));
+        let default_reply = b"LINUX_INIT_ALIVE|linux-init-live-a1b2c3|22|00:15:5d:01:02:03|untag:10.1.20.114/24|RAM:4096M|LinuxInitLive|SN123|UUID456|Hyper-V||fe80::1|default";
+        let h_def = parse_udp_discover_reply_any(default_reply, sender, 7, "Eth0", "udp_broadcast")
+            .expect("default live reply must parse");
+        assert!(h_def.is_live_installer);
+        assert_eq!(h_def.live_auth_mode, "default");
+
+        let custom_reply = b"LINUX_INIT_ALIVE|linux-init-live-a1b2c3|22|00:15:5d:01:02:03|untag:10.1.20.114/24|RAM:4096M|LinuxInitLive|SN123|UUID456|Hyper-V||fe80::1|custom";
+        let h_cust = parse_udp_discover_reply_any(custom_reply, sender, 7, "Eth0", "udp_broadcast")
+            .expect("custom live reply must parse");
+        assert_eq!(h_cust.live_auth_mode, "custom");
+
+        // Legacy 11-column reply (without trailing auth mode) remains backward-compatible with empty auth mode
+        let legacy_reply = b"LINUX_INIT_ALIVE|linux-init-live-legacy|22|00:15:5d:01:02:04|untag:10.1.20.115/24|RAM:4096M|LinuxInitLive|SN124|UUID457|Hyper-V||fe80::2";
+        let h_leg = parse_udp_discover_reply_any(legacy_reply, sender, 7, "Eth0", "udp_broadcast")
+            .expect("legacy live reply must parse");
+        assert_eq!(h_leg.live_auth_mode, "");
+
+        // When merging channels for the same MAC, "custom" must win over "default"
+        let nic = l2_discover::LocalL2Nic {
+            if_index: 7,
+            ipv4_if_index: 7,
+            guid_name: "{nic}".into(),
+            npf_device: String::new(),
+            friendly_name: "Eth0".into(),
+            mac: [0x00, 0x15, 0x5d, 0xaa, 0xbb, 0xcc],
+            mac_str: "00:15:5d:aa:bb:cc".into(),
+            ipv4_subnets: vec![(Ipv4Addr::new(10, 1, 20, 5), 24)],
+            ipv6_link_local: Some("fe80::99".parse().unwrap()),
+        };
+        let merged = merge_discovered_hosts(vec![h_def, h_cust], &[nic]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].live_auth_mode, "custom");
+    }
 }

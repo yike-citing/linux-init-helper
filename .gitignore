@@ -20,6 +20,9 @@ id_rsa*
 id_ed25519*
 saved_hosts.json
 init_templates.json
+known_hosts.json
+vault.enc
+data/
 
 # OS & Editor files
 .DS_Store
