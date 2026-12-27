@@ -72,19 +72,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stageDir/iso" | Out-Null
           Copy-Item "src-tauri/target/release/linux-init-tool.exe" "$stageDir/linux初始化助手.exe" -Force
           Copy-Item "release/linux-init-live-x86_64-virt.iso" "$stageDir/iso/linux-init-live-x86_64-virt.iso" -Force
-          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value @"
-linux初始化助手 v0.5.0 — U 盘离线便携零残留模式说明
-====================================================================
-1. 保留此 data\ 目录即自动启用 U 盘便携零残留模式：
-   - 启动前自动设置 WEBVIEW2_USER_DATA_FOLDER=data\webview2_cache，绝不向借用宿主机 C 盘 %LOCALAPPDATA% 写入缓存；
-   - 主机密码与便携 Ed25519 私钥通过 AES-256-GCM + PBKDF2-HMAC-SHA256 加密存储于 data\vault.enc，绝不触碰宿主机 Windows 凭据管理器与 ~/.ssh/；
-   - 保存的主机清单、模板与 known_hosts.json 全部保存在此 data\ 目录内。
-2. 纯离线环境支持：
-   - 若目标跳板机未安装 Edge WebView2 Runtime，将官方 Fixed Version (x64) 解压至同级 webview2\ 目录（内含 msedgewebview2.exe）即可免安装运行。
-3. 预置裸机装机引导盘与秒级定制：
-   - iso\ 目录已预置 linux-init-live-x86_64-virt.iso（默认 root / linuxinit，内嵌 64KB 扇区对齐槽位 /linit-cfg.bin，支持 <50ms 秒级离线补丁自定义密码/公钥/VLAN）；
-   - 企业交换机禁用 ProxyDHCP 时，可在界面一键生成 ~1.5MB ipxe-http.iso 穿透 DHCP Snooping 直连本机 HTTP 网启。
-"@
+          $readmeLines = @(
+            "linux初始化助手 v0.5.0 — U 盘离线便携零残留模式说明"
+            "===================================================================="
+            "1. 保留此 data\ 目录即自动启用 U 盘便携零残留模式："
+            "   - 启动前自动设置 WEBVIEW2_USER_DATA_FOLDER=data\webview2_cache，绝不向借用宿主机 C 盘 %LOCALAPPDATA% 写入缓存；"
+            "   - 主机密码与便携 Ed25519 私钥通过 AES-256-GCM + PBKDF2-HMAC-SHA256 加密存储于 data\vault.enc，绝不触碰宿主机 Windows 凭据管理器与 ~/.ssh/；"
+            "   - 保存的主机清单、模板与 known_hosts.json 全部保存在此 data\ 目录内。"
+            "2. 纯离线环境支持："
+            "   - 若目标跳板机未安装 Edge WebView2 Runtime，将官方 Fixed Version (x64) 解压至同级 webview2\ 目录（内含 msedgewebview2.exe）即可免安装运行。"
+            "3. 预置裸机装机引导盘与秒级定制："
+            "   - iso\ 目录已预置 linux-init-live-x86_64-virt.iso（内置默认 root / linuxinit，未额外改密时在控制台点击即可自动填充直连；内嵌 64KB 扇区对齐槽位 /linit-cfg.bin，支持 <50ms 秒级离线补丁自定义密码/公钥/VLAN）；"
+            "   - 企业交换机禁用 ProxyDHCP 时，可在界面一键生成 ~1.5MB ipxe-http.iso 穿透 DHCP Snooping 直连本机 HTTP 网启。"
+          )
+          Set-Content -Path "$stageDir/data/README-PORTABLE.txt" -Encoding UTF8 -Value ($readmeLines -join "`r`n")
 
           $zipPath = "release_dist/linux-init-helper-$tag-windows-x64-udisk-portable.zip"
           $ProgressPreference = 'SilentlyContinue'
@@ -116,8 +117,8 @@ linux初始化助手 v0.5.0 — U 盘离线便携零残留模式说明
             ### 产物说明
             - `*-windows-x64-portable.exe`：单文件绿色版（默认配置保存在 `%APPDATA%\LinuxInitTool\`）
             - `*-windows-x64-udisk-portable.zip`：U 盘便携零残留完整包（内置 `linux初始化助手.exe`、`data/`、`WEBVIEW2_USER_DATA_FOLDER` 隔离说明与 `iso/linux-init-live-x86_64-virt.iso`）
-            - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~62 MB，内嵌 64KB `/linit-cfg.bin` 槽位，默认 `root` / `linuxinit`）
-            - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~371 MB，内嵌 64KB `/linit-cfg.bin` 槽位，默认 `root` / `linuxinit`）
+            - `linux-init-live-x86_64-virt.iso`：预打包虚拟机极速引导镜像（~74 MB，内嵌 64KB `/linit-cfg.bin` 槽位，内置默认 `root` / `linuxinit` 点击即填直连）
+            - `linux-init-live-x86_64-standard.iso`：预打包物理机全驱引导镜像（~383 MB，内嵌 64KB `/linit-cfg.bin` 槽位，内置默认 `root` / `linuxinit` 点击即填直连）
             - `SHA256SUMS.txt`：全部产物 SHA-256 校验和
           files: |
             release_dist/linux-init-helper-*-windows-x64-portable.exe
